@@ -23,10 +23,10 @@ use crate::transport::Frames;
 
 /// 控制通道最多排这么多条。控制消息都很小，排满了说明对方早就不收了
 const CONTROL_MESSAGES: usize = 32;
-/// 大块通道最多排这么多条、这么多字节（一个剪贴板最多 1 MiB，一个光标形状几十 KB）。
+/// 大块通道最多排这么多条、这么多字节，能容纳一张最大 PNG，另留 4 MiB 给文本和光标图像。
 /// 单条帧仍需满足所属通道的协议上限。
 const BULK_MESSAGES: usize = 32;
-const BULK_BYTES: usize = 4 * 1024 * 1024;
+const BULK_BYTES: usize = airhand_proto::MAX_BULK_MSG + 4 * 1024 * 1024;
 
 /// 队列里的两条通道和它们的上限
 const CONTROL: usize = 0;
@@ -71,6 +71,7 @@ impl Place {
             | HostMsg::Encoder(_)
             | HostMsg::CursorImage { .. }
             | HostMsg::Clipboard { .. }
+            | HostMsg::ClipboardImage { .. }
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
             // 麦克风、防窥模式的状态很少变，跟在 Hello 后面按顺序发
@@ -460,13 +461,14 @@ mod tests {
     #[test]
     fn bulk_is_bounded_by_bytes_and_does_not_block_control() {
         let (tx, mut control, mut bulk) = channel();
+        let clipboard_image = HostMsg::ClipboardImage { png: vec![7; 8 * 1024 * 1024] };
         let mut queued = 0;
-        while tx.send(&clipboard(1 << 20)).is_ok() {
+        while tx.send(&clipboard_image).is_ok() {
             queued += 1;
             assert!(queued < BULK_MESSAGES, "the byte limit must kick in first");
         }
-        assert!((2..=4).contains(&queued), "{queued}");
-        assert_eq!(tx.send(&clipboard(1 << 20)), Err(SendError::Full));
+        assert_eq!(queued, BULK_BYTES / Outbox::encode(&clipboard_image).bytes().len());
+        assert_eq!(tx.send(&clipboard_image), Err(SendError::Full));
         // 小的（光标图像）字节数还没到上限，照样放得进；控制消息在另一条通道
         tx.send(&image(1)).unwrap();
         tx.send(&image(2)).unwrap();
@@ -479,7 +481,9 @@ mod tests {
         }
         assert_eq!(tx.send(&image(1)), Err(SendError::Full));
         drain(&mut bulk);
-        let huge = Outbox::encode(&clipboard(BULK_BYTES + 1));
+        let huge = Outbox::encode(&HostMsg::ClipboardImage {
+            png: vec![0; airhand_proto::MAX_BULK_MSG],
+        });
         assert_eq!(tx.send_encoded(huge), Err(SendError::TooLarge));
         assert!(bulk.try_recv().is_none());
         let mut h = hello("large");
@@ -487,6 +491,25 @@ mod tests {
             h.hostname = "x".repeat(airhand_proto::MAX_CONTROL_MSG);
         }
         assert_eq!(tx.send(&h), Err(SendError::TooLarge));
+    }
+
+    #[test]
+    fn largest_clipboard_image_fits_with_other_bulk_messages() {
+        let (tx, mut control, mut bulk) = channel();
+        tx.send(&clipboard(1 << 20)).unwrap();
+        tx.send(&HostMsg::ClipboardImage {
+            png: vec![7; airhand_proto::session::MAX_CLIPBOARD_IMAGE],
+        }).unwrap();
+        tx.send(&image(1)).unwrap();
+        tx.send(&notice()).unwrap();
+        assert_eq!(drain(&mut control).len(), 1);
+        assert!(matches!(decode(&bulk.try_recv().unwrap()), HostMsg::Clipboard { .. }));
+        let Some(bytes) = bulk.try_recv() else { panic!("maximum screenshot was dropped") };
+        let HostMsg::ClipboardImage { png } = decode(&bytes) else { panic!("expected screenshot") };
+        assert_eq!(png.len(), airhand_proto::session::MAX_CLIPBOARD_IMAGE);
+        assert!(png.iter().all(|&byte| byte == 7));
+        assert!(matches!(decode(&bulk.try_recv().unwrap()), HostMsg::CursorImage { .. }));
+        assert!(bulk.try_recv().is_none());
     }
 
     /// 发送端都丢掉之后，写任务把排着的发完再结束（Bye 就是这样发出去的）；写任务不在了，发送端马上知道

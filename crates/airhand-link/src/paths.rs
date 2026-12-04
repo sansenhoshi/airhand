@@ -2,7 +2,7 @@
 //!
 //! * 控制通道的每一帧（[`Paths::mirror`]）、Ping / Pong / 画面确认（[`DatagramSender::send`]）两条路都发：
 //!   中转上是完整的一份，直连上的那份先到就用它（接收端按计数合并、去重，见 `crate::merge`）；
-//! * 画面、声音只走一条路（[`Paths::media`]），被控端的直连任务按两条路的时延决定（[`Paths::set_media`]）；
+//! * 画面、声音只走一条路（[`Paths::media`]），优先健康直连，失败时回退中转（[`Paths::set_media`]）；
 //!   往直连上写画面失败了，写任务告诉直连任务（[`Paths::report_broken`] / [`Paths::broken`]）；
 //! * 探测和回声只发在要量的那条路上（[`DatagramSender::send_on`]）。
 //!

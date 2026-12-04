@@ -25,8 +25,10 @@ fn signal_and_handshake_layout() {
         ClientHello::new(Role::Host, "PC".into(), "W".into()),
         "840a006250436157",
     );
-    golden(ServerHello::new(None), "810a");
-    golden(ServerHello::new(Some(0)), "820a00");
+    golden(ServerHello::new(None), "830af601");
+    golden(ServerHello::new(Some(0)), "830a0001");
+    let legacy: ServerHello = framing::decode_known(&[0x81, 10]).unwrap();
+    assert_eq!(legacy.capabilities, None);
     golden(
         ClientMsg::Register {
             reclaim: None,
@@ -209,6 +211,14 @@ fn session_messages_layout() {
         "820e82056178",
     );
     golden(ControllerMsg::Privacy { on: true }, "820d81f5");
+    golden(
+        HostMsg::ClipboardImage { png: vec![1, 2, 3] },
+        "820f8143010203",
+    );
+    golden(
+        ControllerMsg::ClipboardImage { png: vec![1, 2, 3] },
+        "820e8143010203",
+    );
 }
 
 #[test]

@@ -23,6 +23,8 @@ function base({ size = 18, ...rest }: P, children: React.ReactNode) {
 }
 
 export const IconPlus = (p: P) => base(p, <path d="M12 5v14M5 12h14" />);
+export const IconEye = (p: P) => base(p, <><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>);
+export const IconEyeOff = (p: P) => base(p, <><path d="m3 3 18 18M10.6 5.1 12 5c6.5 0 10 7 10 7a19 19 0 0 1-4 4.7M6 6.1A22 22 0 0 0 2 12s3.5 7 10 7a12 12 0 0 0 4.3-.8M10 10a3 3 0 0 0 4 4" /></>);
 /** 鼠标（鼠标菜单：自动模式） */
 export const IconMouse = (p: P) =>
   base(

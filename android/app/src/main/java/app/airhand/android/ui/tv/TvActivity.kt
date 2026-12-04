@@ -48,6 +48,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import app.airhand.android.controller.DeviceAvailability
+import app.airhand.android.controller.DevicePresence
+import app.airhand.android.ui.DevicePreviewSheet
+import app.airhand.android.ui.labelRes
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
@@ -116,6 +121,7 @@ private fun TvHome(onSettings: () -> Unit) {
     val ctx = LocalContext.current
     val server by app.controller.server.collectAsState()
     val devices by app.devices.flow.collectAsState()
+    val statuses by app.controller.deviceStatuses.collectAsState()
     val session by app.session.collectAsState()
     val phase = session?.phase?.collectAsState()?.value
     var code by remember { mutableStateOf("") }
@@ -123,6 +129,7 @@ private fun TvHome(onSettings: () -> Unit) {
     val firstKey = remember { FocusRequester() }
     var opened by remember { mutableStateOf<RemoteSession?>(null) }
     var deleting by remember { mutableStateOf<SavedDevice?>(null) }
+    var selected by remember { mutableStateOf<SavedDevice?>(null) }
     // 对方要配对码（或者对方的身份变了，要重新配对）：数字键盘输入的是这个控制码的配对码
     var pairingFor by remember { mutableStateOf<String?>(null) }
     // 每台设备卡片的焦点：删掉一台之后把焦点放到旁边那一台上（不然焦点丢了，遥控器按不动）
@@ -167,6 +174,7 @@ private fun TvHome(onSettings: () -> Unit) {
             return
         }
         error = null
+        if (app.controller.deviceStatuses.value[parsed]?.state == DeviceAvailability.Offline) return
         app.startSession(parsed, viewOnly = true)
     }
 
@@ -316,12 +324,13 @@ private fun TvHome(onSettings: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TvDeviceCard(
                             d,
+                            availability = DevicePresence.state(d, statuses[d.code], server),
                             waiting = waitingCode == d.code,
                             connecting = busy && session?.code == d.code,
                             modifier = Modifier.weight(1f).focusRequester(focus),
                             onDelete = { deleting = d },
                         ) {
-                            if (waitingCode == d.code) app.endSession() else connect(d.code)
+                            if (waitingCode == d.code) app.endSession() else selected = d
                         }
                         Spacer(Modifier.width(14.dp))
                         TvKey(icon = Icons.Outlined.DeleteOutline) { deleting = d }
@@ -335,6 +344,12 @@ private fun TvHome(onSettings: () -> Unit) {
         }
     }
 
+    selected?.let { d -> DevicePreviewSheet(d, onDismiss = { selected = null }, onConnect = {
+        if (DevicePresence.state(d, app.controller.deviceStatuses.value[d.code], app.controller.server.value) == DeviceAvailability.Online) {
+            selected = null
+            connect(d.code)
+        }
+    }, onRepair = { selected = null; pairingFor = d.code; code = ""; error = null }) }
     deleting?.let { d ->
         val focus = remember { FocusRequester() }
         AlertDialog(
@@ -366,6 +381,7 @@ private fun TvHome(onSettings: () -> Unit) {
 @Composable
 private fun TvDeviceCard(
     d: SavedDevice,
+    availability: DeviceAvailability,
     waiting: Boolean,
     connecting: Boolean,
     modifier: Modifier = Modifier,
@@ -408,10 +424,11 @@ private fun TvDeviceCard(
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs, 52.dp)
+        Box(Modifier.alpha(if (availability == DeviceAvailability.Offline) 0.5f else 1f)) { OsAvatar(d.hostOs, 52.dp) }
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(d.title().ifBlank { Code.format(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(d.title().ifBlank { Code.format(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (availability == DeviceAvailability.Offline) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
             Text(
                 listOf(Code.format(d.code), d.hostOs, Messages.ago(ctx, d.lastUsed)).filter { it.isNotBlank() }.joinToString(" · "),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -419,6 +436,8 @@ private fun TvDeviceCard(
                 maxLines = 1,
             )
             if (waiting) Text(stringResource(R.string.device_waiting_tv), color = Brand.warn, style = MaterialTheme.typography.bodyMedium)
+            else Text(stringResource(availability.labelRes()), style = MaterialTheme.typography.bodyMedium,
+                color = if (availability == DeviceAvailability.Online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (connecting) CircularProgressIndicator(Modifier.size(28.dp))
     }
@@ -484,6 +503,7 @@ private fun TvSettings(onBack: () -> Unit) {
     var server by remember { mutableStateOf(s.server) }
     var fp by remember { mutableStateOf(s.fingerprint) }
     var name by remember { mutableStateOf(s.deviceName) }
+    var forceRelay by remember { mutableStateOf(s.forceRelay) }
     val serverOk = validServer(server)
     val fpError = Native.checkFingerprint(fp)
     val first = remember { FocusRequester() }
@@ -528,6 +548,10 @@ private fun TvSettings(onBack: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
+        TvKey(stringResource(if (forceRelay) R.string.force_relay_on else R.string.force_relay_off), wide = true) {
+            forceRelay = !forceRelay
+        }
+        Text(stringResource(R.string.force_relay_desc), color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             TvKey(stringResource(R.string.save), accent = true, enabled = serverOk && fpError == null, wide = true) {
                 app.updateSettings {
@@ -537,6 +561,7 @@ private fun TvSettings(onBack: () -> Unit) {
                         server = server.trim(),
                         fingerprint = fp.trim(),
                         deviceName = name.trim(),
+                        forceRelay = forceRelay,
                         trustedServer = if (reset) "" else it.trustedServer,
                         trustedFp = if (reset) "" else it.trustedFp,
                     )

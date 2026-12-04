@@ -257,7 +257,8 @@ class RemoteSession(
                 val withAudio = audioOn.value && !background
                 sentAudio = withAudio
                 // 防窥模式也在握手里就说：断线重连时对方一直保持着，它的屏幕不会在重连的间隙露出来
-                val cmd = Commands.connect(code, resume, settings, hostKey, pairing, withAudio, privacyWanted)
+                val forceRelay = app.settings.value.forceRelay
+                val cmd = Commands.connect(code, resume, settings, hostKey, pairing, withAudio, privacyWanted, forceRelay)
                 val r = runCatching { JSONObject(Native.ctlCall(h, cmd.toString())) }
                     .getOrElse { JSONObject().put("err", JSONObject().put("kind", "failed").put("detail", it.toString())) }
                 if (closed) {
@@ -268,6 +269,9 @@ class RemoteSession(
                 if (ok != null) {
                     attempts = 0
                     onConnected(h, ok)
+                    // 设置可能在握手期间变化，sid 可用后同步最新值。
+                    val latestForceRelay = app.settings.value.forceRelay
+                    if (forceRelay != latestForceRelay) setForceRelay(latestForceRelay)
                     val end = pump(h, ok.getInt("sid")) ?: break
                     sid = -1
                     resetPrivacy()
@@ -629,6 +633,8 @@ class RemoteSession(
         val r = Native.ctlCall(h, cmd.toString())
         if (r.contains("\"err\"")) Log.w(TAG, "${cmd.optString("cmd")} failed: $r")
     }
+
+    fun setForceRelay(on: Boolean) = command { Commands.forceRelay(it, on) }
 
     fun setSurface(surface: Surface?) = decoder.setSurface(surface)
 

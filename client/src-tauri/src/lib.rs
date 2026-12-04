@@ -20,9 +20,15 @@ mod i18n;
 #[cfg(target_os = "macos")]
 mod awdl;
 mod clipboard;
+#[cfg(all(windows, feature = "clipboard-diagnostics"))]
+pub fn clipboard_diagnostic_snapshot(read: bool) -> serde_json::Value {
+    clipboard::diagnostic_snapshot(read)
+}
 mod clipfiles;
 mod config;
 mod console;
+#[cfg(windows)]
+mod native;
 mod devices;
 #[cfg(test)]
 mod e2e;
@@ -94,15 +100,6 @@ enum Hosting {
     Service(winsvc::ipc::AgentLink),
 }
 
-/// 托盘菜单里对配对的操作
-#[derive(Debug, Clone, Copy)]
-enum PairingCmd {
-    /// 换一个配对码（暂停了的配对随之恢复）
-    NewCode,
-    /// 忘掉所有配对过的控制端
-    Forget,
-}
-
 impl Hosting {
     fn send(&self, cmd: HostCmd) {
         match self {
@@ -112,19 +109,6 @@ impl Hosting {
                 HostCmd::KickAll => winsvc::ipc::ToAgent::KickAll,
                 HostCmd::NewCode => winsvc::ipc::ToAgent::NewCode,
             }),
-        }
-    }
-
-    /// 托盘菜单里切换"结束远程后锁屏"（见 `host::ending`）。`hub`：本进程里的被控端用的状态（就是托盘的）
-    fn set_lock_on_end(&self, hub: &StatusHub, on: bool) {
-        match self {
-            Hosting::InProcess(_) => {
-                let hub = hub.clone();
-                // 要写配置文件，不在主线程上做
-                std::thread::spawn(move || host::set_lock_on_end(&hub, on));
-            }
-            #[cfg(windows)]
-            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetLockOnEnd { on }),
         }
     }
 
@@ -142,21 +126,15 @@ impl Hosting {
         }
     }
 
-    fn pairing(&self, cmd: PairingCmd) {
+    fn new_pairing_code(&self) {
         match self {
             Hosting::InProcess(h) => {
                 let gate = h.gate().clone();
                 // 要写配置文件，不在主线程上做
-                std::thread::spawn(move || match cmd {
-                    PairingCmd::NewCode => gate.new_pairing_code(),
-                    PairingCmd::Forget => gate.forget_paired(),
-                });
+                std::thread::spawn(move || gate.new_pairing_code());
             }
             #[cfg(windows)]
-            Hosting::Service(link) => link.send(match cmd {
-                PairingCmd::NewCode => winsvc::ipc::ToAgent::NewPairingCode,
-                PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
-            }),
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::NewPairingCode),
         }
     }
 }
@@ -263,8 +241,8 @@ fn show_console_window(app: &AppHandle) {
                 "window.__AIRHAND_LANG__ = {:?};",
                 i18n::current().code()
             ))
-            .inner_size(1360.0, 860.0)
-            .min_inner_size(820.0, 560.0)
+            .inner_size(900.0, 700.0)
+            .min_inner_size(720.0, 520.0)
             .center()
             .incognito(true)
             .disable_drag_drop_handler()
@@ -387,41 +365,10 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
     match id {
         // 也要启动控制端服务，不能只创建窗口
         "console" => open_console(app),
-        "lang_zh" => set_lang(app, Lang::Zh),
-        "lang_en" => set_lang(app, Lang::En),
-        "update_install" | "update_check" | "update_page" => {
-            if let Some(u) = app.state::<AppState>().updater.get() {
-                match id {
-                    "update_install" => u.install(),
-                    "update_check" => u.check(),
-                    _ => u.open_page(),
-                }
-            }
-        }
-        "update_stable" => set_update_prefs(app, Some(update::Channel::Stable), None),
-        "update_prerelease" => set_update_prefs(app, Some(update::Channel::Prerelease), None),
-        "update_auto" => {
-            let on = !app.state::<AppState>().hub.borrow().update.auto_check;
-            set_update_prefs(app, None, Some(on));
-        }
-        "kick_all" | "new_code" => {
-            let cmd = if id == "kick_all" {
-                HostCmd::KickAll
-            } else {
-                HostCmd::NewCode
-            };
+        "kick_all" => {
             if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
-                h.send(cmd);
+                h.send(HostCmd::KickAll);
             }
-        }
-        "lock_on_end" => {
-            let state = app.state::<AppState>();
-            let current = state.hub.borrow().host.lock_on_end;
-            if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
-                h.set_lock_on_end(&state.hub, !current);
-            }
-            // 勾选项被点击时系统会自动翻转勾选状态：先按原来的设置重建菜单，改好了（被控端确认后）再刷新
-            state.hub.send_modify(|_| {});
         }
         "prevent_sleep" => {
             let state = app.state::<AppState>();
@@ -429,47 +376,7 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
             if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
                 h.set_prevent_sleep(&state.hub, !current);
             }
-            // 同上：先按原来的设置重建菜单，改好了再刷新
-            state.hub.send_modify(|_| {});
-        }
-        "new_pairing" | "forget_paired" => {
-            let cmd = if id == "new_pairing" {
-                PairingCmd::NewCode
-            } else {
-                PairingCmd::Forget
-            };
-            if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
-                h.pairing(cmd);
-            }
-        }
-        #[cfg(windows)]
-        "autostart" => {
-            let state = app.state::<AppState>();
-            let (user, service) = {
-                let st = state.hub.borrow();
-                (st.user_autostart, st.service.map(|s| s.autostart))
-            };
-            if let Some(current) = user {
-                // 仅为当前用户安装：登录时自动启动是本用户的启动项，托盘自己改（先写配置文件：它为准）
-                let hub = state.hub.clone();
-                let on = !current;
-                std::thread::spawn(move || {
-                    match config::save_autostart(on)
-                        .and_then(|()| winsvc::user::choose_autostart(on))
-                    {
-                        Ok(()) => {
-                            info!(on, "autostart changed");
-                            hub.send_modify(|s| s.user_autostart = Some(on));
-                        }
-                        Err(e) => warn!("can't change autostart: {e:#}"),
-                    }
-                });
-            } else if let (Some(current), Some(Hosting::Service(link))) =
-                (service, &state.services.lock().unwrap().host)
-            {
-                link.send(winsvc::ipc::ToAgent::SetAutostart { on: !current });
-            }
-            // 勾选项被点击时系统会自动翻转勾选状态：先按原来的设置重建菜单，改好了（被控端确认后）再刷新
+            // 先按原来的设置重建菜单，改好了再刷新
             state.hub.send_modify(|_| {});
         }
         #[cfg(windows)]
@@ -527,23 +434,6 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         }
         #[cfg(target_os = "macos")]
         "perm_input" => host::macos::open_privacy_settings(host::macos::PrivacyPane::Accessibility),
-        "copy_code" => {
-            if let Some(code) = app.state::<AppState>().hub.borrow().host.code {
-                match clipboard::set_text(&format!("{code:06}")) {
-                    Ok(()) => info!("control code copied"),
-                    Err(e) => warn!("copying failed: {e}"),
-                }
-            }
-        }
-        "copy_pairing" => {
-            let pairing = app.state::<AppState>().hub.borrow().host.pairing.clone();
-            if let Some(p) = pairing {
-                match clipboard::set_text(&p) {
-                    Ok(()) => info!("pairing code copied"),
-                    Err(e) => warn!("copying failed: {e}"),
-                }
-            }
-        }
         "quit" => {
             let state = app.state::<AppState>();
             // Windows 安装版：退出 = 被控端也停止（和直接运行时一样，退出后本机不能再被控制）
@@ -645,6 +535,51 @@ async fn server_config() -> Result<config::ServerConfig, Problem> {
         .map_err(Problem::failed)
 }
 
+#[tauri::command]
+async fn connection_force_relay() -> Result<bool, Problem> {
+    tauri::async_runtime::spawn_blocking(config::force_relay)
+        .await
+        .map_err(Problem::failed)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_connection_force_relay(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    on: bool,
+) -> Result<(), Problem> {
+    require_console(&window)?;
+    #[cfg(windows)]
+    if state.service_mode {
+        {
+            let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+            let services = state.services.lock().unwrap();
+            match &services.host {
+                Some(Hosting::Service(link)) if connected => {
+                    link.send(winsvc::ipc::ToAgent::SetForceRelay { on });
+                }
+                _ => return Err(Problem::failed("the Airhand service isn't reachable from this session")),
+            }
+        }
+        // 等服务真正保存后才向界面报告成功；托盘本身没有安装目录的写权限。
+        return tauri::async_runtime::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if config::force_relay() == on { return Ok(()); }
+                if std::time::Instant::now() >= deadline {
+                    return Err(Problem::failed("the Airhand service didn't save the connection preference (see its log)"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }).await.map_err(Problem::failed)?;
+    }
+    tauri::async_runtime::spawn_blocking(move || config::save_force_relay(on))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
 /// 控制台里改了中转服务器的设置：写进 config.toml，本机的被控端和控制台马上用新的设置重新连接（见 [`config::set_server`]）。
 /// 返回换好之后的设置。地址、指纹不对时返回错误（控制台先按同样的规则检查过，一般到不了这里）
 #[tauri::command]
@@ -696,13 +631,310 @@ async fn set_server_config(
     server_config().await
 }
 
-/// 控制台切换界面语言
+fn current_lock_on_end(status: &status::AppStatus) -> Option<bool> {
+    if status.service.is_some_and(|service| !service.connected) {
+        return None;
+    }
+    status.host.lock_on_end
+}
+
+fn require_console(window: &tauri::WebviewWindow) -> Result<(), Problem> {
+    if window.label() != CONSOLE {
+        return Err(Problem::failed("local host settings are only available in the console"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum HostSetting {
+    LockOnEnd,
+    #[cfg(windows)]
+    Autostart,
+}
+
+impl HostSetting {
+    fn current(self, status: &status::AppStatus) -> Option<bool> {
+        match self {
+            Self::LockOnEnd => current_lock_on_end(status),
+            #[cfg(windows)]
+            Self::Autostart => status.user_autostart.or_else(|| {
+                status.service.filter(|s| s.connected).map(|s| s.autostart)
+            }),
+        }
+    }
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct HostSettings {
+    lock_on_end: Option<bool>,
+    autostart: Option<bool>,
+    autostart_at_sign_in: bool,
+}
+
+impl From<&status::AppStatus> for HostSettings {
+    fn from(status: &status::AppStatus) -> Self {
+        Self {
+            lock_on_end: current_lock_on_end(status),
+            #[cfg(windows)]
+            autostart: HostSetting::Autostart.current(status),
+            #[cfg(not(windows))]
+            autostart: None,
+            #[cfg(windows)]
+            autostart_at_sign_in: status.user_autostart.is_some(),
+            #[cfg(not(windows))]
+            autostart_at_sign_in: false,
+        }
+    }
+}
+
+#[tauri::command]
+fn host_settings(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<HostSettings, Problem> {
+    require_console(&window)?;
+    Ok(HostSettings::from(&*state.hub.borrow()))
+}
+
+#[tauri::command]
+async fn set_host_setting(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    setting: HostSetting,
+    on: bool,
+) -> Result<bool, Problem> {
+    require_console(&window)?;
+    let hub = state.hub.clone();
+    #[cfg(windows)]
+    let mut status = hub.subscribe();
+    {
+        let services = state.services.lock().unwrap();
+        let current = setting.current(&hub.borrow())
+            .ok_or_else(|| Problem::failed("the local Airhand host isn't available"))?;
+        if current == on {
+            return Ok(current);
+        }
+        match &services.host {
+            Some(Hosting::InProcess(_)) => {}
+            #[cfg(windows)]
+            Some(Hosting::Service(link)) => link.send(match setting {
+                HostSetting::LockOnEnd => winsvc::ipc::ToAgent::SetLockOnEnd { on },
+                HostSetting::Autostart => winsvc::ipc::ToAgent::SetAutostart { on },
+            }),
+            None => return Err(Problem::failed("the local Airhand host isn't available")),
+        }
+    }
+    #[cfg(windows)]
+    if state.service_mode {
+        let applied = status.wait_for(|s| setting.current(s) != Some(!on));
+        return match tokio::time::timeout(Duration::from_secs(5), applied).await {
+            Ok(Ok(s)) if setting.current(&s) == Some(on) => Ok(on),
+            _ => Err(Problem::failed("the local Airhand service didn't save the setting")),
+        };
+    }
+    tauri::async_runtime::spawn_blocking(move || match setting {
+        HostSetting::LockOnEnd => host::set_lock_on_end(&hub, on),
+        #[cfg(windows)]
+        HostSetting::Autostart => {
+            let previous = hub.borrow().user_autostart.unwrap_or(!on);
+            winsvc::user::choose_autostart(on)?;
+            if let Err(e) = config::save_autostart(on) {
+                if let Err(rollback) = winsvc::user::apply_autostart(previous) {
+                    warn!("can't restore the previous autostart setting: {rollback:#}");
+                }
+                return Err(e);
+            }
+            hub.send_modify(|s| s.user_autostart = Some(on));
+            Ok(())
+        }
+    })
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    Ok(on)
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LocalHostAction {
+    CopyCode,
+    CopyPairing,
+    NewCode,
+    NewPairing,
+}
+
+#[tauri::command]
+async fn local_host_action(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    action: LocalHostAction,
+) -> Result<(), Problem> {
+    require_console(&window)?;
+    let mut status = state.hub.subscribe();
+    let before = {
+        let s = status.borrow_and_update();
+        if s.service.is_some_and(|service| !service.connected) {
+            return Err(Problem::failed("the local Airhand service isn't reachable"));
+        }
+        s.host.clone()
+    };
+    let unavailable = || Problem::failed("the local Airhand host isn't available");
+    let copy = match action {
+        LocalHostAction::CopyCode => Some(before.code.map(|code| format!("{code:06}"))),
+        LocalHostAction::CopyPairing => Some(before.pairing.clone()),
+        _ => None,
+    };
+    if let Some(copy) = copy {
+        let text = copy.ok_or_else(unavailable)?;
+        return tauri::async_runtime::spawn_blocking(move || clipboard::set_text(&text))
+            .await
+            .map_err(Problem::failed)?
+            .map_err(Problem::failed);
+    }
+    {
+        let services = state.services.lock().unwrap();
+        let host = services.host.as_ref().ok_or_else(unavailable)?;
+        match action {
+            LocalHostAction::NewCode if before.code.is_some() => host.send(HostCmd::NewCode),
+            LocalHostAction::NewPairing if before.pairing.is_some() => host.new_pairing_code(),
+            _ => return Err(unavailable()),
+        }
+    }
+    let applied = status.wait_for(|s| match action {
+        LocalHostAction::NewCode => s.host.code.is_some() && s.host.code != before.code,
+        LocalHostAction::NewPairing => s.host.pairing.is_some()
+            && (s.host.pairing != before.pairing || (before.pairing_locked && !s.host.pairing_locked)),
+        _ => false,
+    });
+    tokio::time::timeout(Duration::from_secs(15), applied)
+        .await
+        .map_err(Problem::failed)?
+        .map_err(Problem::failed)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn revoke_pairing(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    key: String,
+    since: i64,
+) -> Result<(), Problem> {
+    require_console(&window)?;
+    let public_key = airhand_link::secure::unhex32(&key)
+        .ok_or_else(|| Problem::failed("invalid controller identity"))?;
+    let key = airhand_link::secure::hex(&public_key);
+    #[cfg(windows)]
+    let mut status = state.hub.subscribe();
+    let gate = {
+        let services = state.services.lock().unwrap();
+        let current = state.hub.borrow();
+        let available = current.service.is_none_or(|s| s.connected);
+        if !available
+            || !current.host.paired_controllers.iter().any(|p| p.key == key && p.since == since)
+        {
+            return Err(Problem::failed("the selected pairing is no longer available"));
+        }
+        match &services.host {
+            Some(Hosting::InProcess(host)) => Some(host.gate().clone()),
+            #[cfg(windows)]
+            Some(Hosting::Service(link)) => {
+                link.send(winsvc::ipc::ToAgent::RevokePairing { key: public_key, since });
+                None
+            }
+            None => return Err(Problem::failed("the local Airhand host isn't available")),
+        }
+    };
+    if let Some(gate) = gate {
+        let removed = tauri::async_runtime::spawn_blocking(move || gate.revoke_pairing(public_key, since))
+            .await
+            .map_err(Problem::failed)?
+            .map_err(Problem::failed)?;
+        return if removed {
+            Ok(())
+        } else {
+            Err(Problem::failed("the selected pairing is no longer available"))
+        };
+    }
+    #[cfg(windows)]
+    {
+        let updated = status.wait_for(|s| {
+            s.service.is_none_or(|service| !service.connected)
+                || !s.host.paired_controllers.iter().any(|p| p.key == key && p.since == since)
+        });
+        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), updated).await
+            && s.service.is_some_and(|service| service.connected)
+        {
+            return Ok(());
+        }
+        return Err(Problem::failed("the local Airhand service didn't save the revoked pairing"));
+    }
+    #[cfg(not(windows))]
+    Err(Problem::failed("the local Airhand host isn't available"))
+}
+
+/// 控制台的本机信息
+#[tauri::command]
+fn local_host_info(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    reveal_pairing: bool,
+) -> Result<serde_json::Value, Problem> {
+    require_console(&window)?;
+    let status = state.hub.borrow();
+    let host = &status.host;
+    let available = status.service.is_none_or(|service| service.connected);
+    Ok(serde_json::json!({
+        "code": if available { host.code } else { None },
+        "pairingAvailable": available && host.pairing.is_some(),
+        "pairing": if available && reveal_pairing { host.pairing.as_deref() } else { None },
+        "pairingLocked": available && host.pairing_locked,
+        "pairedControllers": if available { host.paired_controllers.as_slice() } else { &[] },
+        "server": available.then_some(&host.server),
+        "controllers": if available { host.controllers.len() } else { 0 },
+    }))
+}
+
 #[tauri::command]
 fn set_language(app: AppHandle, lang: Lang) {
     set_lang(&app, lang);
 }
 
-/// 控制台和控制端服务之间的 WebSocket 地址：会话、画面、声音都走它，不走 Tauri 的 IPC（见 [`console`]）
+#[tauri::command]
+fn native_decoders() -> Option<Vec<airhand_proto::session::Codec>> {
+    #[cfg(windows)]
+    return Some(native::native_decoders());
+    #[cfg(not(windows))]
+    None
+}
+
+#[tauri::command]
+fn native_focus(app: AppHandle, sid: u32, stream: Option<u8>) {
+    #[cfg(windows)]
+    native::native_focus(app, sid, stream.unwrap_or(0));
+    #[cfg(not(windows))]
+    let _ = (app, sid, stream);
+}
+
+#[tauri::command]
+fn native_layout(app: AppHandle, window: tauri::WebviewWindow, layout: serde_json::Value) -> Result<(), Problem> {
+    #[cfg(windows)]
+    return native::set_layout(app, window, layout);
+    #[cfg(not(windows))]
+    { let _ = (app, window, layout); Ok(()) }
+}
+#[tauri::command]
+fn native_blur(sid: u32) {
+    #[cfg(windows)]
+    native::blur(sid);
+    #[cfg(not(windows))]
+    let _ = sid;
+}
+
+
+/// 控制台和控制端服务之间的 WebSocket 地址（见 [`console`]）
 #[tauri::command]
 async fn console_url(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<String, Problem> {
     state
@@ -904,6 +1136,9 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     awdl::init(&hub);
     let app = tauri::Builder::default()
+        // Tao's Raw Input registration conflicts with WH_KEYBOARD_LL while focused.
+        // Web controls use normal WebView events; the native video owns raw mouse input.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .manage(AppState {
             hub: hub.clone(),
             services: Mutex::default(),
@@ -920,7 +1155,16 @@ pub fn run() {
             _ => PermissionResponse::Default,
         })
         .invoke_handler(tauri::generate_handler![
+            native_decoders,
+            native_focus,
+            native_layout,
+            native_blur,
             console_url,
+            local_host_info,
+            local_host_action,
+            revoke_pairing,
+            host_settings,
+            set_host_setting,
             set_language,
             clipboard_text,
             set_fullscreen,
@@ -934,6 +1178,8 @@ pub fn run() {
             devices_save,
             server_config,
             set_server_config,
+            connection_force_relay,
+            set_connection_force_relay,
             update_status,
             update_check,
             update_install,
@@ -995,6 +1241,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut lang = None;
                 let mut update = None;
+                let mut host_settings = None;
                 loop {
                     let st = rx.borrow_and_update().clone();
                     tray::refresh(&handle, &st);
@@ -1005,9 +1252,14 @@ pub fn run() {
                         }
                         let _ = handle.emit_to(CONSOLE, "lang-changed", cur);
                     }
+                    let current = HostSettings::from(&st);
                     if update.as_ref() != Some(&st.update) {
                         let _ = handle.emit_to(CONSOLE, "update-changed", &st.update);
                         update = Some(st.update);
+                    }
+                    if host_settings.as_ref() != Some(&current) {
+                        let _ = handle.emit_to(CONSOLE, "host-settings-changed", &current);
+                        host_settings = Some(current);
                     }
                     if rx.changed().await.is_err() {
                         break;
@@ -1017,6 +1269,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label().starts_with("popout-") && matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                native::detach_owner(window.label());
+            }
             if window.label() == CONSOLE && matches!(event, WindowEvent::Destroyed) {
                 on_console_destroyed(window.app_handle());
             }

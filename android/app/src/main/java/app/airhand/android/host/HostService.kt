@@ -6,6 +6,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.app.KeyguardManager
+import androidx.core.content.ContextCompat
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
@@ -48,13 +52,44 @@ class HostService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var scope: CoroutineScope? = null
 
-    private var projection: MediaProjection? = null
-    private var capture: ScreenCapture? = null
+    @Volatile private var projection: MediaProjection? = null
+    @Volatile private var capture: ScreenCapture? = null
     private var audio: AudioCapture? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile
     private var handle = 0L
+
+    private val previewReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { publishPreviewAvailability() }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ContextCompat.registerReceiver(this, previewReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun previewAllowed(): Boolean = projection != null && capture?.canPreview() == true &&
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+        !(getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked
+
+    private fun publishPreviewAvailability() {
+        val h = handle
+        if (h != 0L) runCatching { Native.hostCall(h, JSONObject().put("op", "previewAvailable").put("available", previewAllowed()).toString()) }
+    }
+
+    private fun replyPreview(h: Long, request: String, image: HostPreview?) {
+        if (h == 0L || handle != h) return
+        val preview = image?.takeIf { previewAllowed() }?.let { p ->
+            JSONObject().put("width", p.width).put("height", p.height).put("capturedMs", p.capturedMs)
+                .put("png", JSONArray().apply { p.png.forEach { put(it.toInt() and 255) } })
+        }
+        runCatching { Native.hostCall(h, JSONObject().put("op", "previewResult").put("request", request).put("preview", preview ?: JSONObject.NULL).toString()) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -93,6 +128,7 @@ class HostService : Service() {
         HostState.update { HostStatus(running = true) }
         startNative()
         capture = ScreenCapture(this, p) { handle }
+        publishPreviewAvailability()
         // 无障碍服务开关变化：告诉控制端能不能操作
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         scope?.launch {
@@ -150,6 +186,7 @@ class HostService : Service() {
     private fun restartNative() {
         stopNative()
         startNative()
+        publishPreviewAvailability()
     }
 
     private fun pump(h: Long) {
@@ -166,6 +203,12 @@ class HostService : Service() {
 
     private fun onEvent(e: JSONObject) {
         when (e.optString("type")) {
+            "previewRequest" -> {
+                val h = handle
+                val request = e.optString("request")
+                if (previewAllowed()) capture?.requestPreview { replyPreview(h, request, it) }
+                else { publishPreviewAvailability(); replyPreview(h, request, null) }
+            }
             "server" -> {
                 val s = ServerState.parse(e.getJSONObject("state"))
                 HostState.update { it.copy(server = s) }
@@ -312,6 +355,7 @@ class HostService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(previewReceiver) }
         if (projection != null) stopSharing(null)
         super.onDestroy()
     }

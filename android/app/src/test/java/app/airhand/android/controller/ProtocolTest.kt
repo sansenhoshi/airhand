@@ -17,6 +17,21 @@ import java.io.File
  * 媒体包按 [Media] 解析出来要和 Rust 打包时一样；[Input]、[Commands] 拼出来的 JSON 要和 Rust 认的一样。
  */
 class ProtocolTest {
+    @Test
+    fun forceRelayUsesTheSharedRustConnectionOptionsAndLiveCommand() {
+        val q = Quality(60, 8000, 1080, true, Codec.H265)
+        assertTrue(!Commands.connect("123456", null, q).has("forceRelay"))
+        val connect = Commands.connect("123456", null, q, forceRelay = true)
+        assertTrue(connect.getBoolean("forceRelay"))
+        assertEquals("connect", connect.getString("cmd"))
+        for (on in listOf(true, false)) {
+            val command = Commands.forceRelay(7, on)
+            assertEquals("forceRelay", command.getString("cmd"))
+            assertEquals(7, command.getInt("sid"))
+            assertEquals(on, command.getBoolean("on"))
+        }
+    }
+
     private val repo = File(System.getProperty("airhand.repo") ?: "../..")
     private val fixture = JSONObject(repo.resolve("crates/airhand-link/tests/protocol.json").readText())
 

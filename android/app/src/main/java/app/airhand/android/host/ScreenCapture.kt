@@ -2,6 +2,11 @@ package app.airhand.android.host
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.app.KeyguardManager
+import android.graphics.Bitmap
+import android.opengl.GLES20
+import android.os.PowerManager
+import java.io.ByteArrayOutputStream
 import android.graphics.Point
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
@@ -65,11 +70,27 @@ class ScreenCapture(
 
     @Volatile
     private var active = false
+    @Volatile private var previewReady = false
+
+    fun canPreview(): Boolean = running && previewReady
 
     @Volatile
     private var displayChanged = true
     private val lock = Object()
     private var frameAvailable = false
+    private val previews = ArrayDeque<(HostPreview?) -> Unit>()
+
+    fun requestPreview(callback: (HostPreview?) -> Unit) {
+        synchronized(lock) {
+            if (!running || previews.size >= 2) { callback(null); return }
+            previews.addLast(callback)
+            lock.notifyAll()
+        }
+    }
+
+    private fun previewAllowed(): Boolean =
+        (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+            !(context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked
 
     private val callbacks = HandlerThread("airhand-capture-cb").apply { start() }
     private val callbackHandler = Handler(callbacks.looper)
@@ -136,11 +157,17 @@ class ScreenCapture(
                 }
             }, callbackHandler)
             textureSurface = Surface(texture)
+            previewReady = true
+            call(JSONObject().put("op", "previewAvailable").put("available", previewAllowed()))
             render()
         } catch (e: Throwable) {
             Log.e(TAG, "screen capture failed", e)
             call(JSONObject().put("op", "capture").put("failure", e.toString()))
         } finally {
+            previewReady = false
+            running = false
+            synchronized(lock) { while (previews.isNotEmpty()) previews.removeFirst()(null) }
+            call(JSONObject().put("op", "previewAvailable").put("available", false))
             encoder?.release()
             encoder = null
             runCatching { virtualDisplay?.release() }
@@ -176,6 +203,7 @@ class ScreenCapture(
                     encoder = null
                 }
             }
+            if ((!active || encoder != null) && processPreviews(texMatrix)) dirty = true
             if (!active) {
                 if (encoder != null) {
                     encoder?.release()
@@ -235,6 +263,7 @@ class ScreenCapture(
             // 在途帧控制：网络跟不上时在这里等，期间新的画面覆盖旧的
             while (running && active && !Native.hostWaitWindow(h, 50)) {
                 if (consumeFrame()) dirty = true
+                if (processPreviews(texMatrix)) dirty = true
             }
             if (!running || !active) continue
             if (consumeFrame()) dirty = true
@@ -281,6 +310,85 @@ class ScreenCapture(
         return Point(m.widthPixels, m.heightPixels)
     }
 
+    private fun processPreviews(matrix: FloatArray): Boolean {
+        val callbacks = synchronized(lock) {
+            previews.toList().also { previews.clear() }
+        }
+        if (callbacks.isEmpty()) return false
+        val image = runCatching { snapshot(matrix) }.onFailure { Log.w(TAG, "desktop preview unavailable: ${it.javaClass.simpleName}") }.getOrNull()
+        callbacks.forEach { callback -> runCatching { callback(image) } }
+        // snapshot consumes SurfaceTexture updates; preserve the video dirty bit.
+        return true
+    }
+
+    private fun attachDisplay(width: Int, height: Int) {
+        if (vdSize.x != width || vdSize.y != height) {
+            texture.setDefaultBufferSize(width, height)
+            virtualDisplay?.resize(width, height, dpi)
+            vdSize = Point(width, height)
+        }
+        if (virtualDisplay == null) {
+            virtualDisplay = projection.createVirtualDisplay(
+                "airhand", width, height, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                textureSurface, null, callbackHandler,
+            )
+        } else virtualDisplay?.surface = textureSurface
+    }
+
+    private fun snapshot(matrix: FloatArray): HostPreview? {
+        if (!running || !previewAllowed()) return null
+        if (real.x <= 0 || real.y <= 0) real = realSize()
+        val (width, height) = PreviewPixels.size(real.x, real.y)
+        val idle = !active || encoder == null
+        try {
+            if (idle) {
+                synchronized(lock) { frameAvailable = false }
+                attachDisplay(width, height)
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (running && previewAllowed() && System.nanoTime() < deadline) {
+                    if (synchronized(lock) { frameAvailable }) break
+                    synchronized(lock) { lock.wait(40) }
+                }
+                if (!synchronized(lock) { frameAvailable }) return null
+            }
+            consumeFrame()
+            if (texture.timestamp == 0L || !previewAllowed()) return null
+            texture.getTransformMatrix(matrix)
+            egl.makeIdle()
+            val target = IntArray(1)
+            val framebuffer = IntArray(1)
+            GLES20.glGenTextures(1, target, 0)
+            GLES20.glGenFramebuffers(1, framebuffer, 0)
+            val bytes = ByteArray(width * height * 4)
+            try {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target[0])
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer[0])
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, target[0], 0)
+                check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
+                blit.draw(width, height, matrix)
+                val pixels = ByteBuffer.allocateDirect(bytes.size)
+                GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+                check(GLES20.glGetError() == GLES20.GL_NO_ERROR)
+                pixels.position(0)
+                pixels.get(bytes)
+            } finally {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glDeleteFramebuffers(1, framebuffer, 0)
+                GLES20.glDeleteTextures(1, target, 0)
+            }
+            val bitmap = Bitmap.createBitmap(PreviewPixels.rgbaToArgb(bytes, width, height), width, height, Bitmap.Config.ARGB_8888)
+            val png = try { ByteArrayOutputStream().use { out -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)); out.toByteArray() } }
+                finally { bitmap.recycle() }
+            if (!previewAllowed() || png.size > PreviewPixels.MAX_BYTES) return null
+            return HostPreview(width, height, png, System.currentTimeMillis())
+        } finally {
+            if (!active) virtualDisplay?.surface = null
+        }
+    }
+
     private fun createEncoder(): Encoder? {
         if (real.x == 0) real = realSize()
         val codec = settings.codec.takeIf { it in encodable } ?: Codec.H264
@@ -291,19 +399,7 @@ class ScreenCapture(
         val c = if (info.supportedTypes.any { it.equals(codec.mime, true) }) codec else Codec.H264
         val caps = info.getCapabilitiesForType(c.mime).videoCapabilities
         val (w, h) = encodeSize(real.x, real.y, settings.maxShort, caps)
-        if (vdSize.x != w || vdSize.y != h) {
-            texture.setDefaultBufferSize(w, h)
-            virtualDisplay?.resize(w, h, dpi)
-            vdSize = Point(w, h)
-        }
-        if (virtualDisplay == null) {
-            virtualDisplay = projection.createVirtualDisplay(
-                "airhand", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                textureSurface, null, callbackHandler,
-            )
-        } else {
-            virtualDisplay?.surface = textureSurface
-        }
+        attachDisplay(w, h)
         return try {
             val e = Encoder(info, c, w, h, settings.fps, settings.kbps)
             call(

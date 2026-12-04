@@ -16,13 +16,13 @@ use airhand_proto::SessionLane;
 use airhand_proto::session::{DirectOffer, HostDatagram, HostMsg};
 use anyhow::{Context, Result};
 use quinn::{Connection, Endpoint, RecvStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::select::{PROBE_EVERY, Selector, Switch};
-use super::tls::{self, Cert};
+use super::tls::{self, Cert, client_config};
 use super::{Punch, Via, candidates, usable};
 use crate::clock::now_us;
 use crate::host::{Acks, Outbox, Request};
@@ -41,7 +41,7 @@ const PUNCH_EVERY: Duration = Duration::from_millis(100);
 const PUNCHES: usize = 30;
 /// 直连断了之后过这么久再来一轮
 const RETRY_AFTER_LOSS: Duration = Duration::from_secs(2);
-/// 打不通（例如对称 NAT）：再试几次，间隔越来越长，之后这个会话不再试
+/// 打不通时退避，之后保持最长间隔重试，网络恢复后还能切回直连。
 const RETRY_AFTER_FAILURE: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
 
 #[derive(Default)]
@@ -175,7 +175,7 @@ pub(crate) struct Session {
     /// 发 [`HostMsg::Direct`]
     pub out: Outbox,
     /// 控制端的回答（[`airhand_proto::session::ControllerMsg::Direct`]，读任务转过来的）
-    pub answers: mpsc::Receiver<DirectOffer>,
+    pub answers: watch::Receiver<Option<DirectOffer>>,
     /// 画面的确认交给谁（平台的，会话开始时才有）：换路时告诉它
     pub acks: Arc<OnceLock<Arc<dyn Acks>>>,
     /// 直连断了要一个关键帧：交给会话
@@ -190,6 +190,14 @@ pub(crate) async fn run(mut s: Session) {
     let mut round = 0;
     let mut failures = 0;
     loop {
+        // 强制中转时暂停建链；控制中心关闭开关后，马上发新一轮候选地址。
+        if s.answers
+            .wait_for(|a| !a.as_ref().is_some_and(|a| a.force_relay))
+            .await
+            .is_err()
+        {
+            return;
+        }
         round += 1;
         let hub = s.link.hub.clone();
         let ours = candidates(&hub.endpoint, &hub.relay, s.link.observed, round).await;
@@ -205,6 +213,8 @@ pub(crate) async fn run(mut s: Session) {
             round,
             addrs: ours,
             cert: hub.cert.fingerprint,
+            force_relay: false,
+            reverse_cert: Some(hub.cert.fingerprint.to_vec()),
         };
         if s.out.send(&HostMsg::Direct(offer)).is_err() {
             return;
@@ -222,25 +232,25 @@ pub(crate) async fn run(mut s: Session) {
             }
             None => false,
         };
+        if s.answers.borrow().as_ref().is_some_and(|a| a.force_relay) {
+            continue;
+        }
         if used {
             failures = 0;
             tokio::time::sleep(RETRY_AFTER_LOSS).await;
             continue;
         }
         // 没连上，或者连上了却用不了：都算没打通，间隔越来越长（不能每轮都当成"通过又断了"，那样会一直重来）
-        let Some(wait) = RETRY_AFTER_FAILURE.get(failures) else {
-            info!(
-                session_id = s.session_id,
-                "no direct path (symmetric NAT or a firewall?), staying on the relay"
-            );
-            return;
-        };
-        failures += 1;
+        let wait = RETRY_AFTER_FAILURE[failures];
+        failures = (failures + 1).min(RETRY_AFTER_FAILURE.len() - 1);
         debug!(
             session_id = s.session_id,
             round, "no direct path this round"
         );
-        tokio::time::sleep(*wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {},
+            _ = s.answers.wait_for(|a| a.as_ref().is_some_and(|a| a.force_relay)) => {},
+        }
     }
 }
 
@@ -248,10 +258,16 @@ pub(crate) async fn run(mut s: Session) {
 async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStream)> {
     let answer = tokio::time::timeout(ANSWER_TIMEOUT, async {
         loop {
-            let a = s.answers.recv().await?;
-            if a.round == round {
-                return Some(a);
+            let answer = s.answers.borrow_and_update().clone();
+            if let Some(a) = answer {
+                if a.force_relay {
+                    return None;
+                }
+                if a.round == round {
+                    return Some(a);
+                }
             }
+            s.answers.changed().await.ok()?;
         }
     })
     .await
@@ -275,11 +291,44 @@ async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStrea
         tokio::select! {
             () = punch => None,
             c = chosen(&mut arrived) => c,
+            Some(c) = reverse_connect(&hub, &answer, &addrs, s.session_id) => Some(c),
+            _ = s.answers.wait_for(|a| a.as_ref().is_some_and(|a| a.force_relay)) => None,
         }
     })
     .await
     .ok()
     .flatten()
+}
+
+/// 被控端也主动连接控制端：先发送短绑定流，再等控制端在胜出的连接上开控制通道。
+/// 没有协商能力、或所有反向尝试都失败时返回 None，不影响原方向的打洞。
+async fn reverse_connect(
+    hub: &DirectHub,
+    answer: &DirectOffer,
+    addrs: &[SocketAddr],
+    session_id: u64,
+) -> Option<(Connection, RecvStream)> {
+    let fingerprint: [u8; 32] = answer.reverse_cert.as_ref()?.as_slice().try_into().ok()?;
+    let config = client_config(&hub.cert, fingerprint).ok()?;
+    let mut attempts = JoinSet::new();
+    for &addr in addrs {
+        let endpoint = hub.endpoint.clone();
+        let config = config.clone();
+        attempts.spawn(async move {
+            let conn = endpoint
+                .connect_with(config, addr, tls::SERVER_NAME)?
+                .await?;
+            super::reverse::bind(&conn, session_id).await?;
+            let first = conn.accept_uni().await?;
+            anyhow::Ok((conn, first))
+        });
+    }
+    while let Some(done) = attempts.join_next().await {
+        if let Ok(Ok(chosen)) = done {
+            return Some(chosen);
+        }
+    }
+    None
 }
 
 /// 控制端连过来的直连里它用的那一条，和它在上面开的第一条流。
@@ -361,6 +410,12 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
             e = conn.closed() => {
                 info!(session_id = s.session_id, "direct path closed: {e}");
                 break;
+            }
+            r = s.answers.changed() => {
+                if r.is_err() || s.answers.borrow().as_ref().is_some_and(|a| a.force_relay) {
+                    break;
+                }
+                None
             }
         };
         if let Some(sw) = switch {

@@ -64,7 +64,7 @@ class AirhandApp : Application() {
         hostCodes = HostCodeStore(this)
         pairing = PairingStore(this)
         games = GameStore(this)
-        controller = ControllerClient(settings)
+        controller = ControllerClient(settings, devices)
         clipboard = Clipboard(this)
         updater = Updater(this, settings)
 
@@ -103,6 +103,7 @@ class AirhandApp : Application() {
         val old = settings.value
         settings.update(f)
         val now = settings.value
+        if (old.forceRelay != now.forceRelay) _session.value?.setForceRelay(now.forceRelay)
         if (old.updateChannel != now.updateChannel) updater.channelChanged()
         if (!old.checkUpdates && now.checkUpdates) updater.autoCheck()
         val trustReset = old.trustedFp.isNotEmpty() && now.trustedFp.isEmpty()

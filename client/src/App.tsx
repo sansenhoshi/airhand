@@ -8,6 +8,7 @@ import { TitleBar } from "./components/TitleBar";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
 import { allowClose, applyFullscreen, closeTab, loadDevices, reopenLast } from "./lib/actions";
 import { api } from "./lib/api";
+import { startDevicePresence } from "./lib/device-presence";
 import { supportedDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
@@ -32,6 +33,11 @@ function shortcut(e: KeyboardEvent): boolean {
   const st = store.get();
   if (st.confirm || st.sessions.find((s) => s.id === st.view)?.state === "live") return false;
   const key = e.key.toLowerCase();
+  if (api.independentSessions) {
+    if (key !== "t") return false;
+    if (e.shiftKey) reopenLast(); else store.newTab();
+    return true;
+  }
   if (e.key === "Tab" || e.key === "PageDown" || e.key === "PageUp") {
     store.cycle(e.shiftKey || e.key === "PageUp" ? -1 : 1);
   } else if (key === "t") {
@@ -51,6 +57,7 @@ function Console() {
   const view = useStore((s) => s.view);
   const sessions = useStore((s) => s.sessions);
   const immersive = useStore((s) => s.immersive);
+  useEffect(startDevicePresence,[]);
 
   useEffect(() => {
     const unLang = api.onLangChanged(setLang);
@@ -59,7 +66,7 @@ function Console() {
       setLang(info.lang);
     });
     void api.serverStatus().then(store.setServer);
-    // 自动更新（桌面版）：设置里显示，找到新版本时齿轮上有个小点
+    // 自动更新（桌面版）：设置里显示，找到新版本时侧栏设置入口上有个小点
     const unUpdate = api.updates?.onChanged(store.setUpdate);
     void api.updates?.status().then(store.setUpdate);
     void loadDevices();
@@ -122,7 +129,7 @@ function Console() {
     <div className={`app ${immersive ? "immersive" : ""}`}>
       {!immersive && <TitleBar />}
       <main className="main">
-        {view === "grid" && sessions.length > 0 ? (
+        {api.independentSessions ? <ConnectView /> : view === "grid" && sessions.length > 0 ? (
           <GridView />
         ) : active ? (
           <SessionView key={active.id} s={active} />

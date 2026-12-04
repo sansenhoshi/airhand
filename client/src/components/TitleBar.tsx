@@ -1,20 +1,21 @@
+import { Avatar, Button, Spinner } from "./ui";
 // 标签栏：也是无边框窗口的标题栏。
 //
-// [Logo] [多屏总览] [会话标签…] [新建连接] [+]  ……空白（拖动窗口 / 双击最大化）……  [服务器状态] [设置] [— □ ×]
+// [Logo] [多屏总览] [会话标签…] [新建连接] [+]  ……空白（拖动窗口 / 双击最大化）……  [服务器状态] [— □ ×]
 //
 // macOS 上最左边是系统的红绿灯按钮（没有 Logo），右边没有窗口按钮。能点的按钮都在右边，不和红绿灯挤在一起。
 //
 // 和浏览器一样：按下就切换、拖动排序、中键关闭、关掉当前标签后显示右边的。
 // 空白处靠 Tauri 的 data-tauri-drag-region="deep" 拖动窗口：按钮、标签（role="tab"）不会触发拖动。
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { api } from "../lib/api";
+import { api, type WindowFrame } from "../lib/api";
 import { closeTab, fmtCode } from "../lib/actions";
 import { useT } from "../lib/i18n";
 import { sessionStateText } from "../lib/messages";
 import { NATIVE_WINDOW_BUTTONS } from "../lib/platform";
 import type { RemoteSession } from "../lib/session";
 import { showGrid, store, useSession, useSessionTitle, useStore } from "../lib/store";
-import { ServerIndicator, SettingsButton } from "./AppMenu";
+import { ServerIndicator } from "./AppMenu";
 import {
   IconClose,
   IconGrid,
@@ -29,18 +30,23 @@ import {
 import { Logo } from "./Logo";
 
 export function TitleBar() {
+  const t = useT();
   return (
-    <header className={`titlebar ${NATIVE_WINDOW_BUTTONS ? "native-buttons" : ""}`} data-tauri-drag-region="deep">
+    <header className={`titlebar ${api.independentSessions ? "workspace-titlebar" : ""} ${NATIVE_WINDOW_BUTTONS ? "native-buttons" : ""}`} data-tauri-drag-region="deep">
       {/* 只是标识，不能点（也是拖动窗口的地方）；macOS 这里是红绿灯 */}
-      {!NATIVE_WINDOW_BUTTONS && (
+      {!api.independentSessions && !NATIVE_WINDOW_BUTTONS && (
         <div className="brand" aria-hidden>
           <Logo size={18} />
         </div>
       )}
-      <TabStrip />
+      {api.independentSessions ? <>
+        <div className="workspace-brand" data-tauri-drag-region="deep">
+          <Logo size={22} /><div><strong>Airhand</strong><span>{t("workspace.brandHint")}</span></div>
+        </div>
+        <div className="window-drag-space" data-tauri-drag-region aria-hidden />
+      </> : <TabStrip />}
       <div className="title-actions">
         <ServerIndicator />
-        <SettingsButton />
       </div>
       {api.frame && !NATIVE_WINDOW_BUTTONS && <WindowButtons />}
     </header>
@@ -156,15 +162,15 @@ function TabStrip() {
           onPointerDown={(e) => e.button === 0 && store.setView("new")}
           {...middleClickCloses("new")}
         >
-          <span className="tab-icon">{draft.busy ? <span className="spinner tiny" /> : <IconMonitor size={15} />}</span>
+          <span className="tab-icon">{draft.busy ? <Spinner size="sm" color="current" /> : <IconMonitor size={15} />}</span>
           <span className="tab-title">{t("tabs.new")}</span>
           {/* 没有会话时它是唯一的标签，不能关 */}
           {sessions.length > 0 && <CloseButton view="new" title={t("tabs.closeDraft")} />}
         </div>
       )}
-      <button className="tab-add" title={t("tabs.newTip")} onMouseDown={keepFocus} onClick={store.newTab}>
+      <Button className="tab-add" title={t("tabs.newTip")} onMouseDown={keepFocus} onPress={store.newTab}>
         <IconPlus size={16} />
-      </button>
+      </Button>
     </div>
   );
 }
@@ -195,11 +201,13 @@ function SessionTab({
     >
       <span className="tab-icon">
         {BUSY.has(s.state) ? (
-          <span className="spinner tiny" />
+          <Spinner size="sm" color="current" />
         ) : s.state === "closed" ? (
           <IconWarn size={14} className="tab-warn" />
         ) : (
-          <span className={`avatar tiny ${s.state}`}>{name.slice(0, 1).toUpperCase()}</span>
+          <Avatar size="sm" aria-hidden className={`session-tab-avatar ${s.state}`}>
+            <Avatar.Fallback>{name.slice(0, 1).toUpperCase()}</Avatar.Fallback>
+          </Avatar>
         )}
       </span>
       <span className="tab-title">{name}</span>
@@ -210,7 +218,7 @@ function SessionTab({
 
 function CloseButton({ view, title }: { view: string; title: string }) {
   return (
-    <button
+    <Button
       className="tab-close"
       title={title}
       // 不要触发标签的切换和拖动
@@ -222,7 +230,7 @@ function CloseButton({ view, title }: { view: string; title: string }) {
       }}
     >
       <IconClose size={12} />
-    </button>
+    </Button>
   );
 }
 
@@ -242,37 +250,38 @@ const middleClickCloses = (view: string) => ({
 
 // ───────────────────────── 窗口按钮 ─────────────────────────
 
-function WindowButtons() {
+export function WindowButtons({ frame = api.frame!, ownerDocument = document, closeLabel }: {
+  frame?: WindowFrame; ownerDocument?: Document; closeLabel?: string;
+} = {}) {
   const t = useT();
-  const frame = api.frame!;
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const update = () =>
       void frame.isMaximized().then((m) => {
         setMaximized(m);
         // 没有最大化时 Linux 上画一圈细边框（系统不给无边框窗口画阴影）
-        document.documentElement.classList.toggle("maximized", m);
+        ownerDocument.documentElement.classList.toggle("maximized", m);
       });
     update();
     return frame.onResized(update);
-  }, [frame]);
+  }, [frame, ownerDocument]);
   return (
     <div className="win-buttons">
-      <button className="win-btn" title={t("window.minimize")} onMouseDown={keepFocus} onClick={() => void frame.minimize()}>
+      <Button className="win-btn" title={t("window.minimize")} onMouseDown={keepFocus} onPress={() => void frame.minimize()}>
         <IconWinMinimize />
-      </button>
-      <button
+      </Button>
+      <Button
         className="win-btn"
         title={maximized ? t("window.restore") : t("window.maximize")}
         onMouseDown={keepFocus}
-        onClick={() => void frame.toggleMaximize()}
+        onPress={() => void frame.toggleMaximize()}
       >
         {maximized ? <IconWinRestore /> : <IconWinMaximize />}
-      </button>
+      </Button>
       {/* 和系统的关闭按钮一样：有会话时先确认（见 App 里的 onCloseRequested） */}
-      <button className="win-btn close" title={t("window.close")} onClick={() => void frame.close()}>
+      <Button className="win-btn close" title={closeLabel ?? t("window.close")} onPress={() => void frame.close()}>
         <IconWinClose />
-      </button>
+      </Button>
     </div>
   );
 }

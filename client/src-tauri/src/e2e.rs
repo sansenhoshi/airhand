@@ -93,6 +93,87 @@ struct Report {
     mic: Option<MicState>,
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a local relay and an interactive Windows desktop"]
+async fn e2e_native_authenticated_session_handoff() {
+    use airhand_link::controller::{Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed};
+    use std::sync::{Mutex, atomic::{AtomicU32, Ordering}};
+
+    #[derive(Default)]
+    struct ConsoleObserver { events: Mutex<Vec<SessionEvent>>, web_video: AtomicU32 }
+    impl SessionUi for ConsoleObserver {
+        fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+            if media::VideoHeader::decode(&packet).is_some() { self.web_video.fetch_add(1, Ordering::Relaxed); }
+            Ok(())
+        }
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> { self.events.lock().unwrap().push(event); Ok(()) }
+    }
+    // This only changes the test process's in-memory policy.
+    crate::host::ending::set_lock_on_end(false);
+    let hub = status::new_hub();
+    let _host = HostService::start(hub.clone(), HostCode::default());
+    let (code, pairing) = wait_host(&hub).await;
+    let (status_tx, mut status_rx) = tokio::sync::watch::channel(ServerState::Connecting);
+    let service = Arc::new(ControllerService::start(crate::config::link(), tokio::runtime::Handle::current(),
+        Arc::new(move |state| { let _ = status_tx.send(state); }), Arc::new(|_| {}), Identity::generate()));
+    tokio::time::timeout(Duration::from_secs(15), status_rx.wait_for(|state| matches!(state, ServerState::Connected))).await.unwrap().unwrap();
+    let observer = Arc::new(ConsoleObserver::default());
+    let mut resume = None;
+    let mut host_key = None;
+    for attempt in 0..2 {
+        let mut options = ConnectOptions {
+            pairing: if attempt == 0 { pairing.clone() } else { None }, resume, host_key,
+            settings: QualitySettings { codec: Codec::H265, fps: 60, bitrate_kbps: 12000, max_short: 1440, ..Default::default() },
+            audio: false, ..Default::default()
+        };
+        let ui = crate::native::wrap(service.clone(), observer.clone(), &code.to_string(), &mut options, true);
+        let info = service.connect(&code.to_string(), options, ui,
+            Frontend::Desktop { clipboard: Box::new(crate::clipboard::ClipSync::new()), sync: true }).await.unwrap();
+        assert!(info.native_window, "normal authenticated connect did not select the native presenter");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let metrics = loop {
+            if let Some(metrics) = crate::native::test_metrics(info.sid) {
+                if metrics.0 >= 3 && metrics.1 > 0 { break metrics; }
+            }
+            assert!(Instant::now() < deadline, "authenticated session did not present actual captured video");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(hub.borrow().host.controllers.len(), 1, "native handoff created a second host session");
+        assert!(crate::native::test_embedded_presenter(info.sid), "session presenter must stay embedded instead of opening a standalone Win32 window");
+        assert_eq!(observer.web_video.load(Ordering::Relaxed), 0, "video leaked back into the WebView decoder");
+        let displays = observer.events.lock().unwrap().iter().find_map(|event| {
+            if let SessionEvent::Hello { displays, .. } = event { Some(displays.clone()) } else { None }
+        }).unwrap();
+        if let Some(display) = displays.get(1) {
+            service.command(Command::Display { sid: info.sid, index: display.index }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let switched = observer.events.lock().unwrap().iter().any(|event| matches!(event, SessionEvent::Displays { current, .. } if *current == display.index));
+                let advanced = crate::native::test_metrics(info.sid).is_some_and(|after| after.0 > metrics.0 && after.1 > 0);
+                if switched && advanced { break; }
+                assert!(Instant::now() < deadline, "display switch did not produce native output");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            eprintln!("native authenticated attempt={attempt} sid={} actual swapchain={metrics:?} switched display={} host_sessions=1 web_video_packets=0", info.sid, display.index);
+        } else {
+            eprintln!("native authenticated attempt={attempt} sid={} actual swapchain={metrics:?} host_sessions=1 web_video_packets=0 (only one display available)", info.sid);
+        }
+        resume = Some(info.resume); host_key = Some(info.host_key);
+        service.command(Command::Disconnect { sid: info.sid }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::native::test_metrics(info.sid).is_some() {
+            assert!(Instant::now() < deadline, "disconnected native window was retained");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let encoders: Vec<_> = observer.events.lock().unwrap().iter().filter_map(|event| {
+        if let SessionEvent::Encoder { codec, name, .. } = event { Some((*codec, name.clone())) } else { None }
+    }).collect();
+    assert!(encoders.iter().any(|(codec, _)| *codec == Codec::H265), "actual capture did not use H.265: {encoders:?}");
+    eprintln!("native authenticated connect/disconnect/resume passed; actual host encoders={encoders:?}");
+}
+
 /// 用配对码连上被控端 `code`（请求编号 `req_id`），做完端到端握手。和真正的控制端一样：开始时的画质和声音在握手里
 async fn open_session(
     sig: &mut Signal,
@@ -434,6 +515,7 @@ async fn e2e_roundtrip() {
             }
             // 防窥模式（装了虚拟显示器驱动的 Windows、有辅助功能权限的 macOS 被控端能开）：这个测试不开
             HostMsg::Privacy { state, detail } => println!("防窥模式: {state:?} {detail:?}"),
+            HostMsg::ClipboardImage { .. } => {}
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {

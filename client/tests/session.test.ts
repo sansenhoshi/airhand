@@ -54,6 +54,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt,
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
+    getForceRelay: () => storeState.forceRelay ?? false,
     store: { get: () => storeState },
     toProblem: (e: any) => e,
     api: {
@@ -64,8 +65,8 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" ? [c.cmd, c.sid, c.settings]
-          : c.cmd === "mic" ? [c.cmd, c.sid, c.enabled]
-          : c.cmd === "privacy" ? [c.cmd, c.sid, c.on]
+          : c.cmd === "mic" || c.cmd === "audio" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "privacy" || c.cmd === "forceRelay" ? [c.cmd, c.sid, c.on]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : [c.cmd, c.sid],
         );
@@ -93,6 +94,22 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   return { session, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
+test("force relay is included in new connections and synchronized if changed during the handshake", async () => {
+  const options: any[] = [];
+  let finish: (value: any) => void = () => {};
+  const h = sessionHarness((_code, _resume, opts) => {
+    options.push(opts);
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  h.store.forceRelay = true;
+  const connecting = h.session.start();
+  assert.equal(options[0].forceRelay, true);
+  h.store.forceRelay = false;
+  finish({ sid: 7, resume: [], hostName: "host", hostOs: "Windows" });
+  await connecting;
+  assert.ok(h.calls.some((c) => c[0] === "forceRelay" && c[1] === 7 && c[2] === false));
+});
+
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
   const { session } = sessionHarness();
   const pieces: string[] = [];
@@ -104,6 +121,28 @@ test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8"
     assert.ok(Array.from(piece).length <= 512);
     assert.equal(Buffer.from(piece, "utf8").toString("utf8"), piece);
   }
+});
+
+test("display selection highlights the requested screen immediately, sends without delay and settles on acknowledgement", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [
+    { index: 0, name: "A", x: 0, y: 0, width: 1600, height: 900, primary: true },
+    { index: 1, name: "B", x: 1600, y: 0, width: 1600, height: 900, primary: false },
+  ];
+  Object.assign(s, { sid: 7, state: "live", displays, currentDisplay: 0, wantName: "A", releaseAll() {} });
+  s.selectDisplay(1);
+  assert.equal(s.targetDisplay, 1);
+  assert.equal(s.switchingDisplay, true);
+  assert.equal(s.currentDisplay, 0, "keep the acknowledged screen until the host confirms the switch");
+  assert.deepEqual(h.calls.filter((c) => c[0] === "view").at(-1), ["view", 7, [{ display: 1, maxShort: 0 }]]);
+  s.onEvent({ type: "displays", displays, current: 1, shown: [1] });
+  assert.equal(s.switchingDisplay, false);
+  assert.equal(s.targetDisplay, 1);
+  s.selectDisplay(0);
+  assert.equal(s.switchingDisplay, true);
+  s.selectDisplay(1);
+  assert.equal(s.switchingDisplay, false, "selecting the current screen cancels the pending UI state");
 });
 
 test("Closed before connect reply cannot resurrect SID, erase reason or remember a device", async () => {
@@ -419,14 +458,28 @@ test("开始时的画质和要不要声音在连接选项里（对方在握手�
   assert.equal(enabled, 1);
   assert.deepEqual(h.calls.filter((c) => Array.isArray(c) && (c[0] === "audio" || c[0] === "settings")), []);
 
-  // 不在前台（例如切到了别的标签）：开始时不要声音
+  // 不在前台（例如切到了别的标签）：连接时也按声音开关开始播放
   let opts2: any;
   const h2 = sessionHarness(async (_code, _resume, o) => {
     opts2 = o;
     return granted;
   });
-  Object.assign(h2.session, { settings, audioEnabled: true, foreground: false });
+  let backgroundEnabled = 0;
+  Object.assign(h2.session, {
+    settings, audioEnabled: true, foreground: false,
+    audio: { enable() { backgroundEnabled++; }, disable() {} },
+  });
   await h2.session.start();
+  assert.equal(opts2.audio, true);
+  assert.equal(backgroundEnabled, 1);
+
+  // 显式静音的会话在连接时仍然不请求声音
+  const h3 = sessionHarness(async (_code, _resume, o) => {
+    opts2 = o;
+    return granted;
+  });
+  Object.assign(h3.session, { settings, audioEnabled: false, foreground: false });
+  await h3.session.start();
   assert.equal(opts2.audio, false);
 });
 
@@ -617,7 +670,7 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   assert.deepEqual(hidden, [false, false, false, false], "一直没有改发相对移动");
 });
 
-test("麦克风：对方说了能接、开关打开、正在查看时才告诉对方打开；对方 ready 才采集；切走、断开、本机不允许时关掉", async () => {
+test("麦克风：开关打开且对方能接时启用，ready 才采集；切走保持传输，断开或本机不允许时关掉", async () => {
   const h = sessionHarness();
   const s = h.session;
   const capture: string[] = [];
@@ -658,12 +711,12 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   assert.deepEqual(capture, ["start", "stop"]);
   assert.equal(s.micDetail, "0x8889000A");
   s.onEvent({ type: "mic", state: "ready", detail: null });
-  // 切到别的标签：对方放开设备，切回来再打开
+  // 切到别的标签或窗口：继续采集，不向对方发送关闭或重新打开
   s.setForeground(false);
-  assert.deepEqual(mics(), [true, false]);
-  assert.deepEqual(capture, ["start", "stop", "start", "stop"]);
+  assert.deepEqual(mics(), [true]);
+  assert.deepEqual(capture, ["start", "stop", "start"]);
   s.setForeground(true);
-  assert.deepEqual(mics(), [true, false, true]);
+  assert.deepEqual(mics(), [true]);
   // 本机不允许用麦克风：开关关掉、告诉对方，原因留着；再打开时清掉
   s.setMicEnabled(false);
   refuse = "denied";
@@ -672,7 +725,7 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   assert.equal(s.micError, "denied");
   assert.equal(s.micEnabled, false);
   assert.equal(s.micLive, false);
-  assert.deepEqual(mics(), [true, false, true, false, true, false]);
+  assert.deepEqual(mics(), [true, false, true, false]);
   refuse = null;
   s.setMicEnabled(true);
   assert.equal(s.micError, null);
@@ -687,6 +740,65 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   s.micState = "unsupported";
   s.syncMic();
   assert.equal(mics().length, sent);
+});
+
+test("多个会话同时保持声音和麦克风，焦点和可见性切换不中断；开关和断开只影响对应会话", () => {
+  const makeSession = (sid: number, foreground: boolean) => {
+    const h = sessionHarness();
+    const media: string[] = [];
+    const s = h.session;
+    Object.assign(s, {
+      sid, state: "live", foreground, audioEnabled: true, audioOn: false, audioError: null,
+      avSync: true, micEnabled: true, micOn: false, micCapturing: false, micState: "ready", micError: null,
+      audio: { enable() { media.push("play"); }, disable() { media.push("mute"); } },
+      mic: { async start() { media.push("record"); }, stop() { media.push("stop"); } },
+      view: { setSync() {}, requestKeyframe() {} }, pushSettings() {},
+    });
+    delete s.syncAudio;
+    delete s.syncMic;
+    delete s.applySyncState;
+    s.syncAudio();
+    s.syncMic();
+    return { ...h, media };
+  };
+  const a = makeSession(7, true), b = makeSession(8, false);
+  for (const h of [a, b]) {
+    assert.deepEqual(h.media, ["play", "record"], "后台会话也立即启用声音和麦克风");
+    assert.deepEqual(h.calls, [["audio", h.session.sid, true], ["mic", h.session.sid, true]]);
+  }
+
+  for (const [first, second] of [[a, b], [b, a], [a, b]]) {
+    first.session.setForeground(false);
+    first.session.setVisible(false);
+    second.session.setForeground(true);
+    second.session.setVisible(true);
+  }
+  b.session.setForeground(false); // 切到其它应用，两个会话都不在前台
+  for (const h of [a, b]) {
+    assert.deepEqual(h.media, ["play", "record"]);
+    assert.equal(h.calls.length, 2, "切换工具栏、窗口或后台标签不发送音频开关命令");
+    assert.equal(h.session.micLive, true);
+    assert.equal(h.session.syncOn, true, "后台音画同步继续运行");
+  }
+
+  a.session.setAudioEnabled(false);
+  assert.deepEqual(a.media, ["play", "record", "mute"]);
+  assert.equal(a.session.micLive, true, "关闭声音不关闭麦克风");
+  a.session.setMicEnabled(false);
+  assert.deepEqual(a.media, ["play", "record", "mute", "stop"]);
+  assert.deepEqual(b.media, ["play", "record"], "另一个窗口的声音和麦克风不受影响");
+  a.session.setAudioEnabled(true);
+  a.session.setMicEnabled(true);
+  assert.deepEqual(a.media, ["play", "record", "mute", "stop", "play", "record"]);
+  assert.deepEqual(a.calls.slice(-4), [["audio", 7, false], ["mic", 7, false], ["audio", 7, true], ["mic", 7, true]]);
+
+  const sent = a.calls.length;
+  a.session.sid = null;
+  a.session.syncAudio();
+  a.session.syncMic();
+  assert.deepEqual(a.media.slice(-2), ["mute", "stop"]);
+  assert.equal(a.calls.length, sent, "断线后只停止本机播放和采集，不向已断开的会话发命令");
+  assert.deepEqual(b.media, ["play", "record"]);
 });
 
 test("防窥模式：对方说了状态才能开；打开时先显示正在打开；开着时重连在连接选项里带上；对方说没能打开就关掉", async () => {

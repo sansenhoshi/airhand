@@ -11,11 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, watch};
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -44,6 +46,8 @@ use crate::status::{HostStatus, ServiceStatus, StatusHub};
 /// 但没有 `FILE_CREATE_PIPE_INSTANCE`（0x12019b = 读 + 写数据，不含 FILE_APPEND_DATA），不能再开一个同名的
 /// 管道实例冒充被控端
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)";
+// 留出保存整份“我的设备”列表的空间，同时限制解析前的分配。
+const MAX_COMMAND_BYTES: usize = 1 << 20;
 
 /// 本进程所在的会话
 pub(super) fn my_session() -> u32 {
@@ -73,6 +77,8 @@ pub struct AgentStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ToAgent {
+    /// 控制中心的强制中转偏好（安装目录的配置由服务写入）。
+    SetForceRelay { on: bool },
     KickAll,
     NewCode,
     SetAutostart {
@@ -85,8 +91,11 @@ pub enum ToAgent {
     },
     /// 换一个配对码（暂停了的配对随之恢复）
     NewPairingCode,
-    /// 忘掉所有配对过的控制端
-    ForgetPaired,
+    /// 撤销指定控制端的配对
+    RevokePairing {
+        key: airhand_proto::handshake::PublicKey,
+        since: i64,
+    },
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
     SaveControllerKey {
         key: String,
@@ -95,7 +104,7 @@ pub enum ToAgent {
     SetLanguage {
         lang: crate::i18n::Lang,
     },
-    /// 托盘菜单里的"结束远程后锁屏"（见 `crate::host::ending`）：写进 config.toml，马上生效
+    /// 设置页里的"结束远程后锁屏"（见 `crate::host::ending`）：写进 config.toml，马上生效
     SetLockOnEnd {
         on: bool,
     },
@@ -224,7 +233,7 @@ async fn serve_on(name: String, hub: StatusHub, agent: Agent) {
 
 async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
-    let mut lines = BufReader::new(r).lines();
+    let mut lines = FramedRead::new(r, LinesCodec::new_with_max_length(MAX_COMMAND_BYTES));
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
     let mut link_rx = crate::config::watch_link();
@@ -245,8 +254,8 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
             r = hub_rx.changed() => r?,
             r = auto_rx.changed() => r?,
             r = link_rx.changed() => r?,
-            line = lines.next_line() => {
-                let Some(line) = line? else { return Ok(()) };
+            line = lines.next() => {
+                let Some(line) = line.transpose()? else { return Ok(()) };
                 match serde_json::from_str::<ToAgent>(&line) {
                     Ok(msg) => handle(msg, &agent, &hub).await,
                     Err(e) => warn!("invalid message from the tray: {e}"),
@@ -259,6 +268,13 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
 async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
     let (cmds, autostart) = (&agent.cmds, &agent.autostart);
     match msg {
+        ToAgent::SetForceRelay { on } => {
+            match tokio::task::spawn_blocking(move || crate::config::save_force_relay(on)).await {
+                Ok(Ok(())) => info!(on, "force-relay preference saved"),
+                Ok(Err(e)) => warn!("can't save force-relay preference: {e:#}"),
+                Err(e) => warn!("can't save force-relay preference: {e}"),
+            }
+        }
         ToAgent::KickAll => {
             let _ = cmds.send(HostCmd::KickAll);
         }
@@ -269,9 +285,13 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.new_pairing_code()).await;
         }
-        ToAgent::ForgetPaired => {
+        ToAgent::RevokePairing { key, since } => {
             let gate = agent.gate.clone();
-            let _ = tokio::task::spawn_blocking(move || gate.forget_paired()).await;
+            match tokio::task::spawn_blocking(move || gate.revoke_pairing(key, since)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("can't save the revoked pairing: {e:#}"),
+                Err(e) => warn!("can't revoke the pairing: {e}"),
+            }
         }
         ToAgent::SaveControllerKey { key } => {
             let r =
@@ -540,6 +560,26 @@ mod tests {
     use super::*;
     use crate::status;
 
+    #[tokio::test]
+    async fn command_reader_enforces_byte_limit() {
+        let input = "a".repeat(MAX_COMMAND_BYTES) + "\n";
+        let mut lines = FramedRead::new(
+            input.as_bytes(),
+            LinesCodec::new_with_max_length(MAX_COMMAND_BYTES),
+        );
+        assert_eq!(
+            lines.next().await.unwrap().unwrap().len(),
+            MAX_COMMAND_BYTES
+        );
+
+        let input = "a".repeat(MAX_COMMAND_BYTES + 1);
+        let mut lines = FramedRead::new(
+            input.as_bytes(),
+            LinesCodec::new_with_max_length(MAX_COMMAND_BYTES),
+        );
+        assert!(lines.next().await.unwrap().is_err());
+    }
+
     /// 被控端一侧和托盘一侧的消息往返。管道的所有者是运行测试的用户：托盘本来会拒绝它（不是 SYSTEM），这里不检查
     #[tokio::test]
     async fn status_and_commands() {
@@ -547,10 +587,16 @@ mod tests {
         let hub = status::new_hub();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let autostart = Arc::new(watch::Sender::new(true));
+        let gate = DesktopGate::load(hub.clone());
+        use airhand_link::host::Gate;
+        use airhand_link::secure::{Identity, hex};
+        let (first_controller, second_controller) = (*Identity::generate().public(), *Identity::generate().public());
+        assert!(gate.begin_pairing().unwrap().complete(first_controller, "PC"));
+        assert!(gate.begin_pairing().unwrap().complete(second_controller, "PC"));
         let agent = Agent {
             cmds: cmd_tx,
             autostart,
-            gate: DesktopGate::load(hub.clone()),
+            gate: gate.clone(),
         };
         tokio::spawn(serve_on(name.clone(), hub.clone(), agent));
 
@@ -574,17 +620,33 @@ mod tests {
         let first = next().await;
         assert_eq!((first.host.code, first.host.controllers.len()), (None, 0));
         assert!(first.autostart);
+        assert_eq!(first.host.paired_controllers.len(), 2);
+        send_line(&mut w, &ToAgent::RevokePairing {
+            key: first_controller,
+            since: first.host.paired_controllers[0].since,
+        })
+        .await
+        .unwrap();
+        let paired = next().await.host.paired_controllers;
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].key, hex(&second_controller));
+        assert!(!gate.is_known(&first_controller));
+        assert!(gate.is_known(&second_controller));
 
         hub.send_modify(|s| s.host.code = Some(123_456));
         assert_eq!(next().await.host.code, Some(123_456));
 
-        // 托盘菜单里关掉"结束远程后锁屏"：被控端记下，托盘里跟着变
+        // 设置页关掉"结束远程后锁屏"：被控端记下，状态跟着变
         send_line(&mut w, &ToAgent::SetLockOnEnd { on: false })
             .await
             .unwrap();
         assert_eq!(next().await.host.lock_on_end, Some(false));
         assert!(!crate::host::ending::lock_on_end());
-        crate::host::ending::set_lock_on_end(true);
+        send_line(&mut w, &ToAgent::SetLockOnEnd { on: true })
+            .await
+            .unwrap();
+        assert_eq!(next().await.host.lock_on_end, Some(true));
+        assert!(crate::host::ending::lock_on_end());
 
         send_line(&mut w, &ToAgent::NewCode).await.unwrap();
         let cmd = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())

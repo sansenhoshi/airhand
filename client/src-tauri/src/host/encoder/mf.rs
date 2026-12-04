@@ -35,6 +35,16 @@ fn subtype(c: Codec) -> GUID {
     }
 }
 
+/// Match both BGRA conversion paths and signal the same interpretation in the bitstream.
+fn set_colorimetry(media: &IMFMediaType) -> windows::core::Result<()> {
+    unsafe {
+        media.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        media.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        media.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        media.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+    }
+}
+
 /// mfplat.dll 是延迟加载的：先确认系统里有它（Windows N 版可能没有），否则调用会直接崩溃。
 fn mf_available() -> bool {
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -589,6 +599,7 @@ impl MfEncoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps as u32, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            set_colorimetry(&out)?;
             match codec {
                 Codec::H264 => {
                     out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?
@@ -610,6 +621,7 @@ impl MfEncoder {
             inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
+            set_colorimetry(&inp)?;
             transform
                 .SetInputType(0, &inp, 0)
                 .context("SetInputType(NV12)")?;
@@ -1035,6 +1047,89 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
     };
+
+    /// Inspect the encoded stream, not just the requested Media Foundation attributes.
+    #[test]
+    #[ignore = "requires a hardware encoder and ffprobe on PATH"]
+    fn hardware_bitstream_signals_bt709_limited_range() {
+        ensure_init().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut tested = 0;
+        for codec in [Codec::H264, Codec::H265, Codec::AV1] {
+            for activate in enum_hardware(codec) {
+                let name = friendly_name(&activate);
+                let mut encoder = match unsafe {
+                    MfEncoder::open(
+                        activate.clone(),
+                        &name,
+                        codec,
+                        256,
+                        256,
+                        30,
+                        3000,
+                        None,
+                        None,
+                    )
+                } {
+                    Ok(encoder) => encoder,
+                    Err(error) => {
+                        println!("{name} {codec:?}: unavailable: {error:#}");
+                        continue;
+                    }
+                };
+                let mut stream = Vec::new();
+                let pixels = [32, 96, 192, 255].repeat(256 * 256);
+                for frame in 0..6 {
+                    if let Some(encoded) = encoder.encode(&pixels, frame == 0).unwrap() {
+                        stream.extend_from_slice(&encoded.data);
+                    }
+                }
+                assert!(!stream.is_empty(), "{name} {codec:?}: no output");
+                let format = match codec {
+                    Codec::H264 => "h264",
+                    Codec::H265 => "hevc",
+                    Codec::AV1 => "obu",
+                    Codec::Unknown(_) => unreachable!(),
+                };
+                let path = directory.path().join(format!("colors.{format}"));
+                std::fs::write(&path, &stream).unwrap();
+                let probe = std::process::Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        format,
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=color_range,color_space,color_transfer,color_primaries",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(&path)
+                    .output()
+                    .expect("ffprobe must be on PATH");
+                assert!(
+                    probe.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+                let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+                let color = &metadata["streams"][0];
+                println!("{name} {codec:?}: {color}");
+                for (field, value) in [
+                    ("color_range", "tv"),
+                    ("color_space", "bt709"),
+                    ("color_transfer", "bt709"),
+                    ("color_primaries", "bt709"),
+                ] {
+                    assert_eq!(color[field], value, "{name} {codec:?}: {field}");
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested > 0, "no hardware encoder was tested");
+    }
 
     /// 每块显卡（不含软件渲染）上带视频支持的设备。没有显卡的机器上为空
     fn sources() -> Vec<(String, Arc<D3dSource>)> {

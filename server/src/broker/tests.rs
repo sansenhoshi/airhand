@@ -27,6 +27,7 @@ use super::tokens::{ct_eq, hmac_sha256};
 use super::*;
 
 mod relay_bench;
+mod presence_tests;
 
 /// 认得所有控制端的被控端（测试用：省掉配对）
 struct KnownGate(Identity);
@@ -311,6 +312,7 @@ async fn the_client_reports_the_servers_signal_version() {
         write_msg(
             &mut send,
             &ServerHello {
+                capabilities: None,
                 version,
                 file_limit: None,
             },
@@ -965,7 +967,7 @@ async fn session_lane_limits_reject_oversized_control_and_wrong_lanes() {
             establish(&ctrl_router, &ctrl.conn, grant.session_id, initiator)
         );
         let ((mut host_io, _), mut link) = (host_io.unwrap(), link.unwrap());
-        let text = "x".repeat(100_000);
+        let text = "  <example> & \"quoted\"\r\n\tvalue = '<tag>'\n".repeat(2_500);
         // 大剪贴板在大块通道上有效。
         let mut frame = framing::encode(&ControllerMsg::Clipboard { text: text.clone() });
         link.bulk.1.seal_frame(&mut frame).unwrap();
@@ -1378,6 +1380,27 @@ async fn a_host_that_isnt_ready_is_answered_like_an_unknown_code() {
         assert!(t.elapsed() >= Duration::from_millis(400), "{code}");
     }
     assert_eq!(broker.failure_count(ip), 2);
+}
+
+#[tokio::test]
+async fn parallel_connections_share_the_remaining_guess_budget() {
+    let (broker, cfg) = start().await;
+    let ip = limiter_key("127.0.0.1".parse().unwrap());
+    for _ in 1..FAIL_LIMIT {
+        broker.record_failure(ip);
+    }
+    let mut first = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+    let mut second = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+    let (first, second) = tokio::join!(
+        ask(&mut first, 1, CODE_MIN, None),
+        ask(&mut second, 1, CODE_MIN, None),
+    );
+    assert!(matches!(
+        (first, second),
+        (Err(ConnectError::NotFound), Err(ConnectError::RateLimited))
+            | (Err(ConnectError::RateLimited), Err(ConnectError::NotFound))
+    ));
+    assert_eq!(broker.failure_count(ip), FAIL_LIMIT);
 }
 
 /// 未知通道和重复常驻流都被拒绝。控制通道结束时，其他通道随会话一起关闭。
@@ -1795,6 +1818,92 @@ async fn controller_service_gets_audio_over_datagrams() {
     drop(session);
 }
 
+#[tokio::test]
+async fn clipboard_images_cross_the_relay_both_ways() {
+    use airhand_link::controller::{Clip, ClipboardSync};
+    use airhand_proto::session::HostMsg;
+
+    struct Ui;
+    impl SessionUi for Ui {
+        fn packet(&self, _: Vec<u8>) -> Result<(), UiClosed> {
+            Ok(())
+        }
+        fn event(&self, _: SessionEvent) -> Result<(), UiClosed> {
+            Ok(())
+        }
+    }
+
+    struct Clipboard {
+        copied: Option<Clip>,
+        received: mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl ClipboardSync for Clipboard {
+        fn poll(&mut self) -> Option<Clip> {
+            self.copied.take()
+        }
+        fn apply(&self, _: String) {}
+        fn apply_image(&self, png: Vec<u8>) {
+            let _ = self.received.send(png);
+        }
+    }
+
+    let (_broker, cfg) = start().await;
+    let (mut host, id) = register(&cfg, None).await;
+    let svc = ControllerService::start(
+        Arc::new(cfg.clone()),
+        tokio::runtime::Handle::current(),
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+        Identity::generate(),
+    );
+    let (tx, mut received) = mpsc::unbounded_channel();
+    // The desktop clipboard tests cover PNG decoding. Here the relay must
+    // preserve the complete payload in both directions without interpreting it.
+    let from_controller: Vec<u8> = (0..400_000).map(|n| (n % 251) as u8).collect();
+    let from_host: Vec<u8> = (0..500_000).map(|n| (n % 241) as u8).collect();
+    let code = id.code.to_string();
+    let connecting = async {
+        loop {
+            let result = svc
+                .connect(
+                    &code,
+                    ConnectOptions::default(),
+                    Arc::new(Ui),
+                    Frontend::Desktop {
+                        clipboard: Box::new(Clipboard {
+                            copied: Some(Clip::Image(from_controller.clone().into())),
+                            received: tx.clone(),
+                        }),
+                        sync: true,
+                    },
+                )
+                .await;
+            match result {
+                Err(Problem::NotConnected) => tokio::time::sleep(Duration::from_millis(20)).await,
+                result => return result.unwrap(),
+            }
+        }
+    };
+    let gate = KnownGate(Identity::generate());
+    let (router, _router) = Router::start(&host.conn);
+    let accepting = async {
+        let msg = next(&mut host).await;
+        let (inc, kick) = incoming(&host, &router, id.code, msg);
+        let (session, _) = HostStreams::open(&inc, 2, 16, &gate).await.unwrap();
+        (session, kick)
+    };
+    let (_, (mut session, _kick)) = timeout(Duration::from_secs(10), async {
+        tokio::join!(connecting, accepting)
+    })
+    .await
+    .expect("session did not start");
+
+    session.out.send(&HostMsg::ClipboardImage { png: from_host.clone() }).unwrap();
+    let on_host = timeout(Duration::from_secs(5), session.incoming.recv()).await.unwrap();
+    assert!(matches!(on_host, Some(Request::ClipboardImage(png)) if png == from_controller));
+    assert_eq!(timeout(Duration::from_secs(5), received.recv()).await.unwrap(), Some(from_host));
+}
+
 /// 剪贴板里的文件经过中转，两个方向：被控端复制、控制端（网页版那样由界面取）粘贴；控制端复制、被控端粘贴。
 /// 控制端刚公告了文件时，之后的输入等被控端放好了才发；一次粘贴超过中转的上限时读不了，控制端的界面知道为什么
 #[tokio::test]
@@ -2195,6 +2304,21 @@ async fn released_codes_cannot_be_reclaimed() {
 /// 画面接着来；直连恢复之后再换回去。整个过程中画面的序号只增不减，跳过了帧的地方界面拿到的是关键帧
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
+    exercise_direct_path_policy(false, false).await;
+}
+
+#[tokio::test]
+async fn direct_path_starts_on_forced_relay_and_resumes_live() {
+    exercise_direct_path_policy(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_path_works_when_only_the_host_can_initiate() {
+    exercise_direct_path_policy(false, true).await;
+}
+
+async fn exercise_direct_path_policy(force_relay: bool, reverse_only: bool) {
+    use airhand_link::controller::Command;
     use airhand_link::host::{Acks, DirectHub, HostLink};
     use airhand_proto::media::{self, VideoHeader};
     use airhand_proto::session::{Codec, HostMsg, Notice};
@@ -2264,7 +2388,11 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
             match svc
                 .connect(
                     &code,
-                    ConnectOptions::default(),
+                    ConnectOptions {
+                        force_relay,
+                        disable_direct_outbound: reverse_only,
+                        ..Default::default()
+                    },
                     ui.clone(),
                     Frontend::Browser,
                 )
@@ -2384,7 +2512,14 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
         .unwrap();
     };
 
-    // 本机上直连比中转快：画面换到直连上
+    if force_relay {
+        wait_for(&mut direct, false, 6).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*direct.borrow(), Some(false));
+        assert_eq!(paths.changed.load(Ordering::Relaxed), 0);
+        svc.command(Command::ForceRelay { sid: info.sid, on: false }).unwrap();
+    }
+    // 健康直连优先：画面换到直连上
     wait_for(&mut direct, true, 10).await;
     assert_eq!(paths.lost.load(Ordering::Relaxed), 0);
     assert!(paths.changed.load(Ordering::Relaxed) >= 1);
@@ -2413,6 +2548,14 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     host.punch.only_to(None);
     wait_for(&mut direct, true, 15).await;
     assert!(keyframes.load(Ordering::Relaxed) >= at);
+
+    // 控制中心强制中转：不结束会话，关闭直连；取消后重新建链。
+    svc.command(Command::ForceRelay { sid: info.sid, on: true }).unwrap();
+    wait_for(&mut direct, false, 6).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(*direct.borrow(), Some(false), "force relay must stay in effect");
+    svc.command(Command::ForceRelay { sid: info.sid, on: false }).unwrap();
+    wait_for(&mut direct, true, 10).await;
 
     stop.store(true, Ordering::Relaxed);
     pump.await.unwrap().unwrap();

@@ -11,7 +11,8 @@
 //
 // 全屏和主窗口一样（actions.ts 的 applyFullscreen）：网页全屏 + 键盘锁定（Win、Alt+Tab 等发给对方）+ 窗口全屏；
 // macOS 桌面版只有窗口全屏（弹出窗口用的是系统全屏）。
-import { api } from "./api";
+import { api, type WindowFrame } from "./api";
+import { registerThemeDocument } from "./theme";
 import { OS } from "./platform";
 
 /** 等弹出窗口的空白页准备好最多这么久 */
@@ -56,6 +57,7 @@ export class Popout {
   ready = false;
   closed = false;
   fullscreen = false;
+  frame: WindowFrame | null = null;
 
   /** 准备好了：可以往里面放 canvas 了 */
   onReady: (() => void) | null = null;
@@ -65,6 +67,7 @@ export class Popout {
   onResize: (() => void) | null = null;
   /** 全屏变了（界面刷新） */
   onChange: (() => void) | null = null;
+  onFocus: ((focused: boolean) => void) | null = null;
 
   private readonly abort = new AbortController();
   private closedTimer: ReturnType<typeof setInterval> | undefined;
@@ -74,7 +77,7 @@ export class Popout {
   /** 最近一次量到的显示区域（窗口最小化时量不到） */
   private lastViewport: { w: number; h: number } | null = null;
 
-  private constructor(label: string, win: Window, title: string) {
+  private constructor(label: string, win: Window, title: string, readonly sessionWindow = false) {
     this.label = label;
     this.win = win;
     opened.add(this);
@@ -86,8 +89,8 @@ export class Popout {
    * 打开一个弹出窗口（要在用户操作里调用：浏览器只在点击这类操作里让开新窗口）。打不开（被拦住了）时为 null。
    * 返回时还没准备好，准备好了调用 onReady
    */
-  static open(title: string): Popout | null {
-    const label = `popout-${Date.now().toString(36)}-${(seq++).toString(36)}`;
+  static open(title: string, sessionWindow = false): Popout | null {
+    const label = `popout-${sessionWindow ? "session-" : ""}${Date.now().toString(36)}-${(seq++).toString(36)}`;
     // 桌面版：位置大小由 Rust 定（放到控制台不在的那个显示器上）；网页版：和主窗口差不多大
     const features =
       api.kind === "desktop"
@@ -99,7 +102,7 @@ export class Popout {
     } catch (e) {
       console.warn("can't open a popout window", e);
     }
-    return win ? new Popout(label, win, title) : null;
+    return win ? new Popout(label, win, title, sessionWindow) : null;
   }
 
   /** 等新窗口的空白页加载完（WebView 新建的窗口可能还要再导航一次到 about:blank#label，在那之前放进去的东西会被冲掉） */
@@ -129,9 +132,13 @@ export class Popout {
     const win = this.win;
     const doc = win.document;
     this.doc = doc;
+    if (this.sessionWindow) void api.popouts?.windowFrame?.(this.label).then((frame) => {
+      if (!this.closed) { this.frame = frame; this.onChange?.(); }
+    }).catch(() => {});
     doc.title = title;
     const html = doc.documentElement;
     html.lang = document.documentElement.lang;
+    this.abort.signal.addEventListener("abort", registerThemeDocument(doc), { once: true });
     // 系统的 class（样式里有区分）；主窗口别的状态（最大化等）和这里无关
     for (const c of document.documentElement.classList) if (c.startsWith("os-")) html.classList.add(c);
     // 样式表：开发时是 <style>，打包后是 <link>（相对地址：换成绝对的，空白页的基准地址不一定是主窗口的）
@@ -145,7 +152,7 @@ export class Popout {
       d.className = cls;
       return d;
     };
-    this.root = div("popout");
+    this.root = div(this.sessionWindow ? "app session-window-app" : "popout");
     const stage = div("stage popout-stage");
     this.host = div("canvas-host");
     this.screen = div("remote-screen");
@@ -153,10 +160,16 @@ export class Popout {
     this.ui = div("popout-ui");
     this.host.appendChild(this.screen);
     stage.appendChild(this.host);
-    this.root.append(stage, this.ui);
+    if (this.sessionWindow) {
+      this.ui.className = "main session-window-content";
+      this.root.append(this.ui);
+    } else this.root.append(stage, this.ui);
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
+    if (api.popouts?.onFocusChanged) {
+      signal.addEventListener("abort", api.popouts.onFocusChanged(this.label, (focused) => this.onFocus?.(focused)), { once: true });
+    }
     // 显示区域变了：用这个窗口自己的 ResizeObserver（观察的是它的网页）
     const Observer = (win as unknown as typeof globalThis).ResizeObserver;
     const observer = new Observer(() => this.onResize?.());
@@ -189,6 +202,10 @@ export class Popout {
     win.addEventListener("pagehide", () => this.checkClosed(true), { signal });
 
     this.ready = true;
+    if (this.sessionWindow && !api.popouts?.onFocusChanged) {
+      win.addEventListener("focus", () => this.onFocus?.(true), { signal });
+      win.addEventListener("blur", () => this.onFocus?.(false), { signal });
+    }
     this.onReady?.();
   }
 
@@ -241,7 +258,7 @@ export class Popout {
     if (this.closed) return;
     if (api.popouts) void api.popouts.focus(this.label).catch(() => this.win.focus());
     else this.win.focus();
-    if (this.ready) this.screen.focus({ preventScroll: true });
+    if (this.ready && !this.sessionWindow) this.screen.focus({ preventScroll: true });
   }
 
   /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。要进入时在这个窗口里的点击里调用 */
@@ -262,7 +279,7 @@ export class Popout {
     if (this.closed) return;
     await api.popouts?.setFullscreen(this.label, on).catch(() => {});
     this.fsAt = performance.now();
-    this.screen.focus({ preventScroll: true });
+    if (!this.sessionWindow) this.screen.focus({ preventScroll: true });
   }
 
   private applyFullscreenFlag(on: boolean) {

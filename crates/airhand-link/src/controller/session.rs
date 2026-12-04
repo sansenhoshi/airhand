@@ -216,6 +216,11 @@ impl AckState {
 ///
 /// 返回 `Err` 表示界面已经不在了（窗口关了、浏览器断开了），会话随之结束。
 pub trait SessionUi: Send + Sync + 'static {
+    /// Called once after authentication, before this session starts delivering media.
+    fn connected(&self, _sid: u32) {}
+    fn native_window(&self) -> bool {
+        false
+    }
     /// 画面 / 光标 / 声音包（[`airhand_proto::media`] 的格式：头 + 数据）。
     /// 界面收到画面包后确认（[`super::Command::Ack`]），被控端的在途帧控制因此把界面这一段也算进去
     fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed>;
@@ -235,6 +240,21 @@ pub struct UiClosed;
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEvent {
+    /// Local presenter pointer position for the original toolbar and scrolling UI (never sent to the host).
+    NativePointer {
+        stream: u8,
+        kind: String,
+        x: i32,
+        y: i32,
+        buttons: u8,
+    },
+    NativeAction {
+        action: String,
+        enabled: bool,
+    },
+    NativeSettings {
+        settings: airhand_proto::session::QualitySettings,
+    },
     /// 会话开始了。`codecs` / `actions` 里只有本机认识的；本机不认识的平台（对方的版本更新）报成 `linux`。
     /// `current`：第 0 路画面是哪个显示器；`shown`：每一路画面是哪个显示器（见 [`SessionEvent::Displays`]）；
     /// `max_streams`：对方最多能同时发几路画面（同时看几个显示器，至少 1）
@@ -283,15 +303,25 @@ pub enum SessionEvent {
         direct: bool,
     },
     /// 被控端发来的提示，由控制台按自己的界面语言显示
-    Notice { notice: NoticeView },
+    Notice {
+        notice: NoticeView,
+    },
     /// 被控端复制了文本（只发给浏览器，见 [`super::Frontend::Browser`]；桌面版直接写入本机剪贴板）
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+    },
     /// 被控端复制了文件（只发给浏览器、Android，见 [`super::Frontend::Browser`]；桌面版直接放进本机剪贴板）：
     /// 用户选中的那几项。界面要内容时从 [`super::ControllerService::remote_files`] 取（编号是 `clip`）
-    ClipboardFiles { clip: u32, items: Vec<FileEntry> },
+    ClipboardFiles {
+        clip: u32,
+        items: Vec<FileEntry>,
+    },
     /// 剪贴板里的文件传不了（被控端那边的、本机这边的）：`name` 是哪个文件，`error` 是为什么
     /// （例如只能走中转、又超过了服务器允许的大小），界面按自己的语言显示
-    FileError { name: String, error: FileError },
+    FileError {
+        name: String,
+        error: FileError,
+    },
     /// 被控端现在能不能接本机的麦克风（见 [`super`] 的"麦克风"）：会话开始时一次，之后有变化再来。
     /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
     Mic {
@@ -305,7 +335,10 @@ pub enum SessionEvent {
         detail: Option<String>,
     },
     /// `retry=false` 表示对方主动断开，不应自动重连
-    Closed { reason: Problem, retry: bool },
+    Closed {
+        reason: Problem,
+        retry: bool,
+    },
 }
 
 /// [`Notice`] 发给控制台时的 JSON 形状：`{ "kind": "captureFailed", "detail": "..." }`
@@ -722,6 +755,16 @@ pub(super) async fn run(
                         }
                     }
                 }
+                HostMsg::ClipboardImage { png } => {
+                    if !png.is_empty() && png.len() <= airhand_proto::session::MAX_CLIPBOARD_IMAGE {
+                        files_in.remote_cleared();
+                        if let Some((clip, enabled)) = &clip_in
+                            && enabled.load(Ordering::Relaxed)
+                        {
+                            clip.lock().unwrap().apply_image(png);
+                        }
+                    }
+                }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
                         *remote.lock().unwrap() = Some(offer.clone());
@@ -875,19 +918,37 @@ pub(super) async fn run(
         };
         let mut tick = tokio::time::interval(CLIPBOARD_POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut was_enabled = false;
         loop {
             tick.tick().await;
+            let active = enabled.load(Ordering::Relaxed);
             // poll 只取后台读任务已完成的结果，锁内不执行或等待剪贴板 IO。
-            let got = clip.lock().unwrap().poll();
+            let got = {
+                let mut clipboard = clip.lock().unwrap();
+                poll_clipboard(&mut **clipboard, active, &mut was_enabled)
+            };
             // 关闭同步时也要消费变化，否则重新打开时会把旧内容发过去
             let Some(got) = got else { continue };
-            if !enabled.load(Ordering::Relaxed) {
+            if !active {
                 continue;
             }
             match got {
                 Clip::Text(text) => {
                     files_out.withdraw();
                     send_clipboard(&bulk_tx, text);
+                }
+                Clip::Image(png) => {
+                    files_out.withdraw();
+                    let message = ControllerMsg::ClipboardImage { png: png.to_vec() };
+                    let data = airhand_proto::framing::encode_with_spare(
+                        &message,
+                        airhand_proto::handshake::SEAL_OVERHEAD,
+                    );
+                    if let Err(mpsc::error::TrySendError::Full(_)) =
+                        bulk_tx.try_send(Bytes::from(data))
+                    {
+                        warn!("the clipboard lane is busy, dropped a clipboard image");
+                    }
                 }
                 // 复制时只发清单，读取文件元数据可能阻塞。
                 Clip::Files(paths) => {
@@ -973,9 +1034,64 @@ fn shown_or_current(shown: Vec<u8>, current: u8) -> Vec<u8> {
     }
 }
 
+fn poll_clipboard(
+    clipboard: &mut dyn ClipboardSync,
+    active: bool,
+    was_enabled: &mut bool,
+) -> Option<Clip> {
+    if active && !*was_enabled {
+        clipboard.refresh();
+    }
+    *was_enabled = active;
+    clipboard.poll()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_enable_refreshes_existing_content_without_another_copy_or_paste() {
+        struct Existing {
+            current: Option<Clip>,
+            pending: bool,
+            refreshes: usize,
+        }
+        impl ClipboardSync for Existing {
+            fn poll(&mut self) -> Option<Clip> {
+                if std::mem::take(&mut self.pending) {
+                    self.current.clone()
+                } else {
+                    None
+                }
+            }
+            fn refresh(&mut self) {
+                self.pending = true;
+                self.refreshes += 1;
+            }
+            fn apply(&self, _: String) {}
+        }
+        let image = Clip::Image(Bytes::from_static(b"existing-screenshot"));
+        let mut clipboard = Existing {
+            current: Some(image.clone()),
+            pending: false,
+            refreshes: 0,
+        };
+        let mut enabled = false;
+        assert_eq!(poll_clipboard(&mut clipboard, false, &mut enabled), None);
+        assert_eq!(
+            poll_clipboard(&mut clipboard, true, &mut enabled),
+            Some(image.clone())
+        );
+        assert_eq!(poll_clipboard(&mut clipboard, true, &mut enabled), None);
+        assert_eq!(clipboard.refreshes, 1);
+        assert_eq!(poll_clipboard(&mut clipboard, false, &mut enabled), None);
+        assert_eq!(
+            poll_clipboard(&mut clipboard, true, &mut enabled),
+            Some(image)
+        );
+        assert_eq!(clipboard.refreshes, 2);
+    }
 
     fn ack(seq: u32) -> Option<ControllerDatagram> {
         Some(ControllerDatagram::Ack {

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use airhand_link::ServerState;
+use airhand_link::{ServerState, host::Paired};
 use airhand_proto::signal::Peer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -43,9 +43,9 @@ pub struct HostStatus {
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
     #[serde(default)]
     pub pairing_locked: bool,
-    /// 配对过的控制端有几个
+    /// 配对过的控制端
     #[serde(default)]
-    pub paired: usize,
+    pub paired_controllers: Vec<Paired>,
     /// 远程控制结束后锁屏（托盘菜单里切换，见 `host::ending`）。`None`：还不知道（被控端还没启动、
     /// 托盘还没连上服务里的被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
@@ -64,7 +64,7 @@ impl Default for HostStatus {
             controllers: Vec::new(),
             pairing: None,
             pairing_locked: false,
-            paired: 0,
+            paired_controllers: Vec::new(),
             lock_on_end: None,
             prevent_sleep: None,
         }

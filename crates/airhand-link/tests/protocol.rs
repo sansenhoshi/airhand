@@ -175,6 +175,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             "privacy": true
         }),
         ConnectOptions {
+            force_relay: false,
             resume: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             host_key: Some("ab".repeat(32)),
             pairing: Some("482913".into()),
@@ -182,6 +183,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             audio: true,
             view: Vec::new(),
             privacy: true,
+            ..Default::default()
         },
     )
 }

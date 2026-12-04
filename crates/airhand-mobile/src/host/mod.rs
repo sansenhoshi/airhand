@@ -13,6 +13,7 @@
 //! 下次启动时带上（[`HostConfig::reclaim`]）取回同一个控制码。
 
 pub mod audio;
+mod presence;
 mod session;
 pub mod video;
 
@@ -85,6 +86,8 @@ pub struct SavedCode {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Op {
+    PreviewAvailable {available:bool},
+    PreviewResult {request:String,preview:Option<airhand_proto::presence::Preview>},
     /// 断开所有控制端
     KickAll,
     /// 断开所有控制端并更换控制码
@@ -135,7 +138,8 @@ pub(crate) struct Shared {
     pub broadcast: broadcast::Sender<Encoded>,
     controllers: Mutex<Vec<ControllerView>>,
     /// 配对码和配对过的控制端（认的是它们在端到端握手里的公钥，服务器冒充不了），由 Kotlin 保存
-    pairing: Pairing,
+    pairing: Arc<Pairing>,
+    presence: Arc<presence::Presence>,
     /// 本机的端到端加密身份
     identity: Identity,
     /// 每个会话的剪贴板文件（控制端也支持时才有）：会话 id → Files
@@ -263,7 +267,8 @@ impl Host {
             events,
             broadcast,
             controllers: Mutex::default(),
-            pairing,
+            pairing:Arc::new(pairing),
+            presence:Arc::default(),
             identity,
             files: Mutex::default(),
         });
@@ -307,6 +312,8 @@ impl Host {
         let op: Op = serde_json::from_str(json)?;
         let sh = &self.shared;
         match op {
+            Op::PreviewAvailable {available} => sh.presence.set_available(available),
+            Op::PreviewResult {request,preview} => sh.presence.complete(&request,preview),
             Op::KickAll => {
                 let _ = self.cmd.send(HostCmd::KickAll);
             }
@@ -383,6 +390,10 @@ impl Drop for Host {
 
 /// 被控端服务发生的事变成给 Kotlin 的事件（控制码由 Kotlin 保存）
 impl HostEvents for Shared {
+    fn presence(&self,code:u32)->Option<airhand_proto::presence::Registration>{Some(self.presence.registration(&self.identity,&self.pairing,code))}
+    fn preview(&self,code:u32,id:u64,controller:PublicKey,cipher:Vec<u8>)->impl std::future::Future<Output=Option<Vec<u8>>>+Send+'static {
+        self.presence.clone().request(self.identity.clone(),self.pairing.clone(),self.events.clone(),code,id,controller,cipher)
+    }
     fn server(&self, state: ServerState) {
         self.event(json!({ "type": "server", "state": state }));
     }
@@ -404,6 +415,7 @@ impl HostEvents for Shared {
     }
 
     fn offline(&self) {
+        self.presence.cancel();
         self.controllers.lock().unwrap().clear();
         self.report_controllers();
     }

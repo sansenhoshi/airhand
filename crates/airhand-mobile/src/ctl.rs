@@ -117,6 +117,8 @@ impl LinkSettings {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Cmd {
+    WatchDevices { devices: Vec<airhand_link::controller::WatchedDevice> },
+    DevicePreview { code:u32 },
     /// 连接被控端（阻塞到有结果），回复 `SessionInfo`。`code` 加上 [`ConnectOptions`] 的字段：重连凭证、
     /// 记下的对方公钥、配对码、开始时的画质和声音（和桌面版、网页版一样）
     Connect {
@@ -157,6 +159,15 @@ impl Ctl {
         let identity = cfg.identity(&events);
         let svc =
             ControllerService::start(link, rt().handle().clone(), report, host_online, identity);
+        let ev=events.clone();
+        svc.set_device_events(Arc::new(move |event| {
+            use airhand_link::controller::DeviceEvent;
+            let value=match event {
+                DeviceEvent::Status(status)=>json!({"type":"deviceStatus","status":status}),
+                DeviceEvent::Preview(code,preview)=>json!({"type":"devicePreview","code":code,"preview":preview}),
+            };
+            ev.push(value.to_string());
+        }));
         Ok(Arc::new(Ctl {
             svc,
             events,
@@ -196,6 +207,8 @@ impl Ctl {
             Err(e) => return err(Problem::failed(format!("bad command: {e}"))),
         };
         let r = match cmd {
+            Cmd::WatchDevices {devices} => self.svc.watch_devices(devices),
+            Cmd::DevicePreview {code} => self.svc.preview_device(code),
             Cmd::Connect { code, opts } => return self.connect(&code, opts),
             Cmd::RemoteFiles { sid, clip } => {
                 return match self.svc.remote_files(sid, clip) {
@@ -258,6 +271,20 @@ fn err(p: Problem) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_relay_options_and_live_commands_cross_the_mobile_bridge() {
+        for on in [false, true] {
+            let connect: Cmd = serde_json::from_value(json!({
+                "cmd": "connect", "code": "123456", "forceRelay": on,
+            })).unwrap();
+            assert!(matches!(connect, Cmd::Connect { opts, .. } if opts.force_relay == on));
+            let update: Cmd = serde_json::from_value(json!({
+                "cmd": "forceRelay", "sid": 7, "on": on,
+            })).unwrap();
+            assert!(matches!(update, Cmd::Session(Command::ForceRelay { sid: 7, on: value }) if value == on));
+        }
+    }
 
     #[test]
     fn commands_parse() {

@@ -127,6 +127,8 @@ data class Settings(
     val updateChannel: UpdateChannel = UpdateChannel.STABLE,
     /** 打开 Airhand 时自动检查更新（最多 6 小时一次） */
     val checkUpdates: Boolean = true,
+    /** 强制中转；默认关闭，健康直连始终优先。 */
+    val forceRelay: Boolean = false,
 ) {
     /** 为现在的服务器记下的指纹（换了服务器就不算） */
     val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
@@ -162,6 +164,7 @@ data class Settings(
         .put("identity", identity)
         .put("updateChannel", updateChannel.id)
         .put("checkUpdates", checkUpdates)
+        .put("forceRelay", forceRelay)
 
     companion object {
         const val WHEEL_SPEED_MIN = 5
@@ -203,6 +206,7 @@ data class Settings(
                 identity = o.optString("identity", ""),
                 updateChannel = UpdateChannel.of(o.optStringOrNull("updateChannel")),
                 checkUpdates = o.optBoolean("checkUpdates", d.checkUpdates),
+                forceRelay = o.optBoolean("forceRelay", d.forceRelay),
             )
         }
     }

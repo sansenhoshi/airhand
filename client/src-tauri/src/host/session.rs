@@ -660,6 +660,7 @@ impl Platform for Desktop {
                 }
             }
             Request::Clipboard(text) => self.clip.apply(text),
+            Request::ClipboardImage(png) => self.clip.apply_image(png),
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => self.clip.apply_files(offer),
             Request::Audio(enabled) => {
@@ -719,6 +720,14 @@ impl Platform for Desktop {
                     }
                     if let Err(e) = self.out.send(&HostMsg::Clipboard { text }) {
                         warn!(session_id, "dropped a clipboard update: {e:#}");
+                    }
+                }
+                Some(Clip::Image(png)) => {
+                    if let Some(f) = &self.files {
+                        f.withdraw();
+                    }
+                    if let Err(e) = self.out.send(&HostMsg::ClipboardImage { png: png.to_vec() }) {
+                        warn!(session_id, "dropped a clipboard image: {e:#}");
                     }
                 }
                 // 本机复制了文件：只发清单，控制端粘贴时才来取。

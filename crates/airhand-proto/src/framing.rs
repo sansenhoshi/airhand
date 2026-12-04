@@ -524,7 +524,11 @@ mod tests {
                 "[2001:db8::7]:4433".parse().unwrap(),
             ],
             cert: [0xc5; 32],
+            force_relay: false,
+            reverse_cert: None,
         };
+        // 关闭开关时保持旧的三字段数组，缺省字段解码成 false。
+        assert_eq!(to_vec(&offer)[0], 0x83);
         let h = HostMsg::Direct(offer.clone());
         assert_eq!(h.lane(), SessionLane::Control);
         let back: HostMsg = next(&mut &encode(&h)[..]);
@@ -533,6 +537,22 @@ mod tests {
         assert_eq!(c.lane(), SessionLane::Control);
         let back: ControllerMsg = next(&mut &encode(&c)[..]);
         assert!(matches!(back, ControllerMsg::Direct(ref o) if *o == offer));
+        let forced = DirectOffer {
+            force_relay: true,
+            ..offer
+        };
+        let back: ControllerMsg = next(&mut &encode(&ControllerMsg::Direct(forced.clone()))[..]);
+        assert!(matches!(back, ControllerMsg::Direct(ref o) if *o == forced));
+        for force_relay in [false, true] {
+            let reverse = DirectOffer {
+                force_relay,
+                reverse_cert: Some(vec![0xa7; 32]),
+                ..forced.clone()
+            };
+            let back: ControllerMsg =
+                next(&mut &encode(&ControllerMsg::Direct(reverse.clone()))[..]);
+            assert!(matches!(back, ControllerMsg::Direct(ref o) if *o == reverse));
+        }
     }
 
     /// 新版本的控制端发了旧被控端不认识的输入事件：只跳过那一个，同一批里的其它照常执行

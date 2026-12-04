@@ -119,10 +119,11 @@ object Commands {
         pairing: String? = null,
         audio: Boolean = false,
         privacy: Boolean = false,
-    ): JSONObject = options(resume, settings, hostKey, pairing, audio, privacy).put("cmd", "connect").put("code", code)
+        forceRelay: Boolean = false,
+    ): JSONObject = options(resume, settings, hostKey, pairing, audio, privacy, forceRelay).put("cmd", "connect").put("code", code)
 
     /** 连接选项（`ConnectOptions`） */
-    fun options(resume: String?, settings: Quality, hostKey: String?, pairing: String?, audio: Boolean, privacy: Boolean): JSONObject =
+    fun options(resume: String?, settings: Quality, hostKey: String?, pairing: String?, audio: Boolean, privacy: Boolean, forceRelay: Boolean = false): JSONObject =
         JSONObject()
             .put("resume", Resume.toJson(resume))
             .put("hostKey", hostKey ?: JSONObject.NULL)
@@ -130,6 +131,10 @@ object Commands {
             .put("settings", settings.toJson())
             .put("audio", audio)
             .put("privacy", privacy)
+            .apply { if (forceRelay) put("forceRelay", true) }
+
+    /** 当前会话的选路偏好；Rust 核心负责暂停或恢复双向建链。 */
+    fun forceRelay(sid: Int, on: Boolean): JSONObject = cmd("forceRelay", sid).put("on", on)
 
     fun input(sid: Int, events: JSONArray): JSONObject = cmd("input", sid).put("events", events)
     fun settings(sid: Int, q: Quality): JSONObject = cmd("settings", sid).put("settings", q.toJson())

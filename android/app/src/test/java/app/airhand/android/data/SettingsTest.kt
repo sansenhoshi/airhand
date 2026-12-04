@@ -7,6 +7,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsTest {
+    @Test
+    fun forceRelayDefaultsOffAndSurvivesSettingsRoundtrip() {
+        assertFalse(Settings().forceRelay)
+        assertFalse(Settings.parse(JSONObject()).forceRelay)
+        for (on in listOf(true, false)) {
+            val settings = Settings(forceRelay = on, deviceName = "test", identity = "ab".repeat(32))
+            assertEquals(settings, Settings.parse(settings.toJson()))
+        }
+    }
+
     /** 拖动窗口时显示本地光标：默认打开（保存的设置里没有这一项也是打开），关掉之后记得住 */
     @Test
     fun localCursorIsOnByDefaultAndRemembered() {

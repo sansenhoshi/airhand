@@ -37,6 +37,11 @@ export function problemText(p: Problem): string {
   return t(`problem.${kind}` as const, params);
 }
 
+/** Network errors can contain the relay IP; reveal details only on explicit request. */
+export function serverProblemText(problem: Problem, revealed = false): string {
+  return !revealed && "detail" in problem ? t("server.connectionFailed") : problemText(problem);
+}
+
 /** 为什么没能更新（桌面版的自动更新，见 Rust 的 update::UpdateProblem） */
 export function updateProblemText(p: UpdateProblem): string {
   const { kind, ...params } = p;

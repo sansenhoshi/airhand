@@ -12,13 +12,14 @@
 # Android 的自动更新要求每次用同一个密钥签名（配置下面的 ANDROID_KEYSTORE_*），否则系统装不上。
 #
 # 需要在仓库 Settings → Secrets and variables → Actions 里配置：
-#   Variables（必需）：AIRHAND_SERVER     中转服务器地址，如 relay.example.com:4433
+#   Secrets（必需）：  AIRHAND_SERVER     中转服务器地址，如 relay.example.com:4433
 #                      AIRHAND_SERVER_FP  服务器证书的 SHA-256 指纹（64 位十六进制）
 #   Secrets（可选，Android 发布签名；不配置时用一次性的调试密钥签名，装不上覆盖旧版本）：
 #                      ANDROID_KEYSTORE_BASE64    keystore 文件的 base64（base64 -w0 release.jks）
 #                      ANDROID_KEYSTORE_PASSWORD  keystore 密码
 #                      ANDROID_KEY_ALIAS          密钥别名
 #                      ANDROID_KEY_PASSWORD       密钥密码（和 keystore 密码相同可以不填）
+# Fork 默认手动发布经过检查的安装包；如需启用本工作流，在 Variables 中设置 AIRHAND_ENABLE_CI_RELEASE=true。
 #
 # 发布的文件（V = 版本号，如 0.4.0-rc.1）：
 #   Airhand_V_windows-x64-setup.exe      Windows 安装包（NSIS）
@@ -57,8 +58,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER }}
-  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
+  AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER }}
+  AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP }}
   # 自动更新从这个仓库的 Releases 取新版本（见文件开头）
   AIRHAND_UPDATE_REPO: ${{ github.repository }}
   CARGO_TERM_COLOR: always
@@ -72,6 +73,7 @@ defaults:
 jobs:
   prepare:
     name: Prepare
+    if: github.repository == 'sqlpxc/airhand' || vars.AIRHAND_ENABLE_CI_RELEASE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -95,13 +97,13 @@ jobs:
           if [ -n "${BASH_REMATCH[2]}" ]; then prerelease=true; else prerelease=false; fi
 
           if [ -z "$AIRHAND_SERVER" ]; then
-            echo "::error::Repository variable AIRHAND_SERVER is not set (Settings → Secrets and variables → Actions → Variables)"
+            echo "::error::Repository secret AIRHAND_SERVER is not set (Settings → Secrets and variables → Actions → Secrets)"
             exit 1
           fi
           # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
           fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
           if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-            echo "::error::Repository variable AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
+            echo "::error::Repository secret AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
             exit 1
           fi
 
@@ -119,7 +121,6 @@ jobs:
           {
             echo "### Airhand $version"
             echo "- Pre-release: $prerelease"
-            echo "- Server: \`$AIRHAND_SERVER\`"
             echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`"
             echo "- Docker images: \`$registry/airhand-server\`, \`$registry/airhand-web\`"
           } >> "$GITHUB_STEP_SUMMARY"

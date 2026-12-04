@@ -21,8 +21,6 @@ use tracing::warn;
 
 /// 弹出窗口的 label 都以它开头（界面在网址的 # 后面给出完整的 label）
 const PREFIX: &str = "popout-";
-/// 新窗口占它所在显示器可用区域的多少
-const SHARE: f64 = 0.8;
 
 /// 控制台窗口里的网页要开新窗口：只认界面开的弹出窗口（`about:blank#popout-…`），别的一律不开
 pub fn on_new_window(
@@ -43,6 +41,7 @@ pub fn on_new_window(
         // 和控制台共用 WebView 的环境（Windows）、配置（macOS）、关联的 webview（Linux），界面才能访问它
         .window_features(features)
         .title("Airhand")
+        .inner_size(900.0, 700.0)
         .min_inner_size(480.0, 300.0)
         .visible(false)
         .disable_drag_drop_handler()
@@ -55,6 +54,8 @@ pub fn on_new_window(
     // 控制台是隐私模式（InPrivate）：弹出窗口要和它在同一个配置里，WebView2 才肯把它当作 window.open 的结果
     #[cfg(windows)]
     let builder = builder.incognito(true);
+    #[cfg(windows)]
+    let builder = if label.starts_with("popout-session-") { builder.decorations(false) } else { builder };
     match builder.build() {
         Ok(window) => {
             place(app, &window);
@@ -106,7 +107,7 @@ pub fn close_all(app: &AppHandle) {
 }
 
 /// 新窗口放在哪：本机有好几个显示器时放到控制台不在、也还没有弹出窗口的那个显示器上（都有了就是控制台不在的那个），
-/// 只有一个显示器时放在控制台所在的显示器上。占那个显示器可用区域的 [`SHARE`]，居中
+/// 只有一个显示器时放在控制台所在的显示器上。默认 900×700 逻辑像素，限制在可用区域内并居中
 fn place(app: &AppHandle, window: &WebviewWindow) {
     let monitors = window.available_monitors().unwrap_or_default();
     let console = app
@@ -130,8 +131,8 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
         return;
     };
     let area = target.work_area();
-    let w = (f64::from(area.size.width) * SHARE).round() as u32;
-    let h = (f64::from(area.size.height) * SHARE).round() as u32;
+    let w = ((900.0 * target.scale_factor()).round() as u32).min(area.size.width);
+    let h = ((700.0 * target.scale_factor()).round() as u32).min(area.size.height);
     let x = area.position.x + ((area.size.width - w) / 2) as i32;
     let y = area.position.y + ((area.size.height - h) / 2) as i32;
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小

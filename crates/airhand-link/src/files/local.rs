@@ -40,7 +40,7 @@ impl LocalFs {
             else {
                 continue;
             };
-            if !valid_name(&name) || roots.iter().any(|(n, ..)| *n == name) {
+            if !valid_local_name(&name) || roots.iter().any(|(n, ..)| *n == name) {
                 continue;
             }
             let kind = if meta.is_dir() {
@@ -83,21 +83,24 @@ impl LocalFs {
             .find(|(n, ..)| n == first)
             .ok_or(FileError::NotFound)?;
         let mut full = root.clone();
-        for (i, part) in rest.iter().enumerate() {
-            if !valid_name(part) {
+        for part in rest {
+            if !valid_local_name(part) {
                 return Err(FileError::Invalid);
             }
-            full.push(part);
-            // 中间的一段：必须是真的目录，不是链接
-            if i + 1 < rest.len() {
-                let meta = std::fs::symlink_metadata(&full).map_err(io_error)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(FileError::NotFound);
-                }
+            // 根目录也可能在公告之后被替换。
+            let meta = std::fs::symlink_metadata(&full).map_err(io_error)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(FileError::NotFound);
             }
+            full.push(part);
         }
         Ok(full)
     }
+}
+
+fn valid_local_name(name: &str) -> bool {
+    // Windows 把冒号解释成盘符前缀或 NTFS 数据流。
+    valid_name(name) && (!cfg!(windows) || !name.contains(':'))
 }
 
 impl Provider for LocalFs {
@@ -118,7 +121,7 @@ impl Provider for LocalFs {
             let Some(name) = e.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if !valid_name(&name) {
+            if !valid_local_name(&name) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
@@ -215,6 +218,13 @@ fn io_error(e: std::io::Error) -> FileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_names_follow_platform_rules() {
+        assert!(valid_local_name("photo.jpg"));
+        assert!(!valid_local_name(".."));
+        assert_eq!(valid_local_name("photo:original.jpg"), !cfg!(windows));
+    }
 
     fn p(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()

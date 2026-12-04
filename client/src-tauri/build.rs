@@ -3,11 +3,30 @@ fn main() {
     // 延迟加载后程序仍能启动，并自动回退到软件编码。
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("windows-msvc") {
+        println!("cargo:rerun-if-changed=src/native/viewer.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag("/EHsc")
+            .flag("/utf-8")
+            .define("UNICODE", None)
+            .define("_UNICODE", None)
+            .file("src/native/viewer.cpp")
+            .compile("airhand_native_viewer");
+        for library in ["d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32", "user32", "gdi32", "comctl32"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
         println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
         // 链接参数对这个包的所有目标生效：没有用到 Media Foundation 的（airhand.exe 的单元测试程序）链接器会报
         // LNK4199（没有来自 mfplat.dll 的导入，忽略 /DELAYLOAD）。本来就是无事可做，不算问题
         println!("cargo:rustc-link-arg=/IGNORE:4199");
         println!("cargo:rustc-link-lib=delayimp");
+        // GUI integration tests also create WebView2/Win32 controls. Unlike the app binary,
+        // Cargo's test executables do not receive Tauri's embedded application resource.
+        if std::env::var_os("CARGO_FEATURE_NATIVE_GUI_TESTS").is_some() {
+            println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+        }
     }
     let mic = "src/host/mic";
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {

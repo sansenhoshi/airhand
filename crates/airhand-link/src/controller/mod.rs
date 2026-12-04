@@ -60,6 +60,8 @@
 //! 被控端一开始就保持着，本机屏幕不会在重连的间隙露出来。
 
 mod cursor;
+mod devices;
+pub use devices::{DeviceEvent, DeviceEvents, WatchedDevice};
 mod link;
 mod queue;
 mod receiver;
@@ -90,7 +92,7 @@ use bytes::Bytes;
 use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
 
@@ -138,6 +140,7 @@ impl crate::files::Peer for ControllerPeer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clip {
     Text(String),
+    Image(Bytes),
     /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
     Files(Vec<std::path::PathBuf>),
 }
@@ -146,8 +149,11 @@ pub enum Clip {
 pub trait ClipboardSync: Send + 'static {
     /// 每隔 [`CLIPBOARD_POLL`] 调用一次，只取已完成的读取结果；不得执行或等待系统剪贴板 IO。
     fn poll(&mut self) -> Option<Clip>;
+    /// On connect or explicitly enabling sync, reconsider the current clipboard once.
+    fn refresh(&mut self) {}
     /// 写入被控端复制的文本
     fn apply(&self, text: String);
+    fn apply_image(&self, _png: Vec<u8>) {}
     /// 被控端复制了文件：放进本机剪贴板，本机有程序粘贴时才去取（见 [`crate::files`]）。放好了（放不了也要）调用
     /// [`RemoteOffer::ready`]。默认：这个平台放不了
     fn apply_files(&self, offer: RemoteOffer) {
@@ -179,6 +185,11 @@ pub type HostOnline = Arc<dyn Fn(u32) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Command {
+    /// 强制中转；关闭后恢复直连优先，不需要重建控制会话。
+    ForceRelay {
+        sid: u32,
+        on: bool,
+    },
     /// 输入事件（同一批里相邻的鼠标移动会合并）
     Input {
         sid: u32,
@@ -254,7 +265,8 @@ impl Command {
     /// 这个命令针对的会话
     pub fn sid(&self) -> u32 {
         match self {
-            Command::Input { sid, .. }
+            Command::ForceRelay { sid, .. }
+            | Command::Input { sid, .. }
             | Command::Settings { sid, .. }
             | Command::Keyframe { sid, .. }
             | Command::Display { sid, .. }
@@ -279,6 +291,13 @@ type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Probl
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectOptions {
+    /// Test a network where only the host can initiate a direct connection.
+    #[cfg(feature = "test-hooks")]
+    #[serde(skip)]
+    pub disable_direct_outbound: bool,
+    /// 强制中转；默认关闭（直连优先）。
+    #[serde(default)]
+    pub force_relay: bool,
     /// 重连凭证：之前连上这个控制码时得到的（[`SessionInfo::resume`]），第一次连接时为 `None`
     #[serde(default)]
     pub resume: Option<ResumeToken>,
@@ -304,6 +323,7 @@ pub struct ConnectOptions {
 
 #[derive(Clone)]
 struct Live {
+    reverse: Option<Arc<direct::reverse::ReverseHub>>,
     conn: Connection,
     /// 连服务器的 endpoint：直连也从它发起（同一个 socket，见 [`crate::direct`]）
     endpoint: Endpoint,
@@ -316,6 +336,7 @@ struct Live {
 }
 
 struct SessionHandle {
+    force_relay: watch::Sender<bool>,
     tx: queue::Sender,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
@@ -342,6 +363,7 @@ struct Mic {
 }
 
 struct Inner {
+    devices: devices::Devices,
     cfg: Arc<LinkConfig>,
     /// 本机的身份（端到端握手里的静态密钥）：被控端据此认出配对过的控制端
     identity: Identity,
@@ -362,6 +384,7 @@ pub struct ControllerService {
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub sid: u32,
+    pub native_window: bool,
     pub code: String,
     pub host_name: String,
     pub host_os: String,
@@ -385,6 +408,7 @@ impl ControllerService {
         identity: Identity,
     ) -> Self {
         let inner = Arc::new(Inner {
+            devices: devices::Devices::default(),
             cfg,
             identity,
             rt: rt.clone(),
@@ -487,6 +511,8 @@ impl ControllerService {
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
         let sid = self.inner.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
+        ui.connected(sid);
+        let native_window = ui.native_window();
         let (tx, rx) = queue::channel();
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let (mic_tx, mic_rx) = mpsc::channel(MIC_QUEUE);
@@ -508,6 +534,7 @@ impl ControllerService {
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
         let (offers_tx, offers) = mpsc::channel(4);
+        let (force_relay_tx, force_relay) = watch::channel(opts.force_relay);
         let answer = tx.clone();
         let direct = direct::controller::run(direct::controller::Session {
             endpoint: live.endpoint.clone(),
@@ -516,6 +543,10 @@ impl ControllerService {
             paths: link.paths.clone(),
             feed: link.feed,
             offers,
+            force_relay,
+            reverse: live.reverse.clone(),
+            #[cfg(feature = "test-hooks")]
+            disable_outbound: opts.disable_direct_outbound,
             answer: Box::new(move |offer| {
                 let _ = answer.send(ControllerMsg::Direct(offer));
             }),
@@ -564,6 +595,7 @@ impl ControllerService {
         sessions.insert(
             sid,
             SessionHandle {
+                force_relay: force_relay_tx,
                 tx,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
@@ -579,6 +611,7 @@ impl ControllerService {
         info!(sid, code, host = %grant.host_name, %safety, "session established");
         Ok(SessionInfo {
             sid,
+            native_window,
             code: airhand_proto::format_code(code),
             host_name: grant.host_name,
             host_os: grant.host_os,
@@ -591,6 +624,16 @@ impl ControllerService {
     /// 执行界面的命令
     pub fn command(&self, cmd: Command) -> Result<(), Problem> {
         let msg = match cmd {
+            Command::ForceRelay { sid, on } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                s.force_relay.send_if_modified(|value| {
+                    if *value == on { return false; }
+                    *value = on;
+                    true
+                });
+                return Ok(());
+            }
             Command::Input { sid, events } => return self.input(sid, queue::input(events)),
             Command::Settings { sid, settings } => {
                 (sid, ControllerMsg::Settings(settings.sanitized()))
@@ -819,6 +862,7 @@ async fn run(inner: Arc<Inner>, report: Report) {
             .await
             .and_then(|()| Err(anyhow!("the server closed the control stream")));
         let live = inner.live.lock().unwrap().take();
+        inner.devices.disconnected();
         if let Some(live) = live {
             // 让所有等待中的连接请求立即失败
             live.pending.lock().unwrap().clear();
@@ -833,7 +877,15 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     let pending: Pending = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
+    let (reverse, _reverse_task) = match direct::reverse::ReverseHub::start(&sig.endpoint) {
+        Ok((hub, task)) => (Some(hub), Some(task)),
+        Err(e) => {
+            warn!("reverse direct paths are unavailable: {e:#}");
+            (None, None)
+        }
+    };
     *inner.live.lock().unwrap() = Some(Live {
+        reverse,
         conn: sig.conn.clone(),
         endpoint: sig.endpoint.clone(),
         router,
@@ -842,6 +894,14 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         file_limit: sig.file_limit,
     });
     report(ServerState::Connected);
+    if let Some(msg) = inner
+        .devices
+        .connected(sig.capabilities & airhand_proto::presence::CAPABILITY != 0)
+    {
+        if let Some(live) = inner.live.lock().unwrap().as_ref() {
+            let _ = live.tx.try_send(msg);
+        }
+    }
     info!("controller connected to the server");
 
     let mut send = sig.send;
@@ -857,6 +917,12 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         let mut buf = Vec::new();
         while let Some(m) = read_msg::<_, ServerMsg>(&mut recv, MAX_SIGNAL_MSG, &mut buf).await? {
             match m {
+                ServerMsg::DeviceStatuses { statuses } => inner.devices.statuses(statuses),
+                ServerMsg::PreviewReply {
+                    request_id,
+                    code,
+                    cipher,
+                } => inner.devices.reply(request_id, code, cipher),
                 ServerMsg::ConnectResult {
                     req_id,
                     grant,

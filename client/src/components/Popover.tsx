@@ -1,3 +1,4 @@
+import { Surface } from "./ui";
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 
 /** 弹出层底边离窗口底边至少留这么多 */
@@ -15,40 +16,52 @@ const BOTTOM_MARGIN = 12;
 export function Popover({ className, onClose, children }: { className: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    const win = ref.current?.ownerDocument.defaultView ?? window;
     const close = (e: PointerEvent) => {
       const anchor = ref.current?.parentElement;
+      // Cascading control-center pages share one dismissal boundary. Moving
+      // between the main list and a submenu must not close the whole menu.
+      const center = ref.current?.closest(".control-center-menu");
+      if (center?.contains(e.target as Node)) return;
       if (anchor && !anchor.contains(e.target as Node)) onClose();
     };
     const esc = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     // 推迟到下一轮再开始监听：打开弹出层的那次点击不算"点击外面"
-    const timer = window.setTimeout(() => window.addEventListener("pointerdown", close), 0);
-    window.addEventListener("keydown", esc);
+    const timer = win.setTimeout(() => win.addEventListener("pointerdown", close), 0);
+    win.addEventListener("keydown", esc);
     return () => {
-      clearTimeout(timer);
-      window.removeEventListener("pointerdown", close);
-      window.removeEventListener("keydown", esc);
+      win.clearTimeout(timer);
+      win.removeEventListener("pointerdown", close);
+      win.removeEventListener("keydown", esc);
     };
   }, [onClose]);
   useLayoutEffect(() => {
     const el = ref.current;
     const anchor = el?.parentElement;
     if (!el || !anchor) return;
+    const win = el.ownerDocument.defaultView ?? window;
     const fit = () => {
       // offsetTop 是相对 .menu-anchor 的布局位置，不受弹出动画（translateY）影响；
       // 锚点用 getBoundingClientRect：全屏时悬浮工具栏是用 transform 放下来的
       const top = anchor.getBoundingClientRect().top + el.offsetTop;
-      el.style.setProperty("--pop-max-h", `${Math.max(160, window.innerHeight - top - BOTTOM_MARGIN)}px`);
+      el.style.setProperty("--pop-max-h", `${Math.max(160, win.innerHeight - top - BOTTOM_MARGIN)}px`);
+      // Toolbar actions move onto another row in narrow windows. Keep their
+      // anchored menus inside the viewport without moving the trigger itself.
+      el.style.setProperty("--pop-shift-x", "0px");
+      const bounds = el.getBoundingClientRect();
+      const shift = bounds.left < 8 ? 8 - bounds.left : bounds.right > win.innerWidth - 8 ? win.innerWidth - 8 - bounds.right : 0;
+      el.style.setProperty("--pop-shift-x", `${shift}px`);
     };
     fit();
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    win.addEventListener("resize", fit);
+    return () => win.removeEventListener("resize", fit);
   }, []);
   return (
     // 标签栏整个是窗口的拖动区域：弹出层里的空白处不能拖动窗口
-    <div className={`popover ${className}`} ref={ref} data-tauri-drag-region="false">
+    <Surface className={`app-popover ${className}`} ref={ref} data-tauri-drag-region="false">
       {children}
-    </div>
+    </Surface>
   );
 }

@@ -1,0 +1,9 @@
+.signal-preview-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; min-height: 40px; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex: none; }
+.signal-label { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); margin-right: 8px; white-space: nowrap; }
+.signal-label i { width: 6px; height: 6px; background: var(--success); border-radius: 50%; }
+.signal-preview-bar .button { min-height: 26px; height: 26px; font-size: 11px; padding-inline: 8px; border-radius: 5px; }
+.signal-preview-bar .choice-group { height: 27px; }
+.signal-preview-bar .toggle-button { font-size: 11px; min-height: 23px; padding: 2px 10px; }
+.session-window-content { flex: 1; min-height: 0; }
+.signal-preview-bar .settings-select { min-width: 116px; max-width: 150px; font-size: 11px; }
+.signal-preview-bar .select__trigger { min-height: 27px; height: 27px; }

@@ -226,3 +226,33 @@ static INJECTOR: LazyLock<mpsc::Sender<Vec<INPUT>>> = LazyLock::new(|| {
         .expect("spawn input thread");
     tx
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_buttons_map_to_native_xbuttons_and_release_all_releases_both() {
+        for (button, data) in [(MouseButton::Back, 1), (MouseButton::Forward, 2)] {
+            assert_eq!(button_flags(button, true), (MOUSEEVENTF_XDOWN, data));
+            assert_eq!(button_flags(button, false), (MOUSEEVENTF_XUP, data));
+        }
+        let mut injector = WinInjector::default();
+        injector
+            .buttons
+            .extend([MouseButton::Back, MouseButton::Forward]);
+        injector.push_release_all();
+        assert!(injector.buttons.is_empty());
+        assert_eq!(injector.batch.len(), 2);
+        let mut released = Vec::new();
+        for input in &injector.batch {
+            assert_eq!(input.r#type, INPUT_MOUSE);
+            let mouse = unsafe { input.Anonymous.mi };
+            assert_eq!(mouse.dwFlags, MOUSEEVENTF_XUP);
+            assert_eq!(mouse.dwExtraInfo, INJECTED);
+            released.push(mouse.mouseData);
+        }
+        released.sort_unstable();
+        assert_eq!(released, [1, 2]);
+    }
+}

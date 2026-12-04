@@ -1,47 +1,38 @@
-// 关闭控制台之前的确认：会断开所有会话。
-import { useEffect } from "react";
+// HeroUI handles focus containment, Escape, accessible headings and restoration.
+import { AlertDialog } from "@heroui/react";
+import { useSyncExternalStore } from "react";
 import { quit } from "../lib/actions";
+import { confirmations } from "../lib/confirmation";
 import { useT } from "../lib/i18n";
 import { store, useStore } from "../lib/store";
-import { IconPower } from "./Icons";
+import { Button } from "./ui";
 
 export function ConfirmDialog() {
   const t = useT();
-  const c = useStore((s) => s.confirm);
-
-  useEffect(() => {
-    if (!c) return;
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") store.setConfirm(null);
-    };
-    window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
-  }, [c]);
-
-  if (!c) return null;
-  const cancel = () => store.setConfirm(null);
-  return (
-    <div
-      className="modal-backdrop"
-      data-tauri-drag-region="false"
-      onPointerDown={(e) => e.target === e.currentTarget && cancel()}
-    >
-      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
-        <div className="modal-icon">
-          <IconPower size={20} />
-        </div>
-        <h3 id="confirm-title">{t(`confirm.${c.kind}.title`)}</h3>
-        <p>{t(`confirm.${c.kind}.body`, { n: c.sessions })}</p>
-        <div className="modal-actions">
-          <button className="ghost-btn" onClick={cancel}>
-            {t("confirm.cancel")}
-          </button>
-          {/* 默认焦点在这里：Enter 确认，Esc 取消 */}
-          <button className="danger-btn" autoFocus onClick={() => void quit()}>
-            {t(`confirm.${c.kind}.ok`)}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+  const closing = useStore((s) => s.confirm);
+  const action = useSyncExternalStore(confirmations.subscribe, confirmations.get, () => null);
+  const cancel = () => closing ? store.setConfirm(null) : confirmations.answer(false);
+  if (!closing && !action) return null;
+  const title = closing ? t(`confirm.${closing.kind}.title`) : action!.title;
+  const body = closing ? t(`confirm.${closing.kind}.body`, { n: closing.sessions }) : action!.description;
+  const label = closing ? t(`confirm.${closing.kind}.ok`) : action!.confirmLabel;
+  return <AlertDialog.Backdrop isOpen onOpenChange={(open) => { if (!open) cancel(); }}
+    className="modal-backdrop" isDismissable isKeyboardDismissDisabled={false} data-native-overlay data-tauri-drag-region="false">
+      <AlertDialog.Container>
+        <AlertDialog.Dialog className="app-confirm-dialog">
+          <AlertDialog.Header>
+            <AlertDialog.Icon status="danger" />
+            <AlertDialog.Heading>{title}</AlertDialog.Heading>
+          </AlertDialog.Header>
+          <AlertDialog.Body><p>{body}</p></AlertDialog.Body>
+          <AlertDialog.Footer>
+            <Button variant="tertiary" autoFocus onPress={cancel}>{t("confirm.cancel")}</Button>
+            <Button variant="danger" onPress={() => {
+              if (closing) void quit();
+              else confirmations.answer(true);
+            }}>{label}</Button>
+          </AlertDialog.Footer>
+        </AlertDialog.Dialog>
+      </AlertDialog.Container>
+  </AlertDialog.Backdrop>;
 }

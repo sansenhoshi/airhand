@@ -6,12 +6,15 @@ import { crc32, isPasteKey, ZipWriter } from "../src/lib/files.ts";
 test("粘贴键：Ctrl+V、⌘V、Shift+Insert，别的组合不算", () => {
   const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
     ({ code, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods }) as KeyboardEvent;
-  assert.ok(isPasteKey(key("KeyV", { ctrlKey: true })));
-  assert.ok(isPasteKey(key("KeyV", { metaKey: true })));
-  assert.ok(isPasteKey(key("Insert", { shiftKey: true })));
-  assert.ok(!isPasteKey(key("KeyV")));
-  assert.ok(!isPasteKey(key("KeyV", { ctrlKey: true, altKey: true })));
-  assert.ok(!isPasteKey(key("KeyC", { ctrlKey: true })));
+  assert.ok(isPasteKey(key("KeyV", { ctrlKey: true }), false));
+  assert.ok(isPasteKey(key("KeyV", { metaKey: true }), true));
+  assert.ok(isPasteKey(key("Insert", { shiftKey: true }), false));
+  assert.ok(!isPasteKey(key("KeyV", { metaKey: true }), false));
+  assert.ok(!isPasteKey(key("KeyV", { ctrlKey: true, metaKey: true }), false));
+  assert.ok(!isPasteKey(key("Insert", { shiftKey: true, metaKey: true }), false));
+  assert.ok(!isPasteKey(key("KeyV"), false));
+  assert.ok(!isPasteKey(key("KeyV", { ctrlKey: true, altKey: true }), false));
+  assert.ok(!isPasteKey(key("KeyC", { ctrlKey: true }), false));
 });
 
 test("CRC-32 和标准的一样", () => {

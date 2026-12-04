@@ -20,6 +20,7 @@
 pub mod controller;
 pub mod host;
 mod interfaces;
+pub(crate) mod reverse;
 pub mod select;
 mod socket;
 pub(crate) mod tls;

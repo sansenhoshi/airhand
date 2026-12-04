@@ -6,9 +6,8 @@
 //! 拿排着队的时延去和闲着的那条比，就会换过去、那边又排上队、再换回来；排队归码率控制管（`crate::flow`），
 //! 选路只看路本身。
 //!
-//! * 直连不比中转慢（最多慢 [`PREFER_DIRECT_MS`]：差不多时走直连，省下中转的流量）就换到直连。
-//!   第一次是一量出来就换，之后要一直这样 [`SWITCH_AFTER`] 才换：免得来回切换；
-//! * 中转比直连快出一截（[`back_margin`]）、一直这样 [`SWITCH_BACK_AFTER`]，换回中转；
+//! * 直连健康就优先使用，不因中转的延迟更低而换路，节省中转服务器的带宽。
+//!   第一次是一量出来就换，故障恢复后要稳定 [`SWITCH_AFTER`] 才换：免得来回切换；
 //! * 直连 [`dead_after`] 没有回声（断了，或者堵死了），马上换回中转，并且说明在途的帧丢了
 //!   （[`Switch::lost`]：被控端随即编一个关键帧、不再等那些帧的确认）；之后 [`HOLD_AFTER_LOSS`] 内不换回去。
 
@@ -25,12 +24,8 @@ pub const PROBE_EVERY: Duration = Duration::from_millis(250);
 pub const SAMPLES: usize = 40;
 /// 至少这么多次才算量出来了
 const MIN_SAMPLES: usize = 3;
-/// 直连比中转慢不超过这么多（毫秒）也走直连
-pub const PREFER_DIRECT_MS: f64 = 2.0;
-/// 直连一直不比中转慢这么久才换过去（第一次除外）
+/// 直连恢复后持续健康这么久才换过去（第一次除外）
 pub const SWITCH_AFTER: Duration = Duration::from_secs(2);
-/// 中转一直明显更快这么久才换回中转
-pub const SWITCH_BACK_AFTER: Duration = Duration::from_secs(3);
 /// 直连出过问题之后这么久不换回去
 pub const HOLD_AFTER_LOSS: Duration = Duration::from_secs(5);
 
@@ -38,11 +33,6 @@ pub const HOLD_AFTER_LOSS: Duration = Duration::from_secs(5);
 pub fn dead_after(rtt_ms: Option<f64>) -> Duration {
     let rtt = Duration::from_secs_f64(rtt_ms.unwrap_or(0.0) / 1000.0);
     (rtt * 4).max(Duration::from_secs(1))
-}
-
-/// 中转要比直连快这么多（毫秒）才换回去：至少 5 ms，或者中转往返时延的 10%
-pub fn back_margin(relay_ms: f64) -> f64 {
-    (relay_ms * 0.1).max(5.0)
 }
 
 /// 换路
@@ -88,7 +78,7 @@ pub struct Selector {
     relay: Path,
     direct: Path,
     media: Via,
-    /// 另一条路从这时起一直比现在走的好
+    /// 直连从这时起持续健康
     better_since: Option<Instant>,
     /// 这之前不换到直连（它刚出过问题）
     hold_until: Option<Instant>,
@@ -153,36 +143,13 @@ impl Selector {
         let direct_alive = self.direct.alive(now);
         let (to, lost) = match self.media {
             Via::Direct if !direct_alive => (Via::Relay, true),
-            Via::Direct => {
-                let (Some(d), Some(r)) = (self.direct.rtt(), self.relay.rtt()) else {
-                    self.better_since = None;
-                    return None;
-                };
-                if !(self.relay.alive(now) && r + back_margin(r) < d) {
-                    self.better_since = None;
-                    return None;
-                }
-                let since = *self.better_since.get_or_insert(now);
-                if now.saturating_duration_since(since) < SWITCH_BACK_AFTER {
-                    return None;
-                }
-                (Via::Relay, false)
-            }
+            Via::Direct => return None,
             Via::Relay => {
                 let held = self.hold_until.is_some_and(|t| now < t);
-                let Some(d) = self.direct.rtt().filter(|_| direct_alive && !held) else {
+                let Some(_) = self.direct.rtt().filter(|_| direct_alive && !held) else {
                     self.better_since = None;
                     return None;
                 };
-                // 中转上的探测没有回声（量不出来）：直连通着就走直连
-                let better = match self.relay.rtt() {
-                    Some(r) if self.relay.alive(now) => d <= r + PREFER_DIRECT_MS,
-                    _ => true,
-                };
-                if !better {
-                    self.better_since = None;
-                    return None;
-                }
                 let since = *self.better_since.get_or_insert(now);
                 if self.used_direct && now.saturating_duration_since(since) < SWITCH_AFTER {
                     return None;
@@ -247,13 +214,16 @@ mod tests {
         assert_eq!(switches, [to(Via::Direct, false)]);
     }
 
-    /// 直连比中转慢（例如两端的运营商之间绕路）：一直走中转
+    /// 直连比中转慢也优先用直连，避免占用中转服务器带宽
     #[test]
-    fn a_slower_direct_path_is_not_used() {
+    fn a_slower_direct_path_is_still_preferred() {
         let mut s = Selector::default();
         let mut now = Instant::now();
-        assert!(run(&mut s, &mut now, 40, Some(30.0), Some(60.0)).is_empty());
-        assert_eq!(s.media(), Via::Relay);
+        assert_eq!(
+            run(&mut s, &mut now, 40, Some(30.0), Some(60.0)),
+            [to(Via::Direct, false)]
+        );
+        assert_eq!(s.media(), Via::Direct);
     }
 
     /// 画面走的直连上排着队（码率控制允许的那几十毫秒）：不算直连变慢，不换回中转
@@ -270,26 +240,16 @@ mod tests {
         }
     }
 
-    /// 直连本身变慢了（换了路由）：中转一直明显更快才换回去；直连又变快了也要等一会儿才换回来
+    /// 中转延迟更低、直连持续变慢，都不能让健康直连切回中转
     #[test]
-    fn switches_back_only_when_the_relay_is_clearly_faster_for_a_while() {
+    fn a_faster_relay_never_displaces_a_healthy_direct_path() {
         let mut s = Selector::default();
         let mut now = Instant::now();
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
-        // 只慢一点点（在 back_margin 之内）：不换
         assert!(run(&mut s, &mut now, 60, Some(50.0), Some(54.0)).is_empty());
-        // 一直明显更慢：最快的那次也比中转慢（旧的样本出了窗口）之后再等一会儿才换
-        let ticks = SAMPLES + (SWITCH_BACK_AFTER.as_millis() / PROBE_EVERY.as_millis()) as usize;
-        let early = run(&mut s, &mut now, SAMPLES - 1, Some(50.0), Some(90.0));
-        assert!(early.is_empty(), "{early:?}");
-        let switches = run(&mut s, &mut now, ticks, Some(50.0), Some(90.0));
-        assert_eq!(switches, [to(Via::Relay, false)]);
-        // 又快回来了：不会马上换回去，过一会儿才换
-        let quick = run(&mut s, &mut now, 4, Some(50.0), Some(20.0));
-        assert!(quick.is_empty(), "{quick:?}");
-        let later = run(&mut s, &mut now, 12, Some(50.0), Some(20.0));
-        assert_eq!(later, [to(Via::Direct, false)]);
+        assert!(run(&mut s, &mut now, 200, Some(10.0), Some(190.0)).is_empty());
+        assert_eq!(s.media(), Via::Direct);
     }
 
     /// 直连没有回声了：马上换回中转（在途的帧丢了），之后一阵子不换回去
@@ -330,7 +290,5 @@ mod tests {
         assert_eq!(dead_after(None), Duration::from_secs(1));
         assert_eq!(dead_after(Some(20.0)), Duration::from_secs(1));
         assert_eq!(dead_after(Some(500.0)), Duration::from_secs(2));
-        assert_eq!(back_margin(20.0), 5.0);
-        assert_eq!(back_margin(300.0), 30.0);
     }
 }

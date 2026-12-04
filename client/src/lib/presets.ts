@@ -1,7 +1,9 @@
 import type { Codec, QualitySettings } from "./api";
 import { t } from "./i18n";
+import { normalizeCustomQuality, type CustomQuality } from "./custom-quality";
 
 export type PresetId = "saver" | "balanced" | "smooth" | "hd" | "native";
+export type QualityPreset = PresetId | "custom";
 
 export interface Preset {
   id: PresetId;
@@ -19,11 +21,12 @@ export const PRESETS: Preset[] = [
 
 export const DEFAULT_PRESET: PresetId = "balanced";
 
-export const presetName = (id: PresetId) => t(`preset.${id}`);
-export const presetDesc = (id: PresetId) => t(`preset.${id}.desc`);
+export const presetName = (id: QualityPreset) => id === "custom" ? t("quality.custom") : t(`preset.${id}`);
+export const presetDesc = (id: QualityPreset) => id === "custom" ? t("quality.customHint") : t(`preset.${id}.desc`);
 export const codecHint = (c: Codec) => t(`codec.hint.${c}`);
 
-export function presetSettings(id: PresetId, codec: Codec): QualitySettings {
+export function presetSettings(id: QualityPreset, codec: Codec, custom?: CustomQuality): QualitySettings {
+  if (id === "custom") return { ...normalizeCustomQuality(custom), codec };
   const p = PRESETS.find((p) => p.id === id) ?? PRESETS[1];
   return { ...p.settings, codec };
 }
