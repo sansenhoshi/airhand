@@ -33,7 +33,7 @@ pub(super) const RESERVE_TTL: Duration = Duration::from_secs(10 * 60);
 pub(super) const MAX_WAITING: usize = 32;
 
 pub(super) struct HostEntry {
-    conn_id: u64,
+    pub(super) conn_id: u64,
     /// 登记完了、告诉过它控制码（[`Broker::announce`]）：之前的连接请求和控制码不存在时答得一样
     pub(super) ready: bool,
     secrets: Secrets,
@@ -41,7 +41,7 @@ pub(super) struct HostEntry {
     pub(super) released: bool,
     name: String,
     os: String,
-    tx: SignalTx,
+    pub(super) tx: SignalTx,
     conn: quinn::Connection,
     sessions: Arc<AtomicUsize>,
 }
@@ -178,6 +178,12 @@ impl Broker {
         let conn_id = host.conn_id;
         while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
             match (msg, *code) {
+                (ClientMsg::PresencePublish { registration }, Some(code)) => {
+                    self.presence_publish(conn_id, code, registration)?;
+                }
+                (ClientMsg::PreviewReply { request_id, cipher }, Some(_)) => {
+                    self.presence_reply(conn_id, request_id, cipher);
+                }
                 (
                     ClientMsg::Register {
                         reclaim,
@@ -401,6 +407,7 @@ impl Broker {
             return;
         }
         let h = hosts.remove(&code).unwrap();
+        self.presence.offline(code, conn_id);
         if h.released {
             return;
         }
@@ -421,6 +428,7 @@ impl Broker {
         let mut hosts = self.hosts.lock();
         let h = hosts.get_mut(&code).filter(|h| h.conn_id == conn_id)?;
         h.released = true;
+        self.presence.forget(code);
         let mut bindings = self.bindings.lock();
         bindings.retire(code);
         Some(bindings.barrier())
@@ -486,6 +494,24 @@ impl Broker {
         let mut waiting: Vec<u32> = Vec::new();
         let result = async {
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
+                match msg {
+                    ClientMsg::PresenceSubscribe { devices } => {
+                        self.presence_subscribe(conn_id, &tx, devices)?;
+                        continue;
+                    }
+                    ClientMsg::PreviewRequest {
+                        request_id,
+                        device,
+                        controller,
+                        cipher,
+                    } => {
+                        self.presence_request(
+                            conn_id, &tx, request_id, device, controller, cipher,
+                        )?;
+                        continue;
+                    }
+                    _ => {}
+                }
                 let ClientMsg::Connect {
                     req_id,
                     code,
@@ -503,7 +529,6 @@ impl Broker {
                 let result = self.connect(&ctrl, code, resume, init, &mut waiting);
                 if let Err(denied) = result {
                     if denied == Denied::Unknown {
-                        self.record_failure(ctrl.ip);
                         // 放慢猜码速度
                         tokio::time::sleep(Duration::from_millis(400)).await;
                     }
@@ -515,6 +540,7 @@ impl Broker {
             anyhow::Ok(())
         }
         .await;
+        self.presence.unsubscribe(conn_id);
         let mut all = self.waiters.lock();
         for code in waiting {
             forget_waiter(&mut all, code, conn_id);
@@ -564,7 +590,10 @@ impl Broker {
                 // 还没准备好的被控端（正在注册、正在断开）和不存在的控制码答得一样
                 match hosts.get(&code) {
                     Some(h) if h.ready => h,
-                    _ => return Err(Denied::Unknown),
+                    _ => {
+                        self.record_failure(ctrl.ip);
+                        return Err(Denied::Unknown);
+                    }
                 }
             }
         };
@@ -603,7 +632,10 @@ impl Broker {
                     self.wait(ctrl, code, waiting);
                     Denied::Offline
                 }
-                None => Denied::Unknown,
+                None => {
+                    self.record_failure(ctrl.ip);
+                    Denied::Unknown
+                }
             });
         }
         self.connects.hit(source);

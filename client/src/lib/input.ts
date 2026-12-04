@@ -80,9 +80,12 @@ const LOCK_RETRY_MS = 500;
  * 左 Shift 不受影响，所以没有 `code` 的 Shift 就当右 Shift。不这样的话右 Shift 整个不发给对方，按住右 Shift 打 1 出来的是 1
  */
 export function physicalCode(e: KeyboardEvent): string {
+  if (e.code === "OSLeft") return "MetaLeft";
+  if (e.code === "OSRight") return "MetaRight";
   if (e.code && e.code !== "Unidentified") return e.code;
   // location 1 = DOM_KEY_LOCATION_LEFT
   if (e.key === "Shift") return e.location === 1 ? "ShiftLeft" : "ShiftRight";
+  if (e.key === "Meta" || e.key === "OS") return e.location === 2 ? "MetaRight" : "MetaLeft";
   return "";
 }
 
@@ -555,7 +558,7 @@ export class RemoteInput {
     on("keydown", e => {
       if (!this._interactive) return;
       // 粘贴键：不拦住浏览器，它接着触发 paste 事件（见 onPaste）；这个键放到它后面发
-      const paste = this.onPaste !== null && !e.repeat && isPasteKey(e);
+      const paste = this.onPaste !== null && !e.repeat && isPasteKey(e, IS_MAC);
       if (!paste) e.preventDefault();
       e.stopPropagation();
       const code = physicalCode(e);

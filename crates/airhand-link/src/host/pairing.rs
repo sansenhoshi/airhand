@@ -163,6 +163,29 @@ impl Pairing {
         info!("forgot all paired controllers");
     }
 
+    /// Withdraw a specific pairing only after the updated state is saved.
+    /// The timestamp protects a newer pairing of the same device from a stale selection.
+    pub fn forget_one<E>(
+        &self,
+        key: &PublicKey,
+        since: i64,
+        save: impl FnOnce(&PairingState) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut st = self.lock();
+        let key = hex(key);
+        if !st.saved.paired.iter().rfind(|p| p.key == key).is_some_and(|p| p.since == since) {
+            return Ok(false);
+        }
+        let mut next = st.saved.clone();
+        next.paired.retain(|p| p.key != key);
+        save(&next)?;
+        st.saved = next;
+        st.pending = 0;
+        st.generation += 1;
+        info!("revoked a controller pairing");
+        Ok(true)
+    }
+
     /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉
     pub fn reset(&self) {
         let mut st = self.lock();
@@ -393,5 +416,35 @@ mod tests {
         }
         assert_eq!(p.state().paired.len(), MAX_PAIRED);
         assert!(!p.is_known(&first));
+    }
+
+    #[test]
+    fn revoking_a_pairing_checks_its_identity_and_saves_before_removing_it() {
+        let store = Saved::default();
+        let p = Pairing::new(None, store.clone());
+        let (first, second) = (key(), key());
+        assert!(p.begin().unwrap().complete(first, "PC"));
+        assert!(p.begin().unwrap().complete(second, "PC"));
+        let before = p.state();
+        let since = before.paired[0].since;
+        assert!(!p.forget_one(&first, since - 1, |_| -> Result<(), ()> {
+            panic!("a stale selection must not write")
+        }).unwrap());
+        assert_eq!(p.forget_one(&first, since, |_| Err("disk error")), Err("disk error"));
+        assert_eq!(p.state(), before);
+        let stale = p.begin().unwrap();
+        assert!(p.forget_one(&first, since, |state| {
+            store.changed(state);
+            Ok::<(), ()>(())
+        }).unwrap());
+        assert!(!stale.complete(first, "PC"));
+        assert!(!p.is_known(&first));
+        assert!(p.is_known(&second));
+        let after = store.last();
+        assert_eq!(after.code, before.code);
+        assert_eq!(after.paired, before.paired[1..]);
+        let reloaded = Pairing::new(Some(after), Saved::default());
+        assert!(!reloaded.is_known(&first));
+        assert!(reloaded.is_known(&second));
     }
 }

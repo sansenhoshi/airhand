@@ -1,6 +1,7 @@
 //! 控制台窗口（WebView）和控制端服务之间的 WebSocket。
 //!
-//! 协议和网页版一样（见 `airhand_link::console`）：画面、声音从 WebSocket 直接进到 WebView 的 Worker 里解码、绘制，
+//! 协议见 `airhand_link::console`。Windows 的 SessionUi 直接把视频交给原生 MF/D3D11 窗口，
+//! 声音和其余平台的画面通过 WebSocket 交给 WebView Worker，
 //! 命令按顺序到达，都不经过 Tauri 的 IPC（它的命令和 Channel 都要在主线程上来回，画面多了会挡住输入和确认）。
 //!
 //! * 只监听 127.0.0.1，控制台第一次要地址（`console_url` 命令）时才开始监听；
@@ -119,6 +120,7 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
     let mut status = state.hub.subscribe();
     let mut links = config::watch_link();
     let setup = Setup {
+        session_ui: native_presenter(),
         link: links.borrow_and_update().clone(),
         identity,
         info: serde_json::to_value(crate::app_info()).unwrap_or_default(),
@@ -148,6 +150,13 @@ fn session_guard() -> Option<fn() -> console::SessionGuard> {
     #[cfg(target_os = "macos")]
     return Some(|| Box::new(crate::awdl::session()));
     #[cfg(not(target_os = "macos"))]
+    None
+}
+
+fn native_presenter() -> Option<console::SessionUiFactory> {
+    #[cfg(windows)]
+    return Some(crate::native::wrap);
+    #[cfg(not(windows))]
     None
 }
 

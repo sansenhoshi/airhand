@@ -1,4 +1,4 @@
-//! 剪贴板里的文件（见 `airhand_link::files`、[`crate::clipfiles`]）在 Windows 服务里：被控端是 SYSTEM，交给托盘做。
+//! Windows 服务与用户托盘之间的剪贴板和文件桥接：被控端是 SYSTEM，用户数据由托盘处理。
 //!
 //! * 控制端复制的文件要放进剪贴板，成为资源管理器（登录的用户）粘贴得了的虚拟文件：SYSTEM 进程里的数据对象
 //!   资源管理器调不了，所以由托盘放（[`place`]），托盘粘贴时经管道向被控端列目录、读文件（被控端再向控制端取）；
@@ -6,10 +6,12 @@
 //!   是 [`TrayFs`]，控制端来取时经管道请托盘读（[`provider`]）；
 //! * 剪贴板里复制了哪些文件也请托盘读（[`copied_files`]）：资源管理器复制的文件 SYSTEM 进程在剪贴板里看不到
 //!   （文字看得到，`CF_HDROP` 这些格式看不到），自己读的话本机复制的文件永远公告不出去。
+//! * 截图和文本也由用户托盘读取/写入（[`read_clipboard`] / [`write_clipboard`]），触发用户程序的延迟渲染。
 //!
 //! 管道 `\\.\pipe\airhand-clip-<会话>`，安全设置和 [`super::ipc`] 的一样（只有交互登录的用户能连、不能冒充被控端，
 //! 托盘核对管道的所有者）。被控端是服务端，同一时刻只认最近连上的那个托盘。每条消息是
-//! `u32 JSON 长度 | u32 数据长度 | JSON | 数据`（数据是文件的内容）。请求带编号（`req`），回答带同一个编号。
+//! `u32 JSON 长度 | u32 数据长度 | JSON | 数据`（文件块或 PNG）。PNG 独立限长，不放大文件块的限额。
+//! 请求带编号（`req`），回答带同一个编号。
 //! 没有托盘（没人登录、托盘退出了）时：控制端复制的文件不放，本机复制的文件不公告。
 
 use std::collections::HashMap;
@@ -19,8 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use airhand_link::controller::Clip;
 use airhand_link::files::{LocalFs, Provider, RemoteFile, RemoteOffer};
 use airhand_proto::files::{FileEntry, FileError};
+use airhand_proto::session::{MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_TEXT};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -97,6 +101,23 @@ enum Msg {
     ReadCopied {
         req: u64,
     },
+    /// Delayed screenshot providers must be accessed by the logged-in user.
+    ReadClipboard {
+        req: u64,
+    },
+    WriteClipboard {
+        req: u64,
+        value: ClipboardValue,
+    },
+    ClipboardRead {
+        req: u64,
+        value: Option<ClipboardValue>,
+        error: Option<String>,
+    },
+    ClipboardWritten {
+        req: u64,
+        hash: Option<u64>,
+    },
 
     // ── 托盘 → 被控端 ──
     /// 放进剪贴板了（放不了也说）
@@ -153,11 +174,49 @@ enum Msg {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "camelCase")]
+enum ClipboardValue {
+    Text { text: String },
+    Image,
+    Files { paths: Vec<PathBuf> },
+}
+
+fn pack_clip(clip: Clip) -> (ClipboardValue, Vec<u8>) {
+    match clip {
+        Clip::Text(text) => (ClipboardValue::Text { text }, Vec::new()),
+        Clip::Image(png) => (ClipboardValue::Image, png.to_vec()),
+        Clip::Files(paths) => (
+            ClipboardValue::Files {
+                paths: paths
+                    .into_iter()
+                    .filter(|path| path.to_str().is_some())
+                    .collect(),
+            },
+            Vec::new(),
+        ),
+    }
+}
+fn unpack_clip(value: ClipboardValue, data: Vec<u8>) -> Result<Clip> {
+    Ok(match value {
+        ClipboardValue::Text { text } if data.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT => {
+            Clip::Text(text)
+        }
+        ClipboardValue::Image if !data.is_empty() && data.len() <= MAX_CLIPBOARD_IMAGE => {
+            Clip::Image(data.into())
+        }
+        ClipboardValue::Files { paths } if data.is_empty() => Clip::Files(paths),
+        _ => bail!("invalid user clipboard response"),
+    })
+}
+
 impl Msg {
     /// 回答的是哪个请求
     fn reply_to(&self) -> Option<u64> {
         match self {
             Msg::Items { req, .. }
+            | Msg::ClipboardRead { req, .. }
+            | Msg::ClipboardWritten { req, .. }
             | Msg::Copied { req, .. }
             | Msg::Opened { req, .. }
             | Msg::Listed { req, .. }
@@ -171,9 +230,27 @@ struct Frame {
     msg: Msg,
     data: Vec<u8>,
 }
+impl Frame {
+    fn data_limit(msg: &Msg) -> usize {
+        match msg {
+            Msg::ClipboardRead {
+                value: Some(ClipboardValue::Image),
+                ..
+            }
+            | Msg::WriteClipboard {
+                value: ClipboardValue::Image,
+                ..
+            } => MAX_CLIPBOARD_IMAGE,
+            _ => MAX_DATA,
+        }
+    }
+}
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<()> {
     let json = serde_json::to_vec(&f.msg)?;
+    if json.len() > MAX_JSON || f.data.len() > Frame::data_limit(&f.msg) {
+        bail!("a clipboard pipe message is too large");
+    }
     let mut head = [0u8; 8];
     head[..4].copy_from_slice(&(json.len() as u32).to_le_bytes());
     head[4..].copy_from_slice(&(f.data.len() as u32).to_le_bytes());
@@ -192,17 +269,18 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
     }
     let json_len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
     let data_len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-    if json_len > MAX_JSON || data_len > MAX_DATA {
+    if json_len > MAX_JSON || data_len > MAX_CLIPBOARD_IMAGE.max(MAX_DATA) {
         bail!("a clipboard pipe message is too large");
     }
     let mut json = vec![0u8; json_len];
     r.read_exact(&mut json).await?;
+    let msg: Msg = serde_json::from_slice(&json).context("bad clipboard pipe message")?;
+    if data_len > Frame::data_limit(&msg) {
+        bail!("clipboard pipe payload exceeds its message budget");
+    }
     let mut data = vec![0u8; data_len];
     r.read_exact(&mut data).await?;
-    Ok(Some(Frame {
-        msg: serde_json::from_slice(&json).context("bad clipboard pipe message")?,
-        data,
-    }))
+    Ok(Some(Frame { msg, data }))
 }
 
 /// 一条管道连接：发消息，发请求、等回答（阻塞地等：在平台、`spawn_blocking` 的线程上）
@@ -357,6 +435,54 @@ pub fn copied_files() -> Option<Result<Option<Vec<PathBuf>>, arboard::Error>> {
         Msg::Copied { paths, .. } => Ok((!paths.is_empty()).then_some(paths)),
         _ => Ok(None),
     })
+}
+
+/// Blocking RPC used only by the clipboard reader's bounded worker pool.
+pub fn read_clipboard() -> Option<Result<Option<Clip>, arboard::Error>> {
+    let conn = tray()?;
+    Some(read_via(&conn).map_err(|e| arboard::Error::Unknown {
+        description: e.to_string(),
+    }))
+}
+fn read_via(conn: &Conn) -> Result<Option<Clip>> {
+    let frame = conn
+        .call(|req| Msg::ReadClipboard { req }, COPIED_WAIT)
+        .context("user clipboard read timed out")?;
+    match frame.msg {
+        Msg::ClipboardRead {
+            error: Some(error), ..
+        } => bail!(error),
+        Msg::ClipboardRead {
+            value: Some(value), ..
+        } => unpack_clip(value, frame.data).map(Some),
+        Msg::ClipboardRead { value: None, .. } if frame.data.is_empty() => Ok(None),
+        _ => bail!("unexpected user clipboard response"),
+    }
+}
+pub fn write_clipboard(clip: &Clip) -> Option<Option<u64>> {
+    let conn = tray()?;
+    let result = write_via(&conn, clip);
+    if let Err(error) = &result {
+        warn!(?error, "user clipboard write failed");
+    }
+    Some(result.ok().flatten())
+}
+fn write_via(conn: &Conn, clip: &Clip) -> Result<Option<u64>> {
+    let (value, data) = pack_clip(clip.clone());
+    let req = conn.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    conn.replies.lock().unwrap().insert(req, tx);
+    let sent = conn.send(Msg::WriteClipboard { req, value }, data);
+    let frame = if sent {
+        rx.recv_timeout(COPIED_WAIT).ok()
+    } else {
+        None
+    };
+    conn.replies.lock().unwrap().remove(&req);
+    match frame.context("user clipboard write timed out")?.msg {
+        Msg::ClipboardWritten { hash, .. } => Ok(hash),
+        _ => bail!("unexpected user clipboard write response"),
+    }
 }
 
 /// 本机复制的这些路径：交给托盘读（见模块说明）。没有托盘、一个都不在了时是 `None`（不公告）
@@ -683,8 +809,50 @@ pub fn start_tray() -> tauri::async_runtime::JoinHandle<()> {
 }
 
 /// 被控端发来的（回答之外的）
+fn reply_clipboard_read(
+    conn: Arc<Conn>,
+    req: u64,
+    read: impl FnOnce() -> std::result::Result<Option<Clip>, arboard::Error> + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        let (value, data, error) = match read() {
+            Ok(Some(clip)) => {
+                let (value, data) = pack_clip(clip);
+                (Some(value), data, None)
+            }
+            Ok(None) => (None, Vec::new(), None),
+            Err(error) => (None, Vec::new(), Some(error.to_string())),
+        };
+        conn.send(Msg::ClipboardRead { req, value, error }, data)
+    });
+}
+fn reply_clipboard_write(
+    conn: Arc<Conn>,
+    req: u64,
+    value: ClipboardValue,
+    data: Vec<u8>,
+    write: impl FnOnce(&Clip) -> Option<u64> + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        let hash = unpack_clip(value, data).ok().and_then(|clip| write(&clip));
+        conn.send(Msg::ClipboardWritten { req, hash }, Vec::new())
+    });
+}
+
 fn from_agent(conn: &Arc<Conn>, side: &Arc<TraySide>, f: Frame) {
     match f.msg {
+        Msg::ReadClipboard { req } => {
+            reply_clipboard_read(conn.clone(), req, crate::clipboard::read_local_clip);
+        }
+        Msg::WriteClipboard { req, value } => {
+            reply_clipboard_write(
+                conn.clone(),
+                req,
+                value,
+                f.data,
+                crate::clipboard::write_local_clip,
+            );
+        }
         Msg::Place { key, items } => clipfiles::apply_source(Arc::new(ProxySource {
             conn: conn.clone(),
             key,
@@ -940,8 +1108,137 @@ impl Drop for ProxyFile {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_user_image_pipe(image: Clip) {
+    let (host_end, tray_end) = tokio::io::duplex(64 * 1024);
+    let (htx, hrx) = mpsc::unbounded_channel();
+    let host = Conn::new(htx);
+    let (ttx, trx) = mpsc::unbounded_channel();
+    let tray = Conn::new(ttx);
+    let side = Arc::new(TraySide::default());
+    let t = tray.clone();
+    let tray_task = tokio::spawn(pump(tray_end, tray, trx, move |f| from_agent(&t, &side, f)));
+    let host_task = tokio::spawn(pump(host_end, host.clone(), hrx, |_| {}));
+    tokio::task::spawn_blocking(move || {
+        // Read the delayed screenshot through exactly the service -> user RPC.
+        assert!(matches!(read_via(&host).unwrap(), Some(Clip::Image(_))));
+        let len = match &image { Clip::Image(png) => png.len(), _ => panic!() };
+        assert!(write_via(&host, &image).unwrap().is_some());
+        assert_eq!(read_via(&host).unwrap(), Some(image));
+        let text = Clip::Text("user clipboard text still works".into());
+        assert!(write_via(&host, &text).unwrap().is_some());
+        assert_eq!(read_via(&host).unwrap(), Some(text));
+        eprintln!("service/user clipboard RPC: delayed image read, {len}-byte PNG write/read and text roundtrip passed in private clipboard");
+    }).await.unwrap();
+    tray_task.abort();
+    host_task.abort();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real framing/RPC handlers with a synthetic clipboard backend; no system clipboard writes.
+    #[tokio::test]
+    async fn user_clipboard_rpc_preserves_large_png_text_and_transient_empty_results() {
+        use image::ImageEncoder;
+        let mut random = 0x91e10da5u32;
+        let mut rgba = Vec::with_capacity(1024 * 768 * 4);
+        for _ in 0..1024 * 768 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let p = random.to_le_bytes();
+            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, 1024, 768, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(png.len() > MAX_DATA);
+        let expected = Clip::Image(png.into());
+        let storage = Arc::new(Mutex::new(None::<Clip>));
+        let (a, b) = tokio::io::duplex(4096);
+        let (htx, hrx) = mpsc::unbounded_channel();
+        let host = Conn::new(htx);
+        let (ttx, trx) = mpsc::unbounded_channel();
+        let tray = Conn::new(ttx);
+        let conn = tray.clone();
+        let backend = storage.clone();
+        let server = tokio::spawn(pump(b, tray, trx, move |frame| match frame.msg {
+            Msg::ReadClipboard { req } => {
+                let backend = backend.clone();
+                reply_clipboard_read(conn.clone(), req, move || {
+                    Ok(backend.lock().unwrap().clone())
+                });
+            }
+            Msg::WriteClipboard { req, value } => {
+                let backend = backend.clone();
+                reply_clipboard_write(conn.clone(), req, value, frame.data, move |clip| {
+                    *backend.lock().unwrap() = Some(clip.clone());
+                    Some(7)
+                });
+            }
+            _ => panic!("unexpected clipboard test request"),
+        }));
+        let client = tokio::spawn(pump(a, host.clone(), hrx, |_| {}));
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_via(&host).unwrap(), None);
+            *storage.lock().unwrap() = Some(expected.clone());
+            assert_eq!(read_via(&host).unwrap(), Some(expected.clone()));
+            *storage.lock().unwrap() = None;
+            assert_eq!(write_via(&host, &expected).unwrap(), Some(7));
+            assert_eq!(read_via(&host).unwrap(), Some(expected));
+            let text = Clip::Text("text sync remains available".into());
+            assert_eq!(write_via(&host, &text).unwrap(), Some(7));
+            assert_eq!(read_via(&host).unwrap(), Some(text));
+        })
+        .await
+        .unwrap();
+        server.abort();
+        client.abort();
+    }
+
+    #[tokio::test]
+    async fn image_pipe_budget_is_independent_from_file_chunks() {
+        let frame = Frame {
+            msg: Msg::ClipboardRead {
+                req: 9,
+                value: Some(ClipboardValue::Image),
+                error: None,
+            },
+            data: vec![7; MAX_DATA + 100],
+        };
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            write_frame(&mut a, &frame).await.unwrap();
+        });
+        let image = read_frame(&mut b).await.unwrap().unwrap();
+        assert_eq!(image.data.len(), MAX_DATA + 100);
+        writer.await.unwrap();
+        let illegal = Frame {
+            msg: Msg::Data {
+                req: 9,
+                error: None,
+                eof: true,
+            },
+            data: image.data,
+        };
+        let (mut a, _) = tokio::io::duplex(4096);
+        assert!(
+            write_frame(&mut a, &illegal).await.is_err(),
+            "image budget leaked into file-read chunks"
+        );
+        assert!(
+            unpack_clip(
+                ClipboardValue::Text {
+                    text: "text".into()
+                },
+                vec![1]
+            )
+            .is_err()
+        );
+        assert!(unpack_clip(ClipboardValue::Image, Vec::new()).is_err());
+    }
 
     /// 消息经管道的格式往返（数据原样）
     #[tokio::test]

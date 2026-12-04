@@ -1,3 +1,4 @@
+import { Button, Card, Spinner } from "./ui";
 import { closeTab, fmtCode } from "../lib/actions";
 import { useT } from "../lib/i18n";
 import { sessionStateText } from "../lib/messages";
@@ -21,10 +22,10 @@ export function GridView() {
         {sessions.map((s) => (
           <Tile key={s.id} s={s} />
         ))}
-        <button className="tile add" onClick={store.newTab}>
+        <Button className="tile add" onPress={store.newTab}>
           <IconPlus size={26} />
           <span>{t("grid.add")}</span>
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -35,7 +36,11 @@ function Tile({ s }: { s: RemoteSession }) {
   useSession(s);
   const name = useSessionTitle(s);
   return (
-    <div className={`tile ${s.state}`} onClick={() => store.setView(s.id)} title={t("grid.open")}>
+    <Card className={`tile ${s.state}`} role="button" tabIndex={0} aria-label={`${t("grid.open")} · ${name}`}
+      onClick={() => store.setView(s.id)} onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); store.setView(s.id); }
+      }}>
       <div className="tile-screen">
         <CanvasHost s={s} interactive={false} />
         {s.state !== "live" && (
@@ -43,7 +48,7 @@ function Tile({ s }: { s: RemoteSession }) {
             {s.state === "closed" || s.state === "waiting" ? (
               <span>{sessionStateText(s)}</span>
             ) : (
-              <span className="spinner" />
+              <Spinner size="sm" color="current" />
             )}
           </div>
         )}
@@ -52,7 +57,7 @@ function Tile({ s }: { s: RemoteSession }) {
         <span className={`dot ${s.state}`} />
         <span className="tile-name">{name}</span>
         <span className="muted small tile-stats">{s.state === "live" ? sessionStateText(s) : fmtCode(s.code)}</span>
-        <button
+        <Button
           className="icon-btn subtle"
           title={t("common.disconnect")}
           onClick={(e) => {
@@ -61,8 +66,8 @@ function Tile({ s }: { s: RemoteSession }) {
           }}
         >
           <IconClose size={14} />
-        </button>
+        </Button>
       </div>
-    </div>
+    </Card>
   );
 }

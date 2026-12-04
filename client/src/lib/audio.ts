@@ -56,11 +56,19 @@ export class AudioOutput {
   private gen = 0;
   private node: AudioWorkletNode | null = null;
   private ctx: AudioContext | null = null;
+  private gain: GainNode | null = null;
+  private volume = 1;
   /** 把解码那边（Worker）接到音频线程的端口上；null = 停止播放 */
   private readonly attach: (port: MessagePort | null) => void;
 
   constructor(attach: (port: MessagePort | null) => void) {
     this.attach = attach;
+  }
+
+  /** Per-session playback gain after decoding; capture and timing are unchanged. */
+  setVolume(value: number) {
+    this.volume = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+    if (this.gain && this.ctx) this.gain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.015);
   }
 
   enable() {
@@ -87,7 +95,11 @@ export class AudioOutput {
         processorOptions: { inputRate: SAMPLE_RATE },
       });
       node.port.onmessage = (e: MessageEvent<WorkletMessage>) => this.onWorklet(e.data);
-      node.connect(ctx.destination);
+      const gain = ctx.createGain();
+      gain.gain.value = this.volume;
+      node.connect(gain);
+      gain.connect(ctx.destination);
+      this.gain = gain;
       this.node = node;
       this.ctx = ctx;
       const pipe = new MessageChannel();
@@ -106,6 +118,8 @@ export class AudioOutput {
       this.node.disconnect();
       this.node = null;
     }
+    this.gain?.disconnect();
+    this.gain = null;
     this.stats = null;
   }
 

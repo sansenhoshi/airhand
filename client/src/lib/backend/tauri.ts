@@ -5,19 +5,20 @@
 // 剪贴板由 Rust 同步这台电脑的。
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Backend, PopoutFrames, SavedDevice, ServerConfig, ServerSettings, UpdateStatus, Updates, WindowFrame } from "../api";
+import { getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
+import type { Backend, HostSettings, LocalHostAction, LocalHostInfo, NativeViewportLayout, PopoutFrames, SavedDevice, ServerConfig, ServerSettings, UpdateStatus, Updates, WindowFrame } from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
+import { getForceRelay, setForceRelay } from "../connection-policy";
 
 /** 把异步注册的监听变成同步返回的取消函数 */
 function unlistenLater(p: Promise<UnlistenFn>): () => void {
   return () => void p.then((f) => f());
 }
 
-function windowFrame(): WindowFrame {
-  const w = getCurrentWindow();
+function windowFrame(w = getCurrentWindow()): WindowFrame {
   return {
+    startDragging: () => w.startDragging(),
     minimize: () => w.minimize(),
     toggleMaximize: () => w.toggleMaximize(),
     isMaximized: () => w.isMaximized(),
@@ -38,6 +39,18 @@ function windowFrame(): WindowFrame {
 
 /** 弹出窗口（见 lib/popout.ts、src-tauri/src/popout.rs） */
 const popoutFrames: PopoutFrames = {
+  windowFrame: async (label) => { const win = await TauriWindow.getByLabel(label); return win ? windowFrame(win) : null; },
+  onFocusChanged: (label, cb) => {
+    let active = true, notified = false;
+    const stop = TauriWindow.getByLabel(label).then(async (win) => {
+      if (!win || !active) return;
+      const unlisten = await win.onFocusChanged((event) => { if (active) { notified = true; cb(event.payload); } });
+      if (!active) { unlisten(); return; }
+      void win.isFocused().then((focused) => { if (active && !notified) cb(focused); }).catch(() => {});
+      return unlisten;
+    }).catch(() => undefined);
+    return () => { active = false; void stop.then((unlisten) => unlisten?.()); };
+  },
   setFullscreen: (label, on) => invoke<void>("popout_set_fullscreen", { label, on }),
   isFullscreen: (label) => invoke<boolean>("popout_fullscreen", { label }),
   focus: (label) => invoke<void>("popout_focus", { label }),
@@ -62,18 +75,59 @@ const serverSettings: ServerSettings = {
 };
 
 class DesktopConsole extends ConsoleLink implements Backend {
+  private readonly networkReady: Promise<void>;
+  readonly connectionPolicy = {
+    get: async () => { await this.networkReady; return getForceRelay(); },
+    set: async (on: boolean) => {
+      await this.networkReady;
+      await invoke<void>("set_connection_force_relay", { on });
+      setForceRelay(on);
+    },
+  };
+  readonly nativeSessions = /Win/.test(navigator.platform || navigator.userAgent);
+  readonly independentSessions = this.nativeSessions;
+  focusNativeSession(sid: number, stream = 0) { return invoke<void>("native_focus", { sid, stream }); }
+  layoutNativeSession(layout: NativeViewportLayout) { return invoke<void>("native_layout", { layout }); }
+  blurNativeSession(sid: number) { return invoke<void>("native_blur", { sid }); }
   readonly kind = "desktop" as const;
   readonly frame = windowFrame();
   readonly popouts = popoutFrames;
   readonly updates = updates;
   readonly serverSettings = serverSettings;
+  readonly hostSettings: NonNullable<Backend["hostSettings"]> = {
+    get: () => invoke<HostSettings>("host_settings"),
+    set: (setting, on) => invoke<boolean>("set_host_setting", { setting, on }),
+    onChanged: (cb) => unlistenLater(listen<HostSettings>("host-settings-changed", (e) => cb(e.payload))),
+  };
 
   constructor() {
     super(() => invoke<string>("console_url"));
+    this.networkReady = invoke<boolean>("connection_force_relay").then(setForceRelay);
+    // 设置页和 connect 会处理错误；尚未打开它们时避免未处理的拒绝。
+    void this.networkReady.catch(() => {});
+  }
+
+  override async connect(...args: Parameters<ConsoleLink["connect"]>) {
+    // WebView 的数据目录会清理，必须在第一次连接前恢复正式配置中的开关。
+    await this.networkReady;
+    args[1] = { ...args[1], forceRelay: getForceRelay() };
+    return super.connect(...args);
   }
 
   localClipboardText() {
     return invoke<string>("clipboard_text");
+  }
+
+  localHostInfo(revealPairing: boolean) {
+    return invoke<LocalHostInfo>("local_host_info", { revealPairing });
+  }
+
+  localHostAction(action: LocalHostAction) {
+    return invoke<void>("local_host_action", { action });
+  }
+
+  revokePairing(key: string, since: number) {
+    return invoke<void>("revoke_pairing", { key, since });
   }
 
   loadDevices() {

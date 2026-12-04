@@ -84,6 +84,18 @@ impl HostCmd {
 
 /// 被控端服务发生的事（桌面版写进托盘的状态，Android 变成给 Kotlin 的事件）
 pub trait HostEvents: Send + Sync + 'static {
+    fn presence(&self, _code: u32) -> Option<airhand_proto::presence::Registration> {
+        None
+    }
+    fn preview(
+        &self,
+        _code: u32,
+        _id: u64,
+        _controller: [u8; 32],
+        _cipher: Vec<u8>,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send + 'static {
+        async { None }
+    }
     /// 与服务器的连接状态（注册成功之后才算 `Connected`）
     fn server(&self, state: ServerState);
     /// 注册成功（每次连上服务器都会），或者服务器换了密钥（本机用户断开所有控制端之后）。
@@ -243,9 +255,34 @@ where
     let (kick_tx, _) = watch::channel(ByeReason::Kicked);
     // 换钥过程中再次踢人：先保存当前回答，再轮换一次，覆盖两次操作之间发出的凭证。
     let mut rekey_again = false;
+    let supported = sig.capabilities & airhand_proto::presence::CAPABILITY != 0;
+    let mut published = None;
+    let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    let mut previews: JoinSet<(u64, Option<Vec<u8>>)> = JoinSet::new();
     loop {
         tokio::select! {
+            _ = refresh.tick(), if supported => {
+                if let Some(registration) = events.presence(code) {
+                    if published.as_ref() != Some(&registration) {
+                        write_msg(&mut sig.send, &ClientMsg::PresencePublish { registration: registration.clone() }).await?;
+                        published = Some(registration);
+                    }
+                }
+            }
+            Some(done) = previews.join_next() => {
+                if let Ok((request_id, cipher)) = done {
+                    write_msg(&mut sig.send, &ClientMsg::PreviewReply { request_id, cipher:cipher.unwrap_or_default() }).await?;
+                }
+            }
             msg = rx.recv() => match msg {
+                Some(ServerMsg::PreviewRequest {request_id,code:target,controller,cipher}) if supported && target==code => {
+                    if previews.len()<2 {
+                        let preview=events.preview(code,request_id,controller,cipher);
+                        previews.spawn(async move { (request_id, tokio::time::timeout(Duration::from_secs(8),preview).await.ok().flatten()) });
+                    } else {
+                        write_msg(&mut sig.send,&ClientMsg::PreviewReply{request_id,cipher:Vec::new()}).await?;
+                    }
+                }
                 Some(ServerMsg::Incoming { session_id, peer, observed, init }) => {
                     info!(session_id, name = %peer.name, ip = %peer.ip, "controller wants to connect");
                     let run = session(Incoming {

@@ -154,6 +154,10 @@
     <string name="cat_about_data">关于与数据</string>
     <string name="on_screen_keys_game_note">控制电脑时的游戏按键在远程画面的菜单 → 屏幕按键里打开，每台电脑分别记住</string>
     <string name="settings_server">服务器</string>
+    <string name="force_relay">强制中转</string>
+    <string name="force_relay_desc">默认双向尝试建立连接，健康直连始终优先。开启后，本机发起的控制会话只走中转；关闭后重新尝试直连。</string>
+    <string name="force_relay_on">强制中转：开启</string>
+    <string name="force_relay_off">强制中转：关闭</string>
     <string name="server_address">服务器地址</string>
     <string name="server_address_hint">中转服务器的 地址:端口，例如 relay.example.com:4433</string>
     <string name="server_address_invalid">格式应为 地址:端口</string>
@@ -623,4 +627,18 @@
     <string name="tv_scale_fit">完整显示</string>
     <string name="tv_scale_fill">铺满（裁掉边缘）</string>
     <string name="tv_scale_stretch">拉伸全屏</string>
+    <string name="device_state_online">在线</string>
+    <string name="device_state_offline">离线</string>
+    <string name="device_state_unknown">状态未知</string>
+    <string name="device_state_unpaired">需要重新配对</string>
+    <string name="device_last_online">最后在线：%1$s</string>
+    <string name="device_now">现在</string>
+    <string name="device_no_last_online">暂无记录</string>
+    <string name="device_preview_alt">远程桌面快照</string>
+    <string name="device_preview_unavailable">桌面预览暂不可用</string>
+    <string name="device_preview_connect">点击预览连接</string>
+    <string name="device_connection_disabled">设备当前不可连接</string>
+    <string name="device_snapshot_at">快照 %1$s · 非实时画面</string>
+    <string name="device_unknown_hint">正在确认状态。若持续未知，请更新中转及两端客户端。</string>
+    <string name="device_pair_again">重新配对</string>
 </resources>

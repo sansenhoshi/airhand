@@ -1,18 +1,17 @@
-//! 系统托盘：图标 + 右键菜单（被控端的服务器状态、控制码、打开控制台、开机自动启动 / 登录时自动启动（macOS、
-//! Windows 仅为当前用户安装）、结束远程后锁屏、不自动睡眠（macOS）、远程控制时暂停隔空投送（macOS）、更新、语言、退出）。
+//! 系统托盘：连接提示、打开控制台、断开所有控制端、平台专用操作和退出。
 //! 被控端一直运行，打开控制台也不停：菜单和图标显示的总是被控端的状态（控制台自己显示它和服务器的连接）。
 
 use std::sync::OnceLock;
 
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::CheckMenuItem;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Wry};
 
-use crate::i18n::{self, Lang};
 use crate::status::{AppStatus, ServiceStatus};
-use crate::update::{Channel, UpdateProblem, UpdateState, UpdateStatus};
-use airhand_link::{Problem, ServerState};
+use crate::update::UpdateState;
+use airhand_link::ServerState;
 
 const TRAY_ID: &str = "airhand";
 static ICON_PNG: &[u8] = include_bytes!("../icons/tray.png");
@@ -129,35 +128,9 @@ fn label(app: &AppHandle, text: impl AsRef<str>) -> tauri::Result<MenuItem<Wry>>
     MenuItem::new(app, text, false, None::<&str>)
 }
 
-fn server_line(server: &ServerState) -> String {
-    match server {
-        ServerState::Connecting => tr!("服务器：连接中…", "Server: connecting…"),
-        ServerState::Connected => tr!("服务器：已连接 ●", "Server: connected ●"),
-        // 只显示原因的种类；详细的技术信息在日志里
-        ServerState::Disconnected { reason } => server_problem(reason),
-    }
-}
-
 fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    menu.append(&label(
-        app,
-        format!("Airhand  v{}", crate::config::VERSION),
-    )?)?;
-    // 找到了新版本：紧接着版本号，一眼看得到
-    update_banner(app, &menu, &st.update)?;
-    // Windows 仅为当前用户安装：说明做不到的事（为所有用户安装才行）
-    #[cfg(windows)]
-    if st.user_autostart.is_some() {
-        menu.append(&label(
-            app,
-            tr!(
-                "仅为当前用户安装：不能控制锁屏和 UAC",
-                "Installed just for you: no lock screen or UAC control"
-            ),
-        )?)?;
-    }
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
 
     match st.service {
         Some(svc) => service_items(app, &menu, st, svc)?,
@@ -165,35 +138,11 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         // 打开控制台也不停
         None => {
             host_items(app, &menu, st)?;
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-            #[cfg(windows)]
-            if let Some(on) = st.user_autostart {
-                menu.append(&CheckMenuItem::with_id(
-                    app,
-                    "autostart",
-                    tr!("登录时自动启动", "Start when you sign in"),
-                    true,
-                    on,
-                    None::<&str>,
-                )?)?;
-            }
             #[cfg(target_os = "macos")]
             if let Some(s) = st.login_item {
                 menu.append(&login_item_entry(app, s)?)?;
             }
         }
-    }
-    // 被控端的设置：知道现在的设置时才有（被控端启动了；Windows 安装版：连上了服务里的被控端）
-    if let Some(on) = st.host.lock_on_end {
-        menu.append(&CheckMenuItem::with_id(
-            app,
-            "lock_on_end",
-            tr!("结束远程后锁屏", "Lock screen when remote control ends"),
-            true,
-            on,
-            None::<&str>,
-        )?)?;
     }
     // 允许远程终端（见 host::terminal）：同上
     if let Some(on) = st.host.remote_terminal {
@@ -207,6 +156,7 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         )?)?;
     }
     // 不自动睡眠（macOS，见 host::power）：同上，只在知道现在的设置时才有
+    #[cfg(target_os = "macos")]
     if let Some(on) = st.host.prevent_sleep {
         menu.append(&CheckMenuItem::with_id(
             app,
@@ -225,10 +175,6 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         let (id, title, enabled) = crate::clipfiles::macos::menu_item();
         menu.append(&MenuItem::with_id(app, id, title, enabled, None::<&str>)?)?;
     }
-    if st.update.enabled {
-        menu.append(&update_menu(app, &st.update)?)?;
-    }
-    menu.append(&language_menu(app)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     // macOS 的 App 没有卸载程序：在这里一次清理干净（见 crate::uninstall）。直接运行可执行文件（开发时）不提供
     #[cfg(target_os = "macos")]
@@ -276,16 +222,6 @@ fn service_items(
             tr!("被控端服务：正在启动…", "Host service: starting…"),
         )?)?;
     }
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-    menu.append(&CheckMenuItem::with_id(
-        app,
-        "autostart",
-        tr!("开机自动启动", "Start with Windows"),
-        svc.connected,
-        svc.autostart,
-        None::<&str>,
-    )?)?;
     Ok(())
 }
 
@@ -377,32 +313,13 @@ fn awdl_items(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 被控端：服务器状态、控制码、正在控制本机的控制端
+/// 正在控制本机的控制端，以及平台专用提示
 fn host_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Result<()> {
-    menu.append(&label(app, server_line(&st.host.server))?)?;
     {
         #[cfg(target_os = "macos")]
         permission_items(app, menu)?;
         #[cfg(windows)]
         windows_to_go_items(app, menu)?;
-        if let (ServerState::Connected, Some(code)) = (&st.host.server, st.host.code) {
-            let code = airhand_proto::format_code(code);
-            menu.append(&label(app, tr!("控制码：{code}", "Control code: {code}"))?)?;
-            menu.append(&item(
-                app,
-                "copy_code",
-                tr!("复制控制码", "Copy control code"),
-            )?)?;
-            menu.append(&item(
-                app,
-                "new_code",
-                tr!(
-                    "更换控制码（旧码立即失效，配对也全部作废）",
-                    "Change control code (old code stops working, all pairings are revoked)"
-                ),
-            )?)?;
-            pairing_items(app, menu, st)?;
-        }
         if !st.host.controllers.is_empty() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;
             menu.append(&label(
@@ -438,55 +355,6 @@ fn host_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Resul
                 tr!("断开所有控制端", "Disconnect all controllers"),
             )?)?;
         }
-    }
-    Ok(())
-}
-
-/// 配对（见 [`crate::host::gate`]）：配对码，暂停了的话提示换一个；配对过的控制端可以全部忘掉。
-/// 还不知道配对码（托盘还没连上服务里的被控端）时什么也不显示
-fn pairing_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Result<()> {
-    let Some(pairing) = &st.host.pairing else {
-        return Ok(());
-    };
-    if st.host.pairing_locked {
-        menu.append(&item(
-            app,
-            "new_pairing",
-            tr!(
-                "⚠ 有人多次输错配对码，配对已暂停（点击换一个配对码）",
-                "⚠ Pairing paused after too many wrong codes (click for a new pairing code)"
-            ),
-        )?)?;
-    } else {
-        let p = format!("{} {}", &pairing[..3], &pairing[3..]);
-        menu.append(&label(
-            app,
-            tr!(
-                "配对码：{p}（第一次连接本机时要输入）",
-                "Pairing code: {p} (needed the first time a controller connects)"
-            ),
-        )?)?;
-        menu.append(&item(
-            app,
-            "copy_pairing",
-            tr!("复制配对码", "Copy pairing code"),
-        )?)?;
-        menu.append(&item(
-            app,
-            "new_pairing",
-            tr!("更换配对码", "Change pairing code"),
-        )?)?;
-    }
-    if st.host.paired > 0 {
-        let n = st.host.paired;
-        menu.append(&item(
-            app,
-            "forget_paired",
-            tr!(
-                "忘掉已配对的 {n} 个控制端（下次要重新输入配对码）",
-                "Forget {n} paired controller(s) (they'll need the pairing code again)"
-            ),
-        )?)?;
     }
     Ok(())
 }
@@ -548,210 +416,6 @@ fn windows_to_go_items(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
 
 fn item(app: &AppHandle, id: &str, text: String) -> tauri::Result<MenuItem<Wry>> {
     MenuItem::with_id(app, id, text, true, None::<&str>)
-}
-
-/// 自动更新（见 [`crate::update`]）：找到了新版本、正在下载 / 安装、没能更新时在菜单最上面说，点一下更新（重试）
-fn update_banner(app: &AppHandle, menu: &Menu<Wry>, u: &UpdateStatus) -> tauri::Result<()> {
-    if !u.enabled {
-        return Ok(());
-    }
-    match &u.state {
-        UpdateState::Available { release } => {
-            let v = &release.version;
-            let text = if u.can_install {
-                tr!(
-                    "⬆ 有新版本 v{v}（点击更新）",
-                    "⬆ Update to v{v} (click to install)"
-                )
-            } else {
-                tr!(
-                    "⬆ 有新版本 v{v}（点击打开下载页面）",
-                    "⬆ v{v} is available (click to open the download page)"
-                )
-            };
-            menu.append(&item(app, "update_install", text)?)?;
-        }
-        UpdateState::Downloading {
-            release,
-            received,
-            total,
-        } => {
-            let v = &release.version;
-            let pct = (received * 100).checked_div(*total).unwrap_or(0).min(100);
-            menu.append(&label(
-                app,
-                tr!("正在下载 v{v}… {pct}%", "Downloading v{v}… {pct}%"),
-            )?)?;
-        }
-        UpdateState::Installing { release } => {
-            let v = &release.version;
-            menu.append(&label(
-                app,
-                tr!(
-                    "正在安装 v{v}，装好后 Airhand 自动重新打开…",
-                    "Installing v{v}, Airhand reopens when it's done…"
-                ),
-            )?)?;
-        }
-        UpdateState::Failed {
-            problem,
-            release: Some(release),
-        } => {
-            let v = &release.version;
-            let why = update_problem(problem);
-            // 自己换不了（没有权限、不是用安装包装的）：点了是打开下载页面（见 Updater::install）
-            let text = if !u.can_install || *problem == UpdateProblem::NoPermission {
-                tr!(
-                    "⚠ 没能更新到 v{v}：{why}（点击打开下载页面）",
-                    "⚠ Couldn't update to v{v}: {why} (click to open the download page)"
-                )
-            } else {
-                tr!(
-                    "⚠ 没能更新到 v{v}：{why}（点击重试）",
-                    "⚠ Couldn't update to v{v}: {why} (click to retry)"
-                )
-            };
-            menu.append(&item(app, "update_install", text)?)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// 更新子菜单：现在的状态、马上检查、更新通道（正式版 / 预发布版）、自动检查、发布页面
-fn update_menu(app: &AppHandle, u: &UpdateStatus) -> tauri::Result<Submenu<Wry>> {
-    let sub = Submenu::new(app, tr!("更新", "Updates"), true)?;
-    let line = match &u.state {
-        UpdateState::Checking => Some(tr!("正在检查更新…", "Checking for updates…")),
-        UpdateState::UpToDate => Some(tr!(
-            "已是最新版本（v{v}）",
-            "Airhand is up to date (v{v})",
-            v = u.current
-        )),
-        UpdateState::Available { release } => Some(tr!(
-            "有新版本 v{v}",
-            "v{v} is available",
-            v = release.version
-        )),
-        UpdateState::Failed {
-            problem,
-            release: None,
-        } => {
-            let why = update_problem(problem);
-            Some(tr!(
-                "⚠ 没能检查更新：{why}",
-                "⚠ Couldn't check for updates: {why}"
-            ))
-        }
-        _ => None,
-    };
-    if let Some(line) = line {
-        sub.append(&label(app, line)?)?;
-    }
-    sub.append(&MenuItem::with_id(
-        app,
-        "update_check",
-        tr!("立即检查更新", "Check for updates now"),
-        !u.state.busy(),
-        None::<&str>,
-    )?)?;
-    if u.state.release().is_some() {
-        sub.append(&item(
-            app,
-            "update_page",
-            tr!("查看更新说明", "See what's new"),
-        )?)?;
-    }
-    sub.append(&PredefinedMenuItem::separator(app)?)?;
-    sub.append(&label(app, tr!("更新通道", "Update channel"))?)?;
-    sub.append(&CheckMenuItem::with_id(
-        app,
-        "update_stable",
-        tr!("正式版（推荐）", "Stable (recommended)"),
-        true,
-        u.channel == Channel::Stable,
-        None::<&str>,
-    )?)?;
-    sub.append(&CheckMenuItem::with_id(
-        app,
-        "update_prerelease",
-        tr!(
-            "预发布版（抢先体验新功能，可能不稳定）",
-            "Pre-release (new features sooner, may be unstable)"
-        ),
-        true,
-        u.channel == Channel::Prerelease,
-        None::<&str>,
-    )?)?;
-    sub.append(&PredefinedMenuItem::separator(app)?)?;
-    sub.append(&CheckMenuItem::with_id(
-        app,
-        "update_auto",
-        tr!("自动检查更新", "Check for updates automatically"),
-        true,
-        u.auto_check,
-        None::<&str>,
-    )?)?;
-    Ok(sub)
-}
-
-/// 为什么没能更新（详细的技术信息在日志里）
-fn update_problem(p: &UpdateProblem) -> String {
-    match p {
-        UpdateProblem::Network { .. } => tr!("连不上 GitHub", "can't reach GitHub"),
-        UpdateProblem::Corrupted => tr!("下载的文件校验不对", "the download failed verification"),
-        UpdateProblem::Declined => tr!("没有得到允许", "permission wasn't granted"),
-        UpdateProblem::NoPermission => tr!(
-            "没有权限替换 Airhand，请用管理员账户更新或手动下载",
-            "no permission to replace Airhand, update from an administrator account or download it manually"
-        ),
-        UpdateProblem::Install { .. } => tr!("安装失败", "installation failed"),
-    }
-}
-
-/// 语言子菜单。标题中英并列，看不懂当前语言的人也能找到；选项各用自己的语言书写。
-fn language_menu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
-    let cur = i18n::current();
-    let title = if cur == Lang::Zh {
-        "语言 / Language"
-    } else {
-        "Language / 语言"
-    };
-    let zh = CheckMenuItem::with_id(
-        app,
-        "lang_zh",
-        "简体中文",
-        true,
-        cur == Lang::Zh,
-        None::<&str>,
-    )?;
-    let en = CheckMenuItem::with_id(
-        app,
-        "lang_en",
-        "English",
-        true,
-        cur == Lang::En,
-        None::<&str>,
-    )?;
-    Submenu::with_items(app, title, true, &[&zh, &en])
-}
-
-fn server_problem(p: &Problem) -> String {
-    match p {
-        Problem::ServerUnreachable { .. } => tr!("服务器：无法连接", "Server: can't connect"),
-        Problem::CertMismatch => tr!("服务器：证书指纹不匹配", "Server: certificate mismatch"),
-        Problem::Incompatible { server, client } if server > client => {
-            tr!(
-                "服务器：版本不兼容，请更新 Airhand",
-                "Server: incompatible, please update Airhand"
-            )
-        }
-        Problem::Incompatible { .. } => tr!(
-            "服务器：版本不兼容，请更新服务器",
-            "Server: incompatible, please update the server"
-        ),
-        _ => tr!("服务器：连接已断开", "Server: disconnected"),
-    }
 }
 
 fn controlled_by(n: usize) -> String {

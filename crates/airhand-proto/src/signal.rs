@@ -109,6 +109,9 @@ pub struct ServerHello {
     /// 单次粘贴经中转的字节上限（见 [`crate::files`]）。`None` 不限，`Some(0)` 只允许直连。
     #[n(1)]
     pub file_limit: Option<u64>,
+    /// Optional so new clients can connect to an older relay without sending extensions.
+    #[n(2)]
+    pub capabilities: Option<u32>,
 }
 
 impl ServerHello {
@@ -116,6 +119,7 @@ impl ServerHello {
         Self {
             version: SIGNAL_VERSION,
             file_limit,
+            capabilities: Some(crate::presence::CAPABILITY),
         }
     }
 }
@@ -125,6 +129,34 @@ impl ServerHello {
 /// 客户端 → 服务器（版本握手之后）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone)]
 pub enum ClientMsg {
+    #[n(5)]
+    PresencePublish {
+        #[n(0)]
+        registration: crate::presence::Registration,
+    },
+    #[n(6)]
+    PresenceSubscribe {
+        #[n(0)]
+        devices: Vec<crate::presence::Watch>,
+    },
+    #[n(7)]
+    PreviewRequest {
+        #[n(0)]
+        request_id: u64,
+        #[n(1)]
+        device: crate::presence::Watch,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        controller: [u8; 32],
+        #[cbor(n(3), with = "minicbor::bytes")]
+        cipher: Vec<u8>,
+    },
+    #[n(8)]
+    PreviewReply {
+        #[n(0)]
+        request_id: u64,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        cipher: Vec<u8>,
+    },
     /// 被控端申请控制码。断线重连时携带上次的控制码与密钥，以便取回同一个控制码。
     ///
     /// `keep`：被控端会保存控制码（重启后也带着它来取回），服务器应该一直为它保留（见模块说明的"固定控制码"）。
@@ -184,6 +216,31 @@ pub struct Reclaim {
 /// 服务器 → 客户端（版本握手之后）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone)]
 pub enum ServerMsg {
+    #[n(6)]
+    DeviceStatuses {
+        #[n(0)]
+        statuses: Vec<crate::presence::Status>,
+    },
+    #[n(7)]
+    PreviewRequest {
+        #[n(0)]
+        request_id: u64,
+        #[n(1)]
+        code: u32,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        controller: [u8; 32],
+        #[cbor(n(3), with = "minicbor::bytes")]
+        cipher: Vec<u8>,
+    },
+    #[n(8)]
+    PreviewReply {
+        #[n(0)]
+        request_id: u64,
+        #[n(1)]
+        code: u32,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        cipher: Vec<u8>,
+    },
     /// 被控端注册成功。
     #[n(1)]
     Registered {

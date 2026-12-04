@@ -34,6 +34,7 @@ pub mod files;
 pub mod framing;
 pub mod handshake;
 pub mod media;
+pub mod presence;
 pub mod session;
 pub mod signal;
 mod stream;
@@ -60,11 +61,11 @@ pub const CODE_MAX: u32 = 999_999;
 /// 配对码位数，由被控端本机生成（见 [`handshake`]）。
 pub const PAIRING_DIGITS: usize = 6;
 /// 信令流单条消息上限。
-pub const MAX_SIGNAL_MSG: usize = 64 * 1024;
+pub const MAX_SIGNAL_MSG: usize = 384 * 1024;
 /// 控制通道单帧上限，含加密开销。长输入分批，大消息走大块通道。
 pub const MAX_CONTROL_MSG: usize = 64 * 1024;
-/// 大块通道单帧上限，含加密开销。
-pub const MAX_BULK_MSG: usize = 2 * 1024 * 1024;
+/// 大块通道单帧上限，给最大剪贴板 PNG 留出 CBOR 和加密开销。
+pub const MAX_BULK_MSG: usize = session::MAX_CLIPBOARD_IMAGE + 128;
 
 open_enum! {
     /// 连接角色

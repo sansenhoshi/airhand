@@ -134,6 +134,47 @@ mod tests {
     use super::*;
     use airhand_proto::session::ControllerDatagram;
 
+    #[tokio::test]
+    async fn large_clipboard_images_cross_the_bulk_wire_in_both_directions() {
+        use airhand_proto::session::MAX_CLIPBOARD_IMAGE;
+        use tokio::io::AsyncWriteExt;
+
+        for size in [6 * 1024 * 1024, MAX_CLIPBOARD_IMAGE] {
+            for host_to_controller in [false, true] {
+                let png = vec![0x5a; size];
+                let encoded = if host_to_controller {
+                    framing::encode_with_spare(&HostMsg::ClipboardImage { png }, SEAL_OVERHEAD)
+                } else {
+                    framing::encode_with_spare(&ControllerMsg::ClipboardImage { png }, SEAL_OVERHEAD)
+                };
+                let (mut sealer, mut opener) = crate::secure::test_lane(true);
+                let sealed = seal(Bytes::from(encoded), &mut sealer).unwrap();
+                assert!(sealed.len() - framing::PREFIX <= SessionLane::Bulk.max_frame_size());
+
+                let (mut sender, mut receiver) = tokio::io::duplex(64 * 1024);
+                let writer = tokio::spawn(async move { sender.write_all(&sealed).await.unwrap() });
+                let mut received = crate::wire::read_packet(
+                    &mut receiver, SessionLane::Bulk.max_frame_size(),
+                ).await.unwrap().unwrap();
+                writer.await.unwrap();
+                let plaintext = opener.open_in_place(&mut received).unwrap();
+                let decoded = if host_to_controller {
+                    let msg: HostMsg = framing::decode_known(plaintext).unwrap();
+                    assert_eq!(msg.lane(), SessionLane::Bulk);
+                    let HostMsg::ClipboardImage { png } = msg else { panic!("expected screenshot") };
+                    png
+                } else {
+                    let msg: ControllerMsg = framing::decode_known(plaintext).unwrap();
+                    assert_eq!(msg.lane(), SessionLane::Bulk);
+                    let ControllerMsg::ClipboardImage { png } = msg else { panic!("expected screenshot") };
+                    png
+                };
+                assert_eq!(decoded.len(), size);
+                assert!(decoded.iter().all(|&byte| byte == 0x5a));
+            }
+        }
+    }
+
     #[test]
     fn control_datagrams_are_bounded_authenticated_and_deduplicated() {
         let (mut sealer, mut opener) = crate::secure::test_lane(false);

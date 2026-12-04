@@ -34,6 +34,26 @@ function fakeLockDocument(canvas: any) {
   return () => { delete (globalThis as any).document; };
 }
 
+test("Win+V 保留 Win 键的左右位置，按原顺序发送组合键", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const event of events) {
+      if (event.type === "key") sent.push(`${event.code}${event.down ? "+" : "-"}`);
+    }
+  });
+  input.interactive = true;
+  input.onPaste = () => assert.fail("Win+V is a remote shortcut");
+  fire("keydown", { key: "OS", code: "OSRight", location: 2, metaKey: true });
+  fire("keydown", { key: "v", code: "KeyV", metaKey: true });
+  fire("keyup", { key: "v", code: "KeyV", metaKey: true });
+  fire("keyup", { key: "Meta", code: "Unidentified", location: 2 });
+  await Promise.resolve();
+  assert.deepEqual(sent, ["MetaRight+", "KeyV+", "KeyV-", "MetaRight-"]);
+  assert.equal(physicalCode({ key: "Meta", code: "", location: 1 } as KeyboardEvent), "MetaLeft");
+  input.dispose();
+});
+
 test("Ctrl / Command 按左右互换，开关不改变按住的组合或菜单发出的按键", async () => {
   const { canvas, fire } = fakeCanvas();
   const sent: string[] = [];

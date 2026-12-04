@@ -79,8 +79,8 @@ pub(super) struct Request {
 pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
     let mut items = provider.items();
     items.truncate(MAX_OFFER);
-    // 公告是一条大块通道上的消息：太长的（成千上万个很长的名字）去掉后面的
-    let budget = airhand_proto::MAX_BULK_MSG / 2;
+    // 文件清单最多 1 MiB：太长的（成千上万个很长的名字）去掉后面的。
+    let budget = 1 << 20;
     while !items.is_empty() && encoded_len(&items) > budget {
         items.truncate(items.len() * 3 / 4);
     }

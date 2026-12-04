@@ -159,6 +159,10 @@
     <string name="cat_about_data">About &amp; data</string>
     <string name="on_screen_keys_game_note">Game keys for computers are in the session menu → On-screen keys, remembered for each computer</string>
     <string name="settings_server">Server</string>
+    <string name="force_relay">Force relay</string>
+    <string name="force_relay_desc">Prefer a healthy direct connection by default, trying both connection directions. Turn on to use relay only for this device’s outgoing sessions; turning it off resumes direct negotiation.</string>
+    <string name="force_relay_on">Force relay: On</string>
+    <string name="force_relay_off">Force relay: Off</string>
     <string name="server_address">Server address</string>
     <string name="server_address_hint">The relay server\'s host:port, e.g. relay.example.com:4433</string>
     <string name="server_address_invalid">Use host:port</string>
@@ -630,4 +634,18 @@
     <string name="tv_scale_fit">Fit</string>
     <string name="tv_scale_fill">Fill (crop edges)</string>
     <string name="tv_scale_stretch">Stretch</string>
+    <string name="device_state_online">Online</string>
+    <string name="device_state_offline">Offline</string>
+    <string name="device_state_unknown">Status unknown</string>
+    <string name="device_state_unpaired">Pairing required</string>
+    <string name="device_last_online">Last online: %1$s</string>
+    <string name="device_now">Now</string>
+    <string name="device_no_last_online">Not available</string>
+    <string name="device_preview_alt">Remote desktop snapshot</string>
+    <string name="device_preview_unavailable">Desktop preview unavailable</string>
+    <string name="device_preview_connect">Tap preview to connect</string>
+    <string name="device_connection_disabled">Device unavailable for connection</string>
+    <string name="device_snapshot_at">Snapshot %1$s · Not live</string>
+    <string name="device_unknown_hint">Checking status. If it stays unknown, update the relay and both devices.</string>
+    <string name="device_pair_again">Pair again</string>
 </resources>

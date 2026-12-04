@@ -691,6 +691,41 @@ fn open(_index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<
     anyhow::bail!("screen capture isn't supported on this platform yet")
 }
 
+/// Fresh one-shot source on its own thread; never reuse a frame from an earlier
+/// secure desktop and never change a pooled worker's Win32 desktop attachment.
+pub(super) fn preview_frame() -> Result<Arc<Frame>> {
+    std::thread::Builder::new()
+        .name("airhand-preview".into())
+        .spawn(|| {
+            super::dpi_aware(|| {
+                if !super::preview::permitted() {
+                    anyhow::bail!("preview desktop unavailable");
+                }
+                let mut source = open(0, 1, 320, false)?;
+                #[cfg(windows)]
+                if !super::desktop::thread_is_default() {
+                    anyhow::bail!("preview source is not the user desktop");
+                }
+                let mut pool = FramePool::default();
+                let started = Instant::now();
+                loop {
+                    let update = source.next(Duration::from_millis(100), &mut pool, false)?;
+                    if !super::preview::permitted() {
+                        anyhow::bail!("preview desktop changed");
+                    }
+                    if let Some(frame) = update.frame {
+                        return Ok(frame);
+                    }
+                    if started.elapsed() > Duration::from_secs(3) {
+                        anyhow::bail!("preview frame timed out");
+                    }
+                }
+            })
+        })?
+        .join()
+        .map_err(|_| anyhow!("preview capture thread stopped"))?
+}
+
 /// 列出所有显示器。
 pub fn displays() -> Vec<DisplayInfo> {
     #[cfg(windows)]

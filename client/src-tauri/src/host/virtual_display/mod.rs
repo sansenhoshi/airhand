@@ -329,6 +329,10 @@ pub fn release_privacy() {
     w.poke();
 }
 
+pub fn preview_blocked() -> bool {
+    HUB.wants.lock().unwrap().privacy(Instant::now())
+}
+
 /// 被控端在运行、开着"不自动睡眠"（macOS，见 `power`）：没有会话时也预备着镜像的虚拟显示器，合上盖子之后
 /// 连上来也有画面（虚拟显示器得在合盖之前就建好，见 [`mac`]）。笔记本才需要，台式机什么也不做
 #[cfg(target_os = "macos")]

@@ -9,6 +9,7 @@
 // * 画面确认由 Worker 收到画面时自己发（二进制，见 ack.ts）；
 // * 显示的延迟 = 控制端服务到被控端的往返 + 这里到控制端服务的往返（网页版是网络，桌面版是本机）。
 import type {
+  DeviceWatch, DeviceStatus, DevicePreview,
   AppInfo,
   Codec,
   Command,
@@ -67,6 +68,8 @@ export interface MediaView {
 }
 
 type Incoming =
+  | { type:"deviceStatus"; status:DeviceStatus }
+  | { type:"devicePreview"; code:number; preview:DevicePreview|null }
   | { type: "reply"; id: number; ok?: unknown; err?: Problem }
   | { type: "server"; state: ServerState }
   | { type: "event"; ch: number; event: SessionEvent }
@@ -119,6 +122,8 @@ export class ConsoleLink {
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number) => void>();
+  private deviceListeners=new Set<(status:DeviceStatus)=>void>();
+  private previewListeners=new Set<(code:number,preview:DevicePreview|null)=>void>();
   /** 到控制端服务的往返时间（毫秒，平滑后） */
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
@@ -279,6 +284,12 @@ export class ConsoleLink {
       return;
     }
     switch (msg.type) {
+      case "deviceStatus":
+        for(const l of this.deviceListeners) l(msg.status);
+        return;
+      case "devicePreview":
+        for(const l of this.previewListeners) l(msg.code,msg.preview);
+        return;
       case "reply": {
         const p = this.pending.get(msg.id);
         if (!p) return;
@@ -383,6 +394,11 @@ export class ConsoleLink {
     this.onlineListeners.add(cb);
     return () => void this.onlineListeners.delete(cb);
   }
+
+  watchDevices(devices:DeviceWatch[]):Promise<void>{return this.call("watchDevices",{devices});}
+  requestDevicePreview(code:number):Promise<void>{return this.call("devicePreview",{code});}
+  onDeviceStatus(cb:(status:DeviceStatus)=>void):()=>void{this.deviceListeners.add(cb);return ()=>void this.deviceListeners.delete(cb);}
+  onDevicePreview(cb:(code:number,preview:DevicePreview|null)=>void):()=>void{this.previewListeners.add(cb);return ()=>void this.previewListeners.delete(cb);}
 
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView {
     const id = this.nextView++;

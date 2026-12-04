@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.1"
+version = "0.4.3"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -12,6 +12,12 @@ default-run = "airhand"
 [lib]
 name = "airhand_lib"
 crate-type = ["rlib"]
+
+[features]
+# Opt-in tests that launch the real WebView2 console on an interactive desktop.
+native-gui-tests = []
+# Read-only portable clipboard investigation tool; not enabled in the installer.
+clipboard-diagnostics = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -37,7 +43,8 @@ rand = "0.9"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
 # 编码：OpenH264（屏幕内容模式），YUV 转换与缩放均使用 SIMD
 bytes = "1"
 openh264 = "0.9"
@@ -53,6 +60,7 @@ semver = "1"
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
+tokio-util = { version = "0.7", features = ["codec"] }
 # 从本机 Steam 的安装目录或自解压 ZIP 读取虚拟麦克风驱动
 winreg = "0.56"
 # 自动更新：Windows 上按系统的代理设置（Internet 选项）连 GitHub
@@ -72,6 +80,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
   "Win32_Globalization",
   "Win32_System_Threading",
   # 远程终端：ConPTY（CreatePseudoConsole）、服务里的被控端以登录的用户的环境开助手进程（见 src/host/terminal/）

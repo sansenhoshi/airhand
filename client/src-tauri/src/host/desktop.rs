@@ -41,6 +41,31 @@ fn name(desk: HDESK) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Previews are never taken from lock, consent or other non-user desktops.
+pub fn input_is_default() -> bool {
+    unsafe {
+        let Ok(input) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(0x0001),
+        ) else {
+            return false;
+        };
+        let is_default = name(input).is_some_and(|n| n.eq_ignore_ascii_case("Default"));
+        let _ = CloseDesktop(input);
+        is_default
+    }
+}
+
+pub fn thread_is_default() -> bool {
+    unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("Default"))
+    }
+}
+
 /// 当前线程是不是已经在输入桌面上（打不开输入桌面时当作在：换不过去，也就不用换）。
 /// 线程上有钩子时不能切换桌面（见模块说明）：先用它看一眼，要换的话先卸掉钩子再 [`follow`]
 pub fn on_input_desktop() -> bool {

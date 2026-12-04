@@ -147,6 +147,31 @@ export interface AppInfo {
   configPath?: string | null;
 }
 
+export interface LocalHostInfo {
+  code: number | null;
+  pairingAvailable: boolean;
+  pairing: string | null;
+  pairingLocked: boolean;
+  controllers: number;
+  pairedControllers: PairedController[];
+  server: ServerState | null;
+}
+
+export interface PairedController {
+  key: string;
+  name: string;
+  since: number;
+}
+
+export type LocalHostAction = "copyCode" | "copyPairing" | "newCode" | "newPairing";
+export type HostSetting = "lockOnEnd" | "autostart";
+
+export interface HostSettings {
+  lockOnEnd: boolean | null;
+  autostart: boolean | null;
+  autostartAtSignIn: boolean;
+}
+
 /** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
 export interface ServerConfig {
   /** 现在用的服务器地址 host:port */
@@ -251,6 +276,7 @@ export type ResumeToken = number[];
 
 export interface SessionInfo {
   sid: number;
+  nativeWindow?: boolean;
   code: string;
   hostName: string;
   hostOs: string;
@@ -266,6 +292,8 @@ export interface SessionInfo {
  * 三种界面的 connect 都是这些字段加上控制码
  */
 export interface ConnectOptions {
+  /** 强制中转；默认关闭，优先使用健康直连。 */
+  forceRelay?: boolean;
   /** 重连凭证：之前连上时得到的，第一次连接时为 null */
   resume: ResumeToken | null;
   /** 之前记下的对方公钥：只认它（对不上是 hostKeyChanged） */
@@ -359,6 +387,9 @@ export type SystemAction =
   | "volumeDown";
 
 export type SessionEvent =
+  | { type: "nativePointer"; stream: number; kind: "move" | "down" | "leave"; x: number; y: number; buttons: number }
+  | { type: "nativeAction"; action: string; enabled: boolean }
+  | { type: "nativeSettings"; settings: QualitySettings }
   | {
       type: "hello";
       hostname: string;
@@ -462,6 +493,7 @@ export type InputEvent =
 
 /** 对会话的操作，与 airhand_link::controller::Command 对应（JSON 以 cmd 区分） */
 export type Command =
+  | { cmd: "forceRelay"; sid: number; on: boolean }
   | { cmd: "input"; sid: number; events: InputEvent[] }
   | { cmd: "settings"; sid: number; settings: QualitySettings }
   /** 请被控端马上给第 stream 路画面编一个关键帧（不写是第 0 路） */
@@ -497,6 +529,8 @@ export type Command =
 
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
 export interface PopoutFrames {
+  windowFrame?(label: string): Promise<WindowFrame | null>;
+  onFocusChanged?(label: string, cb: (focused: boolean) => void): () => void;
   setFullscreen(label: string, on: boolean): Promise<void>;
   isFullscreen(label: string): Promise<boolean>;
   /** 把窗口拿到前面（最小化了的先还原） */
@@ -505,10 +539,51 @@ export interface PopoutFrames {
 }
 
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
+export interface NativeSurface {
+  stream: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  crop: [number, number, number, number];
+  cursorScale?: number;
+  holes: { left: number; top: number; right: number; bottom: number; radii?: [number, number, number, number] }[];
+}
+
+/** 原组件提供布局，原生子窗口只覆盖可见的画面区域；坐标为窗口客户区物理像素。 */
+export interface NativeViewportLayout {
+  sid: number;
+  label: string | null;
+  surfaces: NativeSurface[];
+  relative: boolean;
+  swapModifiers: boolean;
+  interactive: boolean;
+  settings: QualitySettings;
+  localCursor?: boolean;
+}
+
 export interface Backend {
+  watchDevices(devices:DeviceWatch[]):Promise<void>;
+  requestDevicePreview(code:number):Promise<void>;
+  onDeviceStatus(cb:(status:DeviceStatus)=>void):()=>void;
+  onDevicePreview(cb:(code:number,preview:DevicePreview|null)=>void):()=>void;
+  readonly nativeSessions?: boolean;
+  /** Windows session windows stay separate from the persistent device console. */
+  readonly independentSessions?: boolean;
+  focusNativeSession?(sid: number, stream?: number): Promise<void>;
+  layoutNativeSession?(layout: NativeViewportLayout): Promise<void>;
+  blurNativeSession?(sid: number): Promise<void>;
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
   readonly kind: "desktop" | "web";
   appInfo(): Promise<AppInfo>;
+  localHostInfo?(revealPairing: boolean): Promise<LocalHostInfo>;
+  localHostAction?(action: LocalHostAction): Promise<void>;
+  revokePairing?(key: string, since: number): Promise<void>;
+  readonly hostSettings?: {
+    get(): Promise<HostSettings>;
+    set(setting: HostSetting, on: boolean): Promise<boolean>;
+    onChanged(cb: (settings: HostSettings) => void): () => void;
+  };
   serverStatus(): Promise<ServerState>;
   /** 返回取消订阅的函数 */
   onServerStatus(cb: (s: ServerState) => void): () => void;
@@ -578,10 +653,13 @@ export interface Backend {
   readonly updates?: Updates;
   /** 改中转服务器的设置（只有桌面版） */
   readonly serverSettings?: ServerSettings;
+  /** 控制中心的持久化网络偏好（桌面版写入 config.toml）。 */
+  readonly connectionPolicy?: { get(): Promise<boolean>; set(on: boolean): Promise<void> };
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
 export interface WindowFrame {
+  startDragging?(): Promise<void>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   isMaximized(): Promise<boolean>;
@@ -602,3 +680,7 @@ export function toProblem(e: unknown): Problem {
   if (typeof e === "object" && e !== null && typeof (e as { kind?: unknown }).kind === "string") return e as Problem;
   return { kind: "failed", detail: e instanceof Error ? e.message : String(e) };
 }
+
+export interface DeviceWatch { code:number; hostKey:string; resume:number[]|null }
+export interface DeviceStatus { code:number; state:'online'|'offline'|'unknown'|'unpaired'; lastSeenMs:number|null; preview:boolean }
+export interface DevicePreview { width:number; height:number; capturedMs:number; png:number[] }

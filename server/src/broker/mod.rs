@@ -72,6 +72,7 @@ use crate::codes::{Barrier, Bindings};
 
 mod limits;
 mod lock;
+mod presence;
 mod registry;
 mod relay;
 #[cfg(test)]
@@ -142,6 +143,7 @@ impl SignalTx {
 }
 
 pub struct Broker {
+    presence: presence::Hub,
     cfg: Config,
     /// 给控制码密钥签名的服务器密钥（随数据库保存，见 [`Bindings::server_key`]）
     key: [u8; 32],
@@ -195,7 +197,13 @@ async fn writer_loop(mut send: SendStream, mut rx: mpsc::Receiver<ServerMsg>) {
 impl Broker {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
         let bindings = Bindings::open(cfg.db.as_deref())?;
+        let presence = presence::Hub::new(
+            cfg.db
+                .as_ref()
+                .map(|path| path.with_extension("presence.cbor")),
+        );
         Ok(Arc::new(Self {
+            presence,
             cfg,
             key: bindings.server_key(),
             hosts: Ranked::default_with(Rank::Hosts),
@@ -221,6 +229,7 @@ impl Broker {
             let now = Instant::now();
             self.expire_reserved(now);
             self.expire_sessions(now);
+            self.presence.cleanup();
             self.failures.cleanup();
             self.connects.cleanup();
             self.new_codes.cleanup();

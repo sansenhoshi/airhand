@@ -27,7 +27,7 @@ use airhand_proto::session::{
 use airhand_proto::{MAX_STREAMS, SessionLane};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use super::Incoming;
@@ -277,6 +277,12 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             return None;
         }
         ControllerMsg::Clipboard { text } => Request::Clipboard(text),
+        ControllerMsg::ClipboardImage { png }
+            if !png.is_empty() && png.len() <= airhand_proto::session::MAX_CLIPBOARD_IMAGE =>
+        {
+            Request::ClipboardImage(png)
+        }
+        ControllerMsg::ClipboardImage { .. } => return None,
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
@@ -430,7 +436,7 @@ impl HostStreams {
         let express =
             Express::new(move |t| pong.send(&HostDatagram::Pong { t })).with_frames(frames);
         let incoming = ControllerReceiver::new(control_rx, bulk_rx, confirm_rx, express.clone());
-        let (answers_tx, answers) = mpsc::channel(4);
+        let (answers_tx, answers) = watch::channel(None);
         let (echoes_tx, echoes) = mpsc::channel(ECHO_QUEUE);
         let started = Arc::new(Notify::new());
         let (files, files_task) = Files::start(
@@ -559,7 +565,7 @@ struct Readers {
     control_tx: mpsc::Sender<Request>,
     bulk_tx: mpsc::Sender<Request>,
     /// 直连的回答交给直连任务
-    answers: mpsc::Sender<DirectOffer>,
+    answers: watch::Sender<Option<DirectOffer>>,
     /// 探测的回声（从哪条路回来的、探测发出的时刻）也交给它
     echoes: mpsc::Sender<(Via, u64)>,
 }
@@ -636,7 +642,7 @@ async fn read_all(r: Readers) -> Result<()> {
                     .and_then(|(files, f)| files.handle(f))
                     .map(Request::ClipboardFiles),
             ),
-            ControllerMsg::Clipboard { .. } => {
+            ControllerMsg::Clipboard { .. } | ControllerMsg::ClipboardImage { .. } => {
                 if let Some(f) = &files {
                     f.remote_cleared();
                 }
@@ -676,7 +682,7 @@ async fn read_all(r: Readers) -> Result<()> {
             let m = match m {
                 // 直连任务的事（没有直连时没人收，丢掉就是了）
                 ControllerMsg::Direct(offer) => {
-                    let _ = answers.try_send(offer);
+                    answers.send_replace(Some(offer));
                     continue;
                 }
                 ControllerMsg::Input { t, events } => {
@@ -775,6 +781,18 @@ mod tests {
                 text: "x".repeat(MAX_CLIPBOARD_TEXT + 1)
             }),
             None
+        );
+        for size in [6 * 1024 * 1024, airhand_proto::session::MAX_CLIPBOARD_IMAGE] {
+            let got = request(ControllerMsg::ClipboardImage { png: vec![7; size] });
+            let Some(Request::ClipboardImage(png)) = got else { panic!("valid screenshot was rejected") };
+            assert_eq!(png.len(), size);
+        }
+        assert_eq!(request(ControllerMsg::ClipboardImage { png: Vec::new() }), None);
+        assert_eq!(
+            request(ControllerMsg::ClipboardImage {
+                png: vec![0; airhand_proto::session::MAX_CLIPBOARD_IMAGE + 1],
+            }),
+            None,
         );
         assert_eq!(
             request(ControllerMsg::RequestKeyframe {
@@ -1019,7 +1037,7 @@ mod tests {
             confirm: oneshot::channel().0,
             control_tx: mpsc::channel(1).0,
             bulk_tx: mpsc::channel(1).0,
-            answers: mpsc::channel(1).0,
+            answers: watch::channel(None).0,
             echoes: mpsc::channel(1).0,
         }));
         let (mut sealer, _) = test_lane(false);
@@ -1110,7 +1128,7 @@ mod tests {
                 confirm,
                 control_tx,
                 bulk_tx: mpsc::channel(1).0,
-                answers: mpsc::channel(1).0,
+                answers: watch::channel(None).0,
                 echoes: mpsc::channel(1).0,
             }));
             if genuine {

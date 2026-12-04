@@ -27,14 +27,17 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   const st = store.get();
   const dup = st.sessions.filter(isDesktop).find((s) => s.code === code);
   if (dup) {
-    if (st.view === "new") store.closeDraft();
-    store.setView(dup.id);
+    if (dup.state === "closed" && st.deviceStatuses[code]?.state === "offline") return;
+    if (!dup.independentWindow && st.view === "new") store.closeDraft();
+    showSession(dup);
     if (dup.state === "closed") {
       if (opts.pairing) dup.pairWith(opts.pairing);
       else dup.reconnect();
     }
     return;
   }
+  // Opening an existing window still works if the relay is currently offline.
+  if(st.deviceStatuses[code]?.state==="offline")return;
   if (!st.draft) store.newTab();
   if (store.get().draft?.busy) return;
   store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false });
@@ -44,7 +47,13 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   const s = new RemoteSession(code, settings, saved, opts.pairing);
   pending = s;
   try {
+    if (!s.openSessionWindow()) throw { kind: "failed", detail: "Could not open the session window" };
     await s.open();
+    if (s.independentWindow && (!s.sessionWindow || s.sessionWindow.closed)) {
+      s.dispose();
+      if (pending === s) store.patchDraft({ busy: false, error: null });
+      return;
+    }
     if (pending !== s) {
       // 等待期间关掉了新建连接标签
       s.dispose();
@@ -100,6 +109,11 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   } finally {
     if (pending === s) pending = null;
   }
+}
+
+export function showSession(s: RemoteSession) {
+  if (s.independentWindow) s.focus();
+  else store.setView(s.id);
 }
 
 /** 关闭新建连接标签（正在连接就放弃） */

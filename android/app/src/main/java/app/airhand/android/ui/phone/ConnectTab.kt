@@ -56,6 +56,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import app.airhand.android.controller.DeviceAvailability
+import app.airhand.android.controller.DevicePresence
+import app.airhand.android.ui.DevicePreviewSheet
+import app.airhand.android.ui.labelRes
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -104,6 +109,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     val focus = LocalFocusManager.current
     val server by app.controller.server.collectAsState()
     val devices by app.devices.flow.collectAsState()
+    val statuses by app.controller.deviceStatuses.collectAsState()
     val session by app.session.collectAsState()
     val phase = session?.phase?.collectAsState()?.value
     val terminal by app.terminal.collectAsState()
@@ -120,6 +126,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     // 开着一个终端又要在别的电脑上开：先问一下（同一时间一个，原来的里面的程序会结束）
     var replacing by remember { mutableStateOf<String?>(null) }
     var closingTerminal by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<SavedDevice?>(null) }
     val clipHasText = rememberClipHasText()
 
     // 第一次连接失败：在原地显示原因，会话作废
@@ -153,6 +160,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             errorCode = c
             return
         }
+        if (app.controller.deviceStatuses.value[parsed]?.state == DeviceAvailability.Offline) return
         // 已经在连这台了（连点两下、输入法重复提交）
         val cur = app.session.value
         if (cur != null && cur.code == parsed && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
@@ -363,12 +371,13 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         items(devices, key = { it.code }) { d ->
             DeviceRow(
                 d,
+                availability = DevicePresence.state(d, statuses[d.code], server),
                 connecting = busyCode == d.code || termBusyCode == d.code,
                 waiting = waitingCode == d.code || termWaitingCode == d.code,
                 error = if (errorCode == d.code && code != d.code) error else null,
                 onClick = {
                     if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
-                    connect(d.code)
+                    selected = d
                 },
                 onTerminal = {
                     if (termWaitingCode == d.code || termBusyCode == d.code) return@DeviceRow
@@ -385,6 +394,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         }
     }
 
+    selected?.let { d -> DevicePreviewSheet(d, onDismiss = { selected = null }, onConnect = {
+        if (DevicePresence.state(d, app.controller.deviceStatuses.value[d.code], app.controller.server.value) == DeviceAvailability.Online) {
+            selected = null
+            connect(d.code)
+        }
+    }, onRepair = { selected = null; askUser = Triple(d.code, Problem("pairingRequired"), false) }) }
     // 对方要配对码、或者对方的身份变了（用户确认是重装了之后重新配对）：输入对方托盘菜单里的配对码再连
     askUser?.let { (c, p, term) ->
         val hint = stringResource(R.string.pairing_hint)
@@ -587,6 +602,7 @@ private fun EmptyDevices() {
 @Composable
 private fun DeviceRow(
     d: SavedDevice,
+    availability: DeviceAvailability,
     connecting: Boolean,
     waiting: Boolean,
     error: String?,
@@ -608,7 +624,7 @@ private fun DeviceRow(
             .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs)
+        Box(Modifier.alpha(if (availability == DeviceAvailability.Offline) 0.5f else 1f)) { OsAvatar(d.hostOs) }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -616,6 +632,7 @@ private fun DeviceRow(
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                color = if (availability == DeviceAvailability.Offline) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
             )
             val sub = listOf(Code.format(d.code), d.hostOs, Messages.ago(ctx, d.lastUsed)).filter { it.isNotBlank() }.joinToString(" · ")
             Text(
@@ -628,6 +645,8 @@ private fun DeviceRow(
             when {
                 waiting -> Text(stringResource(R.string.device_waiting), style = MaterialTheme.typography.bodySmall, color = Brand.warn)
                 error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                else -> Text(stringResource(availability.labelRes()), style = MaterialTheme.typography.bodySmall,
+                    color = if (availability == DeviceAvailability.Online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         when {

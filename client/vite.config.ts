@@ -1,9 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
 
 // 同一份构建既给桌面版（Tauri）用，也给网页版（airhand-web 提供静态文件）用。
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   // 相对路径：网页版放在反向代理的子路径下（例如 https://example.com/airhand/）也能用
   base: "./",
   clearScreen: false,

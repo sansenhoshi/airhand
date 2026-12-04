@@ -65,7 +65,7 @@
 //! 会话开始之后（被控端发了 [`HostMsg::Hello`] 之后）被控端发 [`HostMsg::Direct`]（本端的候选地址和直连证书的指纹），
 //! 控制端回 [`ControllerMsg::Direct`]（它的），然后两端打洞、建直连（见 crate 说明的"直连"）。这些都在加密的控制通道上：
 //! 中转看不到局域网地址，也换不掉证书的指纹。直连断了被控端可以再发一轮（`round` 加 1），控制端按最新的一轮回答。
-//! 不想建直连的一端不发（被控端）/ 不回答（控制端）就是了。
+//! 控制端可在回答中设置 `force_relay` 暂停直连，并在同一轮更新该字段来恢复直连；旧端也可不发 / 不回答。
 //!
 //! # 关键帧
 //!
@@ -257,9 +257,15 @@ pub enum HostMsg {
         #[n(1)]
         detail: Option<String>,
     },
+    // Keep the image clipboard IDs used by published fork clients.
+    #[n(15)]
+    ClipboardImage {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        png: Vec<u8>,
+    },
     /// 被控端现在能不能接手柄（见模块说明的"手柄"）。Hello 之后发一次，之后有变化再发；不发的被控端不能接。
     /// `detail`：出错时给排查问题用的技术信息（英文，同 [`Notice::CaptureFailed`]）
-    #[n(15)]
+    #[n(16)]
     Gamepad {
         #[n(0)]
         state: GamepadSupport,
@@ -268,7 +274,7 @@ pub enum HostMsg {
     },
     /// 第 `pad` 个手柄的震动：大马达（左，低频）、小马达（右，高频），0-255。照着震，直到下一条；都是 0 是停下。
     /// 走控制通道，每个手柄只留最新值
-    #[n(16)]
+    #[n(17)]
     Rumble {
         #[n(0)]
         pad: u8,
@@ -278,7 +284,7 @@ pub enum HostMsg {
         small: u8,
     },
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
-    #[n(17)]
+    #[n(18)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermEvent>),
 }
 
@@ -374,6 +380,12 @@ pub struct DirectOffer {
     /// 本端直连用的 TLS 证书（临时生成的、自签名的）的 SHA-256：对面只认它
     #[cbor(n(2), with = "minicbor::bytes")]
     pub cert: [u8; 32],
+    /// 支持反向发起直连时，接受连接所用证书的 SHA-256（32 字节）；旧端没有此字段。
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub reverse_cert: Option<Vec<u8>>,
+    /// 控制端强制使用中转；同一轮也可更新。默认 false，旧版本没有此字段。
+    #[cbor(n(4), skip_if = "is_false")]
+    pub force_relay: bool,
 }
 
 /// [`DirectOffer`] 里最多这么多个地址（多出来的不用）
@@ -384,7 +396,7 @@ impl HostMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             HostMsg::Files(Some(m)) => m.lane(),
-            HostMsg::CursorImage { .. } | HostMsg::Clipboard { .. } => SessionLane::Bulk,
+            HostMsg::CursorImage { .. } | HostMsg::Clipboard { .. } | HostMsg::ClipboardImage { .. } => SessionLane::Bulk,
             HostMsg::Files(None) => SessionLane::Control,
             HostMsg::Hello(_)
             | HostMsg::Displays { .. }
@@ -682,7 +694,8 @@ pub struct DisplayInfo {
 }
 
 open_enum! {
-    /// 视频编码格式。控制端统一使用 WebCodecs（GPU 硬件解码）。编号和媒体包头里的一样（见 [`crate::media`]）
+    /// 视频编码格式。Windows 原生控制端使用 Media Foundation，网页控制台使用 WebCodecs。
+    /// 编号和媒体包头里的一样（见 [`crate::media`]）
     #[derive(Default)]
     pub enum Codec {
         /// H.264 Annex-B：兼容性最好，支持软件编码兜底
@@ -772,8 +785,13 @@ pub enum ControllerMsg {
         #[n(0)]
         on: bool,
     },
-    /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(14)]
+    ClipboardImage {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        png: Vec<u8>,
+    },
+    /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
+    #[n(15)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
 }
 
@@ -782,7 +800,7 @@ impl ControllerMsg {
         match self {
             Self::Files(Some(m)) => m.lane(),
             Self::Files(None) => SessionLane::Control,
-            Self::Clipboard { .. } => SessionLane::Bulk,
+            Self::Clipboard { .. } | Self::ClipboardImage { .. } => SessionLane::Bulk,
             Self::Input { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
@@ -894,6 +912,8 @@ pub enum HostDatagram {
 
 /// 剪贴板同步的文本上限
 pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
+/// 剪贴板同步的单张 PNG 上限。大块通道另留 CBOR 和加密开销。
+pub const MAX_CLIPBOARD_IMAGE: usize = 32 * 1024 * 1024;
 
 /// 输入在路上（控制端的队列、网络）耗了这么久就过时了：控制端不再发，被控端收到了也不执行
 /// （见模块说明的"过时的输入"）

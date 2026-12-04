@@ -7,16 +7,18 @@
 //! 用哪一条由这边决定，选中之后马上在上面开控制通道、其余的关掉，被控端认的是先开了流的那一条（见 [`super::host`]）。
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
 use airhand_proto::session::DirectOffer;
 use anyhow::Result;
 use quinn::{Connection, Endpoint};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::reverse::ReverseHub;
 use super::tls::{Cert, SERVER_NAME, client_config};
 use super::{Paths, candidates, usable};
 use crate::lanes::{Feed, accept_direct, open_lane};
@@ -36,6 +38,11 @@ pub(crate) struct Session {
     pub feed: Feed,
     /// 被控端发来的候选地址（会话的读任务转过来的）
     pub offers: mpsc::Receiver<DirectOffer>,
+    /// 控制中心的选路开关；变化时通知被控端并停止或恢复直连。
+    pub force_relay: watch::Receiver<bool>,
+    pub reverse: Option<Arc<ReverseHub>>,
+    #[cfg(feature = "test-hooks")]
+    pub disable_outbound: bool,
     /// 回答被控端（`ControllerMsg::Direct`，排进命令队列）
     pub answer: Box<dyn Fn(DirectOffer) + Send + Sync>,
 }
@@ -49,6 +56,10 @@ pub(crate) async fn run(s: Session) {
         paths,
         feed,
         mut offers,
+        mut force_relay,
+        reverse,
+        #[cfg(feature = "test-hooks")]
+        disable_outbound,
         answer,
     } = s;
     let cert = match Cert::generate() {
@@ -59,24 +70,83 @@ pub(crate) async fn run(s: Session) {
         }
     };
     let mut next: Option<DirectOffer> = None;
+    let mut last_answer: Option<DirectOffer> = None;
     loop {
+        let forced = *force_relay.borrow_and_update();
+        if let Some(last) = &mut last_answer {
+            if last.force_relay != forced {
+                last.force_relay = forced;
+                answer(last.clone());
+            }
+        }
         let offer = match next.take() {
             Some(o) => o,
-            None => match offers.recv().await {
-                Some(o) => o,
-                None => return,
+            None => tokio::select! {
+                o = offers.recv() => match o {
+                    Some(o) => o,
+                    None => return,
+                },
+                r = force_relay.changed() => {
+                    if r.is_err() { return; }
+                    continue;
+                }
             },
         };
         let ours = candidates(&endpoint, paths.relay(), observed, offer.round).await;
+        let forced = *force_relay.borrow_and_update();
+        // 先登记再回答，避免被控端的反向连接比信令处理更快。
+        let mut incoming = if !forced && offer.reverse_cert.as_ref().is_some_and(|c| c.len() == 32)
+        {
+            reverse
+                .as_ref()
+                .map(|hub| hub.expect(offer.cert, session_id))
+        } else {
+            None
+        };
         debug!(session_id, round = offer.round, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
-        answer(DirectOffer {
+        let response = DirectOffer {
             round: offer.round,
             addrs: ours,
             cert: cert.fingerprint,
-        });
+            force_relay: forced,
+            reverse_cert: incoming
+                .as_ref()
+                .and(reverse.as_ref())
+                .map(|hub| hub.cert.to_vec()),
+        };
+        answer(response.clone());
+        last_answer = Some(response);
+        if forced {
+            continue;
+        }
         let addrs = usable(&offer.addrs, &endpoint);
-        let conn = tokio::select! {
-            c = connect(&endpoint, &cert, offer.cert, &addrs) => c,
+        let (conn, from_host) = tokio::select! {
+            c = async {
+                #[cfg(feature = "test-hooks")]
+                if disable_outbound { return std::future::pending::<Connection>().await; }
+                match connect(&endpoint, &cert, offer.cert, &addrs).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        debug!(session_id, "forward direct attempts failed: {e:#}");
+                        // 一边失败不能取消另一边正在进行的连接。
+                        std::future::pending::<Connection>().await
+                    }
+                }
+            } => (c, false),
+            c = async {
+                if let Some((rx, _)) = &mut incoming {
+                    if let Some(conn) = rx.recv().await { return conn; }
+                }
+                std::future::pending::<Connection>().await
+            } => (c, true),
+            () = tokio::time::sleep(CONNECT_TIMEOUT) => {
+                debug!(session_id, "no direct path this round");
+                continue;
+            }
+            r = force_relay.changed() => {
+                if r.is_err() { return; }
+                continue;
+            }
             // 被控端已经开始下一轮了
             o = offers.recv() => {
                 next = o;
@@ -84,13 +154,11 @@ pub(crate) async fn run(s: Session) {
                 continue;
             }
         };
-        let conn = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                debug!(session_id, "no direct path this round: {e:#}");
-                continue;
-            }
-        };
+        drop(incoming);
+        if *force_relay.borrow() {
+            conn.close(0u32.into(), b"relay only");
+            continue;
+        }
         // 被控端用的是这边开了控制通道的那一条：开不了就用不上
         let send = match open_lane(&conn, session_id, SessionLane::Control).await {
             Ok(s) => s,
@@ -100,13 +168,18 @@ pub(crate) async fn run(s: Session) {
                 continue;
             }
         };
-        info!(session_id, peer = %conn.remote_address(), "direct path established");
+        if *force_relay.borrow() {
+            conn.close(0u32.into(), b"relay only");
+            continue;
+        }
+        info!(session_id, peer = %conn.remote_address(), initiated_by = if from_host { "host" } else { "controller" }, "direct path established");
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_direct(conn.clone(), session_id, feed.clone(), None));
         tasks.spawn(paths.attach(conn.clone(), send));
         tokio::select! {
             e = conn.closed() => info!(session_id, "direct path closed: {e}"),
             o = offers.recv() => next = o,
+            _ = force_relay.changed() => {},
         }
         paths.detach();
         drop(tasks);

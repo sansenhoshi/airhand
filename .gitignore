@@ -15,3 +15,25 @@ web/.env
 # （写成 /data/ 只匹配根目录这一个；android 里有个同名的 data 包，不能用不带斜杠开头的 data/）
 /data/
 /web/data/
+
+# Local deployment settings and environment files must never be published.
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
+windows-build-settings.json
+/.airhand-build/
+/releases/
+/config.toml
+/client/config.toml
+/client/src-tauri/config.toml
+
+# Private certificates and signing credentials.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore

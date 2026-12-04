@@ -268,6 +268,9 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 }
                 SettingsCategory.NETWORK_DEVICE -> {
                     SectionTitle(stringResource(R.string.settings_server))
+                    Toggle(Icons.Outlined.Dns, stringResource(R.string.force_relay), stringResource(R.string.force_relay_desc), s.forceRelay) { v ->
+                        app.updateSettings { it.copy(forceRelay = v) }
+                    }
                     Item(Icons.Outlined.Dns, stringResource(R.string.server_address), s.server) { dialog = "server" }
                     val learned = s.learnedFp
                     Item(

@@ -1110,6 +1110,35 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
     })
 }
 
+/// 控制中心的网络偏好。每次重新读文件，支持服务进程保存后的即时确认。
+pub fn force_relay() -> bool {
+    read_text()
+        .and_then(|text| text.parse::<DocumentMut>().ok())
+        .is_some_and(|doc| read_force_relay(&doc))
+}
+
+fn read_force_relay(doc: &DocumentMut) -> bool {
+    doc.get("force_relay")
+        .and_then(Item::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn save_force_relay(on: bool) -> Result<()> {
+    edit(|doc| {
+        put_force_relay(doc, on);
+        Ok(())
+    })
+}
+
+fn put_force_relay(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "force_relay", toml_edit::value(on), || {
+        tr!(
+            "# 控制中心强制中转：默认关闭，健康直连始终优先。在设置 → 网络里切换，当前会话立即生效\n",
+            "# Force relay in the control center: off by default, healthy direct paths take priority. Changed in Settings > Network and applied to current sessions\n"
+        )
+    });
+}
+
 /// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
 fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "lock_on_end", toml_edit::value(on), lock_on_end_note);
@@ -1761,6 +1790,21 @@ pub(crate) mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_relay_defaults_off_and_roundtrips_without_losing_other_settings() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        let original = parse(&doc.to_string()).unwrap();
+        assert!(!read_force_relay(&doc));
+        for on in [true, false, true] {
+            put_force_relay(&mut doc, on);
+            let text = doc.to_string();
+            let restored: DocumentMut = text.parse().unwrap();
+            assert_eq!(read_force_relay(&restored), on);
+            assert_eq!(parse(&text).unwrap(), original);
+            assert_eq!(text.matches("\nforce_relay = ").count(), 1);
+        }
+    }
 
     /// 第一次连上服务器时记下的指纹：跟着服务器地址走，再记只改值，文件被删掉重新生成时接着用
     #[test]

@@ -1,5 +1,6 @@
 // WebCodecs 解码配置：根据码流生成 codec 字符串，并探测本机支持的硬件解码格式。
 import type { Codec } from "./api";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 
 /** 在 Annex-B 码流中找到第一个指定类型的 NAL，返回 NAL 头之后的字节 */
 function findNal(data: Uint8Array, want: (header: number) => boolean): Uint8Array | null {
@@ -136,6 +137,10 @@ let probeCache: Promise<Codec[]> | null = null;
 /** 探测本机可以（最好是硬件）解码的格式，H.264 必定可用 */
 export function supportedDecoders(): Promise<Codec[]> {
   probeCache ??= (async () => {
+    if (typeof window !== "undefined" && isTauri()) {
+      const native = await invoke<Codec[] | null>("native_decoders");
+      if (native !== null) return native;
+    }
     const out: Codec[] = [];
     for (const c of ["h264", "h265", "av1"] as Codec[]) {
       try {

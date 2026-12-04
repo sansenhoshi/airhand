@@ -2,11 +2,12 @@
 // "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppInfo, Codec, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
+import type { AppInfo, Codec, DeviceStatus, DevicePreview, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
-import { DEFAULT_PRESET, type PresetId } from "./presets";
+import { DEFAULT_PRESET, PRESETS, type QualityPreset } from "./presets";
+import { normalizeCustomQuality, type CustomQuality } from "./custom-quality";
 import type { RemoteSession } from "./session";
 import type { TerminalSession } from "./terminal";
 
@@ -22,7 +23,7 @@ export type View = "new" | "grid" | string;
 /** 新建连接标签里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
   digits: string[];
-  preset: PresetId;
+  preset: QualityPreset;
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
   /** 最近一次连的是终端（要配对码时按回车接着开终端） */
@@ -43,7 +44,12 @@ export interface Recent {
 export type Confirm = null | { kind: "close"; sessions: number };
 
 interface State {
-  /** 顺序就是标签的顺序（桌面和终端都在里面） */
+  customQuality: CustomQuality;
+  /** Repeated Ctrl+T / + requests return the workspace to the connection form. */
+  connectionRequest: number;
+  deviceStatuses:Record<string,DeviceStatus>;
+  devicePreviews:Record<string,{url:string;capturedMs:number}|null>;
+  /** 顺序就是标签的顺序 */
   sessions: Session[];
   view: View;
   /** 新建连接标签（总在会话标签后面）；没有会话时一定有 */
@@ -124,9 +130,27 @@ function saveLocal(key: string, value: string) {
   }
 }
 
+const PRESET_KEY = "airhand.defaultPreset";
+const CUSTOM_QUALITY_KEY = "airhand.customQuality";
+
+function loadCustomQuality(): CustomQuality {
+  try { return normalizeCustomQuality(JSON.parse(globalThis.localStorage?.getItem(CUSTOM_QUALITY_KEY) ?? "null")); }
+  catch { return normalizeCustomQuality(null); }
+}
+
+function loadDefaultPreset(): QualityPreset {
+  try {
+    const value = globalThis.localStorage?.getItem(PRESET_KEY);
+    if (value === "custom") return "custom";
+    return PRESETS.find((preset) => preset.id === value)?.id ?? DEFAULT_PRESET;
+  } catch {
+    return DEFAULT_PRESET;
+  }
+}
+
 export const emptyDraft = (): Draft => ({
   digits: Array(6).fill(""),
-  preset: DEFAULT_PRESET,
+  preset: loadDefaultPreset(),
   pairing: "",
   terminal: false,
   busy: false,
@@ -134,6 +158,8 @@ export const emptyDraft = (): Draft => ({
 });
 
 let state: State = {
+  customQuality: loadCustomQuality(),
+  deviceStatuses:{},devicePreviews:{},
   sessions: [],
   view: "new",
   draft: emptyDraft(),
@@ -145,6 +171,7 @@ let state: State = {
   serverProblem: null,
   switchingServer: false,
   app: null,
+  connectionRequest: 0,
   update: null,
   decoders: ["h264"],
   immersive: false,
@@ -165,9 +192,10 @@ function set(patch: Partial<State>) {
   for (const l of listeners) l();
 }
 
-/** 只有正在显示的会话保持全帧率；只有当前查看的会话（不含多屏总览）播放声音 */
+/** 只有正在显示的会话保持全帧率；声音和麦克风由各会话的开关控制。 */
 function syncVisibility() {
   for (const s of state.sessions) {
+    if (isDesktop(s) && s.independentWindow) { s.setVisible(true); continue; }
     s.setVisible(state.view === "grid" || state.view === s.id);
     s.setForeground(state.view === s.id);
   }
@@ -193,6 +221,15 @@ export function tabOrder(st: State = state): View[] {
 }
 
 export const store = {
+  setCustomQuality: (value: CustomQuality) => {
+    const customQuality = normalizeCustomQuality(value);
+    saveLocal(CUSTOM_QUALITY_KEY, JSON.stringify(customQuality));
+    set({ customQuality });
+  },
+  setDefaultPreset: (preset: QualityPreset) => {
+    saveLocal(PRESET_KEY, preset);
+    store.patchDraft({ preset });
+  },
   get: () => state,
   subscribe: (fn: () => void) => {
     listeners.add(fn);
@@ -212,6 +249,10 @@ export const store = {
           ? null
           : state.serverProblem;
     set({ server, serverProblem, switchingServer });
+    if(server.state!=="connected") {
+      for(const preview of Object.values(state.devicePreviews))if(preview)URL.revokeObjectURL(preview.url);
+      set({devicePreviews:{},deviceStatuses:Object.fromEntries(Object.entries(state.deviceStatuses).map(([code,s])=>[code,{...s,state:"unknown",preview:false}]))});
+    }
     if (server.state === "connected" && was !== "connected") for (const s of state.sessions) s.serverConnected();
   },
   /** 刚在控制台里换了服务器设置：之前的问题是旧服务器的，不算了；重连期间不算离线（见 switchingServer） */
@@ -258,7 +299,7 @@ export const store = {
   // ── 标签 ──
 
   /** 打开新建连接标签（已经有了就切过去） */
-  newTab: () => set({ draft: state.draft ?? emptyDraft(), view: "new", immersive: false }),
+  newTab: () => set({ draft: state.draft ?? emptyDraft(), view: "new", immersive: false, connectionRequest: state.connectionRequest + 1 }),
   patchDraft: (patch: Partial<Draft>) => {
     if (state.draft) set({ draft: { ...state.draft, ...patch } });
   },
@@ -273,8 +314,8 @@ export const store = {
   add: (s: Session) =>
     set({
       sessions: [...state.sessions, s],
-      view: s.id,
-      draft: null,
+      view: isDesktop(s) && s.independentWindow ? "new" : s.id,
+      draft: isDesktop(s) && s.independentWindow ? emptyDraft() : null,
       recent: state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (s.kind === "terminal")),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
@@ -319,7 +360,31 @@ export const store = {
     const v = n >= 9 ? tabs[tabs.length - 1] : tabs[n - 1];
     if (v) store.setView(v);
   },
-  setDevices: (devices: SavedDevice[], saved = state.devicesSaved) => set({ devices, devicesSaved: saved }),
+  setDevices: (devices: SavedDevice[], saved = state.devicesSaved) => {
+    const statuses:State["deviceStatuses"]={};const previews:State["devicePreviews"]={};
+    for(const d of devices){
+      const old=state.devices.find(o=>o.code===d.code);
+      if(old?.hostKey===d.hostKey){if(state.deviceStatuses[d.code])statuses[d.code]=state.deviceStatuses[d.code];if(state.devicePreviews[d.code])previews[d.code]=state.devicePreviews[d.code];}
+    }
+    for(const [code,preview]of Object.entries(state.devicePreviews))if(preview&&previews[code]!==preview)URL.revokeObjectURL(preview.url);
+    set({ devices, devicesSaved: saved,deviceStatuses:statuses,devicePreviews:previews });
+  },
+  setDeviceStatus:(status:DeviceStatus)=>{
+    const code=String(status.code);if(!state.devices.some(d=>d.code===code))return;
+    let previews=state.devicePreviews;
+    if(status.state==="online"&&status.preview&&state.deviceStatuses[code]?.state!=="online"){
+      const old=previews[code];if(old)URL.revokeObjectURL(old.url);
+      previews={...previews};delete previews[code];
+    }
+    if(status.state!=="online"||!status.preview){const old=previews[code];if(old)URL.revokeObjectURL(old.url);previews={...previews,[code]:null};}
+    set({deviceStatuses:{...state.deviceStatuses,[code]:status},devicePreviews:previews});
+  },
+  setDevicePreview:(deviceCode:number,preview:DevicePreview|null)=>{
+    const code=String(deviceCode);if(state.deviceStatuses[code]?.state!=="online"||!state.deviceStatuses[code]?.preview)return;
+    const old=state.devicePreviews[code];if(old)URL.revokeObjectURL(old.url);
+    const image=preview?{url:URL.createObjectURL(new Blob([new Uint8Array(preview.png)],{type:"image/png"})),capturedMs:preview.capturedMs}:null;
+    set({devicePreviews:{...state.devicePreviews,[code]:image}});
+  },
 
   setConfirm: (confirm: Confirm) => set({ confirm }),
 };

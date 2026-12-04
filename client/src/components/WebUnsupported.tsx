@@ -1,3 +1,4 @@
+import { Card } from "./ui";
 // 网页版用不了时的说明页。
 //
 // 浏览器只在安全的页面（HTTPS 或 localhost）上提供 WebCodecs、AudioWorklet、剪贴板这些功能；
@@ -26,7 +27,7 @@ export function WebUnsupported({ reason }: { reason: Unsupported }) {
       <main className="main">
         <div className="newtab">
           <div className="nt-wrap">
-            <section className="nt-card">
+            <Card className="nt-card">
               <div className="nt-head">
                 <div className="hero-icon">
                   <IconWarn size={26} />
@@ -45,7 +46,7 @@ export function WebUnsupported({ reason }: { reason: Unsupported }) {
               </div>
               {reason === "insecure" && (
                 <>
-                  <a className="primary-btn link-btn" href={https.href}>
+                  <a className="button button--primary primary-btn link-btn" href={https.href}>
                     {https.href}
                   </a>
                   <p className="muted small center">{t("web.insecure.cert")}</p>
@@ -54,7 +55,7 @@ export function WebUnsupported({ reason }: { reason: Unsupported }) {
               <div className="center">
                 <LangSwitch />
               </div>
-            </section>
+            </Card>
           </div>
         </div>
       </main>

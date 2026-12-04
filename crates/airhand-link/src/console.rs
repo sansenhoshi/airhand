@@ -109,6 +109,8 @@ pub enum WsMessage {
 
 /// 一个控制台用到的、由宿主（桌面版 / 网页版）给的东西
 pub struct Setup {
+    /// Host-provided presentation for the same authenticated session.
+    pub session_ui: Option<SessionUiFactory>,
     pub link: Arc<LinkConfig>,
     /// 本机的身份（端到端加密，见 [`crate::controller`] 的"端到端加密"）
     pub identity: Identity,
@@ -126,6 +128,14 @@ pub struct Setup {
 
 /// 见 [`Setup::session`]：会话结束时放开（drop）
 pub type SessionGuard = Box<dyn Send + Sync>;
+
+pub type SessionUiFactory = fn(
+    Arc<ControllerService>,
+    Arc<dyn SessionUi>,
+    &str,
+    &mut ConnectOptions,
+    bool,
+) -> Arc<dyn SessionUi>;
 
 /// 控制台发来的二进制画面确认 `1u8 | sid u32 LE | seq u32 LE | 第几路 u8` → `(sid, 第几路, seq)`。
 /// 第 0 路可以不写最后一个字节
@@ -185,6 +195,12 @@ fn file_message(req: u32, r: Result<&[u8], FileError>) -> Bytes {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Call {
+    WatchDevices {
+        devices: Vec<crate::controller::WatchedDevice>,
+    },
+    DevicePreview {
+        code: u32,
+    },
     AppInfo,
     /// 连接被控端：`code`、`ch`、`clipboard`（桌面版：开始时是否同步剪贴板），加上 [`ConnectOptions`] 的字段
     /// （重连凭证、记下的对方公钥、配对码、开始时的画质和声音，和 Android 一样）
@@ -255,6 +271,13 @@ struct Request {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Out<'a> {
+    DeviceStatus {
+        status: &'a airhand_proto::presence::Status,
+    },
+    DevicePreview {
+        code: u32,
+        preview: Option<&'a airhand_proto::presence::Preview>,
+    },
     Reply {
         id: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,9 +385,23 @@ where
         info: setup.info,
         clipboard: setup.clipboard,
         session: setup.session,
+        session_ui: setup.session_ui,
         tasks: JoinSet::new(),
     };
 
+    {
+        let out = console.out.clone();
+        console.svc.set_device_events(Arc::new(move |event| {
+            use crate::controller::DeviceEvent;
+            let _ = match event {
+                DeviceEvent::Status(ref status) => out.json(&Out::DeviceStatus { status }),
+                DeviceEvent::Preview(code, ref preview) => out.json(&Out::DevicePreview {
+                    code,
+                    preview: preview.as_ref(),
+                }),
+            };
+        }));
+    }
     let reader = async {
         loop {
             let msg = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
@@ -482,6 +519,7 @@ impl SessionUi for ConsoleUi {
 }
 
 struct Console {
+    session_ui: Option<SessionUiFactory>,
     svc: Arc<ControllerService>,
     /// 控制台这边复制的文件：被控端来取时问控制台
     local: Arc<LocalLink>,
@@ -643,7 +681,7 @@ impl Console {
                 code,
                 ch,
                 clipboard,
-                opts,
+                mut opts,
             } => {
                 // 顺便回收已经结束的
                 while self.tasks.try_join_next().is_some() {}
@@ -662,12 +700,16 @@ impl Console {
                 };
                 let (svc, out) = (self.svc.clone(), self.out.clone());
                 let guard = self.session.map(|new| new());
+                let session_ui = self.session_ui;
                 self.tasks.spawn(async move {
-                    let ui = Arc::new(ConsoleUi {
+                    let mut ui: Arc<dyn SessionUi> = Arc::new(ConsoleUi {
                         ch,
                         out: out.clone(),
                         _guard: guard,
                     });
+                    if let Some(wrap) = session_ui {
+                        ui = wrap(svc.clone(), ui, &code, &mut opts, clipboard);
+                    }
                     let r = svc.connect(&code, opts, ui, frontend).await;
                     out.reply(
                         req.id,
@@ -677,6 +719,8 @@ impl Console {
                 return;
             }
             Call::Ping => Ok(Value::Null),
+            Call::WatchDevices { devices } => self.svc.watch_devices(devices).map(|()| Value::Null),
+            Call::DevicePreview { code } => self.svc.preview_device(code).map(|()| Value::Null),
             Call::OfferFiles { sid, items } => {
                 let files = ConsoleFiles {
                     link: self.local.clone(),
@@ -1149,6 +1193,7 @@ mod tests {
             report: None,
             clipboard: None,
             session: None,
+            session_ui: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {
@@ -1232,6 +1277,7 @@ mod tests {
             report: None,
             clipboard: None,
             session: Some(guard),
+            session_ui: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         to_service

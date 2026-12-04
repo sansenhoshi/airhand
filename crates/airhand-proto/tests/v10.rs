@@ -26,8 +26,10 @@ fn signal_and_handshake_layout() {
         ClientHello::new(Role::Host, "PC".into(), "W".into()),
         "840a006250436157",
     );
-    golden(ServerHello::new(None), "810a");
-    golden(ServerHello::new(Some(0)), "820a00");
+    golden(ServerHello::new(None), "830af601");
+    golden(ServerHello::new(Some(0)), "830a0001");
+    let legacy: ServerHello = framing::decode_known(&[0x81, 10]).unwrap();
+    assert_eq!(legacy.capabilities, None);
     golden(
         ClientMsg::Register {
             reclaim: None,
@@ -142,11 +144,11 @@ fn session_messages_layout() {
             id: 1,
             data: b"ok".to_vec(),
         })),
-        "82118182018201426f6b",
+        "82128182018201426f6b",
     );
     golden(
         ControllerMsg::Terminal(Some(TermRequest::Ack { id: 1, offset: 2 })),
-        "820e818203820102",
+        "820f818203820102",
     );
     golden(HostMsg::Clipboard { text: "hi".into() }, "820881626869");
     golden(
@@ -249,14 +251,14 @@ fn session_messages_layout() {
             state: GamepadSupport::Ready,
             detail: None,
         },
-        "820f8103",
+        "82108103",
     );
     golden(
         HostMsg::Gamepad {
             state: GamepadSupport::Failed,
             detail: Some("x".into()),
         },
-        "820f82046178",
+        "821082046178",
     );
     golden(
         HostMsg::Rumble {
@@ -264,7 +266,7 @@ fn session_messages_layout() {
             large: 200,
             small: 0,
         },
-        "8210830118c800",
+        "8211830118c800",
     );
     golden(
         ControllerMsg::Input {
@@ -284,6 +286,14 @@ fn session_messages_layout() {
             ],
         },
         "82018205828209880019100018ff0020010000820a8102",
+    );
+    golden(
+        HostMsg::ClipboardImage { png: vec![1, 2, 3] },
+        "820f8143010203",
+    );
+    golden(
+        ControllerMsg::ClipboardImage { png: vec![1, 2, 3] },
+        "820e8143010203",
     );
 }
 

@@ -107,15 +107,17 @@ test("the remote clipboard goes to the browser, local changes go to sessions tha
   const info = await backend.connect("123456", {}, {}, (ev: any) => events.push(ev), true);
   assert.equal(info.sid, 7);
   // 被控端复制的文本：写进浏览器的剪贴板，不交给会话
-  link.events!({ type: "clipboard", text: "from host" });
+  const fromHost = "  <example> & \"quoted\"\r\n\tvalue = '<tag>'\n";
+  link.events!({ type: "clipboard", text: fromHost });
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(writes, ["from host"]);
+  assert.deepEqual(writes, [fromHost]);
   assert.deepEqual(events, []);
 
   // 本机复制了别的：发给这个会话
-  backend.readClipboard = async () => "from browser";
+  const fromBrowser = "\tconst value = `<tag>`;\n\n  ";
+  backend.readClipboard = async () => fromBrowser;
   await backend.syncClipboard(false);
-  assert.deepEqual(commands.map((c) => JSON.parse(JSON.stringify(c))), [{ cmd: "clipboard", sid: 7, text: "from browser" }]);
+  assert.deepEqual(commands.map((c) => JSON.parse(JSON.stringify(c))), [{ cmd: "clipboard", sid: 7, text: fromBrowser }]);
 
   // 关掉同步：之后的变化不发
   await backend.command({ cmd: "clipboardSync", sid: 7, enabled: false });

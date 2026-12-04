@@ -197,6 +197,7 @@ pub enum ServerState {
 pub type Report = Arc<dyn Fn(ServerState) + Send + Sync>;
 
 pub struct Signal {
+    pub capabilities: u32,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -452,6 +453,7 @@ async fn handshake(
         .into());
     }
     Ok(Signal {
+        capabilities: resp.capabilities.unwrap_or(0),
         conn,
         send,
         recv,
