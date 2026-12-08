@@ -369,7 +369,7 @@ open_enum! {
 }
 
 /// 一端的直连候选地址和证书（见模块说明的"直连"）
-#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
+#[derive(Encode, Decode, Clone, PartialEq, Eq)]
 pub struct DirectOffer {
     /// 第几轮（被控端发起，从 1 开始；控制端回答时照抄）
     #[n(0)]
@@ -386,6 +386,53 @@ pub struct DirectOffer {
     /// 控制端强制使用中转；同一轮也可更新。默认 false，旧版本没有此字段。
     #[cbor(n(4), skip_if = "is_false")]
     pub force_relay: bool,
+    /// Optional one-round token for counting and correlating received punch packets.
+    /// Communicated inside the encrypted session; not a peer credential.
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub punch_cookie: Option<[u8; 16]>,
+    /// Optional counter-only diagnostics exchanged inside the existing encrypted session.
+    #[n(6)]
+    pub punch_reports: Option<PunchReports>,
+    /// Ask the controller to hold its outbound UDP packets until the host has sent its
+    /// first outbound punch/QUIC packets (`host_ready`), preventing early-inbound NAT
+    /// conntrack port collisions when the host sits behind an asymmetric router.
+    #[cbor(n(7), skip_if = "is_false")]
+    pub host_first: bool,
+    /// Follow-up signal for `round` confirming the host's first outbound UDP packets have
+    /// been transmitted, releasing the controller's outbound punch and forward QUIC dials.
+    #[cbor(n(8), skip_if = "is_false")]
+    pub host_ready: bool,
+}
+
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PunchReports {
+    /// Ask for this round's counters in the next round.
+    #[n(0)] pub request: bool,
+    #[n(1)] pub previous: Option<PunchRoundReport>,
+}
+
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PunchRoundReport {
+    #[n(0)] pub round: u32,
+    /// None: tagged probes were not negotiated. Zero is a measurement.
+    #[n(1)] pub received: Option<u32>,
+    /// None: this endpoint did not run its punch burst.
+    #[n(2)] pub submitted: Option<u32>,
+    #[n(3)] pub local_errors: Option<u32>,
+}
+
+impl std::fmt::Debug for DirectOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectOffer")
+            .field("round", &self.round)
+            .field("candidate_count", &self.addrs.len())
+            .field("force_relay", &self.force_relay)
+            .field("reverse", &self.reverse_cert.is_some())
+            .field("tagged_punch", &self.punch_cookie.is_some())
+            .field("host_first", &self.host_first)
+            .field("host_ready", &self.host_ready)
+            .finish()
+    }
 }
 
 /// [`DirectOffer`] 里最多这么多个地址（多出来的不用）
@@ -416,6 +463,10 @@ impl HostMsg {
 
 /// 第 0 路（只看一个显示器时）的这一项不写进线上的数组（见模块说明的"多屏"）
 pub(crate) fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
@@ -675,7 +726,17 @@ open_enum! {
     }
 }
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayResolution {
+    #[n(0)]
+    pub width: u32,
+    #[n(1)]
+    pub height: u32,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct DisplayInfo {
     #[n(0)]
     pub index: u8,
@@ -691,6 +752,30 @@ pub struct DisplayInfo {
     pub height: u32,
     #[n(6)]
     pub primary: bool,
+    /// 显示器型号或友好名称（如 EDID 里的 "LQ25F240L"）；不影响 [`Self::name`] 的设备标识匹配
+    #[cbor(n(7), default, skip_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// 被控端该显示器可切换的系统分辨率列表；为空表示不支持远程改系统分辨率
+    #[cbor(n(8), default, skip_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<DisplayResolution>,
+    /// 被控端该显示器的原始（远控修改前）分辨率，供“跟随被控端”展示与恢复
+    #[cbor(n(9), skip_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_mode: Option<DisplayResolution>,
+    /// 当前系统缩放百分比（如 125 表示 125%）；0 表示未知或不支持
+    #[cbor(n(10), default, skip_if = "is_zero_u16")]
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub scale_percent: u16,
+    /// 系统推荐缩放百分比（如 125 表示“125% (推荐)”）；0 表示未知
+    #[cbor(n(11), default, skip_if = "is_zero_u16")]
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub recommended_scale_percent: u16,
+    /// 被控端该显示器可切换的系统缩放百分比列表（如 [100, 125, 150, 175, 200]）；为空表示不支持远程改缩放
+    #[cbor(n(12), default, skip_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scales: Vec<u16>,
 }
 
 open_enum! {
@@ -793,6 +878,20 @@ pub enum ControllerMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(15)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
+    /// 修改被控端第 `index` 个显示器的系统输出分辨率或系统 DPI 缩放（远控结束时自动恢复原样）。
+    /// `width` 与 `height` 同时为 `Some(0)` 表示恢复被控端该显示器的原始分辨率；`scale_percent` 为 `Some(0)` 表示恢复原始缩放。
+    /// 旧版或不支持的被控端直接跳过此消息。
+    #[n(16)]
+    ConfigureDisplay {
+        #[n(0)]
+        index: u8,
+        #[n(1)]
+        width: Option<u32>,
+        #[n(2)]
+        height: Option<u32>,
+        #[n(3)]
+        scale_percent: Option<u16>,
+    },
 }
 
 impl ControllerMsg {
@@ -810,7 +909,8 @@ impl ControllerMsg {
             | Self::Direct(_)
             | Self::Mic { .. }
             | Self::Privacy { .. }
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::ConfigureDisplay { .. } => SessionLane::Control,
         }
     }
 }
@@ -1570,5 +1670,88 @@ mod tests {
             serde_json::from_value::<StreamView>(json!({ "display": 2 })).unwrap(),
             StreamView::display(2)
         );
+    }
+
+    #[test]
+    fn display_info_and_configure_display_preserve_wire_compatibility() {
+        #[derive(Encode, Decode, Debug, PartialEq)]
+        struct LegacyDisplayInfo {
+            #[n(0)]
+            index: u8,
+            #[n(1)]
+            name: String,
+            #[n(2)]
+            x: i32,
+            #[n(3)]
+            y: i32,
+            #[n(4)]
+            width: u32,
+            #[n(5)]
+            height: u32,
+            #[n(6)]
+            primary: bool,
+        }
+
+        let legacy = LegacyDisplayInfo {
+            index: 0,
+            name: "DISPLAY1".into(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            primary: true,
+        };
+        let legacy_bytes = minicbor::to_vec(&legacy).unwrap();
+        let upgraded: DisplayInfo = minicbor::decode(&legacy_bytes).unwrap();
+        assert_eq!(upgraded.width, 2560);
+        assert_eq!(upgraded.label, "");
+        assert!(upgraded.modes.is_empty());
+        assert_eq!(upgraded.native_mode, None);
+        assert_eq!(upgraded.scale_percent, 0);
+        assert!(upgraded.scales.is_empty());
+        assert_eq!(minicbor::to_vec(&upgraded).unwrap(), legacy_bytes);
+
+        let enriched = DisplayInfo {
+            index: 0,
+            name: "DISPLAY1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            label: "LQ25F240L".into(),
+            modes: vec![
+                DisplayResolution { width: 2560, height: 1440 },
+                DisplayResolution { width: 1920, height: 1080 },
+            ],
+            native_mode: Some(DisplayResolution { width: 2560, height: 1440 }),
+            scale_percent: 125,
+            recommended_scale_percent: 125,
+            scales: vec![100, 125, 150, 175, 200],
+        };
+        let enriched_bytes = minicbor::to_vec(&enriched).unwrap();
+        let round_trip: DisplayInfo = minicbor::decode(&enriched_bytes).unwrap();
+        assert_eq!(round_trip, enriched);
+        let downgraded: LegacyDisplayInfo = minicbor::decode(&enriched_bytes).unwrap();
+        assert_eq!(downgraded.width, 1920);
+        assert_eq!(downgraded.name, "DISPLAY1");
+
+        let cfg = ControllerMsg::ConfigureDisplay {
+            index: 0,
+            width: Some(1920),
+            height: Some(1080),
+            scale_percent: Some(125),
+        };
+        assert_eq!(cfg.lane(), SessionLane::Control);
+        let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&cfg).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ControllerMsg::ConfigureDisplay {
+                index: 0,
+                width: Some(1920),
+                height: Some(1080),
+                scale_percent: Some(125)
+            }
+        ));
     }
 }

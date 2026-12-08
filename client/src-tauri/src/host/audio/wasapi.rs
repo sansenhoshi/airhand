@@ -29,6 +29,7 @@ pub struct Loopback {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     conv: Converter,
+    capture_input: bool,
 }
 
 impl Loopback {
@@ -38,20 +39,25 @@ impl Loopback {
 
     /// `auto_convert=false` 时直接按设备混音格式采集（测试兜底路径用）。
     fn open_with(auto_convert: bool) -> Result<Self> {
+        Self::open_device(auto_convert, false)
+    }
+    #[cfg(feature = "winui-host")]
+    pub(crate) fn microphone() -> Result<Self> { Self::open_device(true, true) }
+    fn open_device(auto_convert: bool, capture_input: bool) -> Result<Self> {
         unsafe {
             // 每个线程都需要初始化 COM（重复调用是安全的）
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if !capture_input { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .context("can't create MMDeviceEnumerator")?;
             let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .context("no default audio output device")?;
+                .GetDefaultAudioEndpoint(if capture_input { eCapture } else { eRender }, if capture_input { eCommunications } else { eConsole })
+                .context("no default audio device")?;
             let device_id = device_id(&device)?;
 
             let want = float_stereo(AUDIO_SAMPLE_RATE);
             let want_ptr = (&raw const want).cast::<WAVEFORMATEX>();
-            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+            let flags = if capture_input { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
             let auto = flags
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -106,6 +112,7 @@ impl Loopback {
                 client,
                 capture,
                 conv,
+                capture_input,
             })
         }
     }
@@ -154,7 +161,7 @@ impl Loopback {
     /// 默认输出设备是否已经换了（或者没了）。
     pub fn default_changed(&self) -> bool {
         unsafe {
-            match self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+            match self.enumerator.GetDefaultAudioEndpoint(if self.capture_input { eCapture } else { eRender }, if self.capture_input { eCommunications } else { eConsole }) {
                 Ok(d) => device_id(&d).map_or(true, |id| id != self.device_id),
                 Err(_) => true,
             }

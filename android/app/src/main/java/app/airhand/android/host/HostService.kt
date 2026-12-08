@@ -27,6 +27,7 @@ import app.airhand.android.controller.ControllerClient
 import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Code
 import app.airhand.android.core.Native
+import app.airhand.android.core.NetworkInterfaces
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.HostCode
@@ -141,6 +142,7 @@ class HostService : Service() {
     }
 
     private fun startNative() {
+        NetworkInterfaces.refreshAsync()
         val s = app.settings.value
         val saved = app.hostCodes.load()
         val cfg = JSONObject()

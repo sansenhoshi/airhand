@@ -215,6 +215,7 @@ fn sample(phase: &str, started: Instant) -> serde_json::Value {
     json!({"phase":phase,"elapsedMs":started.elapsed().as_millis(),"before":before,"airhandFilesMarker":ours,"legacyArboard":legacy,"currentReader":local,"candidateReader":candidate,"after":metadata(true)})
 }
 
+#[cfg_attr(not(feature = "clipboard-diagnostics"), allow(dead_code))]
 pub(super) fn snapshot(read: bool) -> serde_json::Value {
     if read {
         sample("manual-read", Instant::now())

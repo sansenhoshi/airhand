@@ -652,6 +652,7 @@ pub(super) async fn run(
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
     let reader = async move {
+        let mut last_video_path = None;
         let mut cursor = super::cursor::CursorReceiver::default();
         // 每个终端被拆开的半个 UTF-8 字符（见 utf8_chunk）
         let mut partial: std::collections::HashMap<u32, Vec<u8>> = Default::default();
@@ -687,6 +688,11 @@ pub(super) async fn run(
                         s.direct = direct;
                     }
                     on_direct.store(direct, Ordering::Relaxed);
+                    if last_video_path != Some(direct) {
+                        use crate::direct::diagnostics::{Event, Trace};
+                        Trace::new("controller", session_id, 0).emit(|| Event::Path { direct, reason: "video-received" });
+                        last_video_path = Some(direct);
+                    }
                     arrivals.lock().unwrap()[stream as usize].record(h.seq, arrived);
                     out.packet(p).map_err(|_| ui_closed())?;
                     continue;

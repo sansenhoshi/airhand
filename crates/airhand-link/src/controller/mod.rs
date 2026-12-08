@@ -226,6 +226,17 @@ pub enum Command {
         sid: u32,
         index: u8,
     },
+    /// 修改被控端第 `index` 个显示器的系统输出分辨率或系统 DPI 缩放（`width`/`height` 同为 `Some(0)` 恢复原始分辨率，`scale_percent` 为 `Some(0)` 恢复原始缩放）
+    ConfigureDisplay {
+        sid: u32,
+        index: u8,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        scale_percent: Option<u16>,
+    },
     /// 看被控端的哪几个显示器：第 `i` 项是第 `i` 路画面，带着它按显示的大小要的短边上限
     /// （见 `airhand_proto::session` 的"多屏"）
     View {
@@ -330,6 +341,7 @@ impl Command {
             | Command::Settings { sid, .. }
             | Command::Keyframe { sid, .. }
             | Command::Display { sid, .. }
+            | Command::ConfigureDisplay { sid, .. }
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
             | Command::Mic { sid, .. }
@@ -391,7 +403,9 @@ pub struct ConnectOptions {
 
 #[derive(Clone)]
 struct Live {
+    role_endpoint: Option<Arc<net::SharedEndpoint>>,
     reverse: Option<Arc<direct::reverse::ReverseHub>>,
+    punch: direct::Punch,
     conn: Connection,
     /// 连服务器的 endpoint：直连也从它发起（同一个 socket，见 [`crate::direct`]）
     endpoint: Endpoint,
@@ -465,6 +479,13 @@ pub struct SessionInfo {
 }
 
 impl ControllerService {
+    /// Transport RTT to the relay, independent of any remote desktop session.
+    pub fn relay_rtt(&self) -> Option<Duration> {
+        let live = self.inner.live.lock().unwrap();
+        let conn = &live.as_ref()?.conn;
+        conn.close_reason().is_none().then(|| conn.rtt())
+    }
+
     /// 在 `rt` 上启动服务：连接服务器并在掉线后自动重连，连接状态的变化通过 `report` 通知，
     /// 在等的被控端上线了通过 `host_online` 通知。`identity` 是本机的身份（平台保存，见模块说明的"端到端加密"）。
     /// 服务被 drop 时断开所有会话和连接。
@@ -602,11 +623,21 @@ impl ControllerService {
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
-        let (offers_tx, offers) = mpsc::channel(4);
+        let (offers_tx, offers) = mpsc::channel(8);
         let (force_relay_tx, force_relay) = watch::channel(opts.force_relay);
         let answer = tx.clone();
+        if let Some(role) = &live.role_endpoint {
+            role.observe(grant.observed);
+        }
+        #[cfg(feature = "test-hooks")]
+        if opts.disable_direct_outbound {
+            live.punch.restrict_inbound(live.conn.remote_address());
+        }
         let direct = direct::controller::run(direct::controller::Session {
+            cfg: Some(self.inner.cfg.clone()),
+            role_endpoint: live.role_endpoint.clone(),
             endpoint: live.endpoint.clone(),
+            punch: live.punch.clone(),
             session_id: grant.session_id,
             observed: grant.observed,
             paths: link.paths.clone(),
@@ -723,6 +754,21 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
             Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
+            Command::ConfigureDisplay {
+                sid,
+                index,
+                width,
+                height,
+                scale_percent,
+            } => (
+                sid,
+                ControllerMsg::ConfigureDisplay {
+                    index,
+                    width,
+                    height,
+                    scale_percent,
+                },
+            ),
             Command::View { sid, mut streams } => {
                 streams.truncate(airhand_proto::MAX_STREAMS as usize);
                 (sid, ControllerMsg::View { streams })
@@ -998,15 +1044,21 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     let pending: Pending = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
-    let (reverse, _reverse_task) = match direct::reverse::ReverseHub::start(&sig.endpoint) {
-        Ok((hub, task)) => (Some(hub), Some(task)),
-        Err(e) => {
-            warn!("reverse direct paths are unavailable: {e:#}");
-            (None, None)
+    let (reverse, _reverse_task) = if let Some(hub) = sig.shared_direct_hub() {
+        (Some(hub.reverse.clone()), None)
+    } else {
+        match direct::reverse::ReverseHub::start(&sig.endpoint) {
+            Ok((hub, task)) => (Some(hub), Some(task)),
+            Err(e) => {
+                warn!("reverse direct paths are unavailable: {e:#}");
+                (None, None)
+            }
         }
     };
     *inner.live.lock().unwrap() = Some(Live {
+        role_endpoint: sig.shared_endpoint(),
         reverse,
+        punch: sig.punch.clone(),
         conn: sig.conn.clone(),
         endpoint: sig.endpoint.clone(),
         router,

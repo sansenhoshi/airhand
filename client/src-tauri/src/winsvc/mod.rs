@@ -299,6 +299,11 @@ fn service_exe(svc: &Sc) -> Result<PathBuf> {
     }
 }
 
+#[cfg(feature = "winui-host")]
+pub(crate) fn configured_executable() -> Result<Option<PathBuf>> {
+    open_service(SERVICE_QUERY_CONFIG)?.as_ref().map(service_exe).transpose()
+}
+
 /// 从命令行里取出程序路径：`"C:\Program Files\Airhand\airhand.exe" --service` → `C:\Program Files\Airhand\airhand.exe`
 fn command_exe(cmd: &str) -> &str {
     let cmd = cmd.trim();

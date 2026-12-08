@@ -389,11 +389,17 @@ async fn serve_one(
     let fetch = req.fetch;
     let name = req.path.last().cloned().unwrap_or_default();
     let mut stream: Option<SendStream> = None;
+    offer.provider.transfer_state(fetch, super::TransferState::Requested);
     let r = tokio::select! {
         r = send_file(&inner, &offer, &req, &mut credit, &mut stream) => r,
         _ = cancel.wait_for(|c| *c) => Err(Stop::Cancelled),
     };
     let code = |c: u32| VarInt::from_u32(c);
+    offer.provider.transfer_state(fetch, match &r {
+        Ok(()) => super::TransferState::SourceFinished,
+        Err(Stop::Failed(_)) => super::TransferState::Failed,
+        Err(_) => super::TransferState::Interrupted,
+    });
     match r {
         Ok(()) => debug!(fetch, "a clipboard file was sent"),
         Err(Stop::Cancelled) => {

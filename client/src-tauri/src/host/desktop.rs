@@ -57,6 +57,7 @@ pub fn input_is_default() -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub fn thread_is_default() -> bool {
     unsafe {
         GetThreadDesktop(GetCurrentThreadId())

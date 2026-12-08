@@ -158,6 +158,13 @@ pub enum Request {
     Mic(bool),
     /// 打开 / 关闭防窥模式（见 `airhand_proto::session` 的"防窥模式"）。不支持的平台什么也不做
     Privacy(bool),
+    /// 修改第 `index` 个显示器的系统输出分辨率或系统 DPI 缩放（不支持的平台什么也不做）
+    ConfigureDisplay {
+        index: u8,
+        width: Option<u32>,
+        height: Option<u32>,
+        scale_percent: Option<u16>,
+    },
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
 }

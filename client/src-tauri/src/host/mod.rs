@@ -6,6 +6,7 @@ pub(crate) mod clock;
 mod cursor;
 #[cfg(windows)]
 pub(crate) mod desktop;
+pub(crate) mod display_config;
 pub mod encoder;
 pub(crate) mod ending;
 pub(crate) mod gamepad;
@@ -16,6 +17,8 @@ pub(crate) mod macos;
 pub(crate) mod mic;
 mod pace;
 mod pipeline;
+#[cfg(windows)]
+mod pipeline_output;
 mod power;
 mod preview;
 #[cfg(target_os = "macos")]

@@ -195,6 +195,8 @@ where
         rekey: id.rekey && id.reclaim.is_some(),
     };
     let mut sig = net::connect_signal(link, Role::Host, Some(&register)).await?;
+    let role_endpoint = sig.shared_endpoint();
+    let link_cfg = sig.link_config().clone();
     let reclaim = &mut id.reclaim;
 
     // 独立的读任务，保证 select 中的接收是取消安全的
@@ -246,9 +248,13 @@ where
     events.server(ServerState::Connected);
     // 控制端的通道和数据报按会话交给会话；控制端连过来的直连（见 crate::direct），建不了就只走中转
     let (router, _router) = Router::start(&sig.conn);
-    let direct = DirectHub::start(&sig.endpoint, &sig.punch, &sig.conn)
-        .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
-        .ok();
+    let (direct, _dedicated_listener) = match &role_endpoint {
+        Some(role) => (Some(role.hub.clone()), None),
+        None => match DirectHub::start(&sig.endpoint, &sig.punch, &sig.conn) {
+            Ok((hub, listener)) => (Some(hub), Some(listener)),
+            Err(e) => { warn!("direct paths are unavailable: {e:#}"); (None, None) }
+        },
+    };
 
     let mut sessions: JoinSet<u64> = JoinSet::new();
     // 每次发送都会让所有会话向控制端发送 Bye（带上这个原因）并结束
@@ -285,6 +291,8 @@ where
                 }
                 Some(ServerMsg::Incoming { session_id, peer, observed, init }) => {
                     info!(session_id, name = %peer.name, ip = %peer.ip, "controller wants to connect");
+                    let peer_ip = peer.ip;
+                    let cfg = link_cfg.clone();
                     let run = session(Incoming {
                         conn: sig.conn.clone(),
                         router: router.clone(),
@@ -293,9 +301,12 @@ where
                         code,
                         peer,
                         kick: kick_tx.subscribe(),
-                        direct: direct.as_ref().map(|(hub, _)| HostLink {
-                            hub: hub.clone(),
-                            observed,
+                        direct: direct.as_ref().map(|hub| {
+                            let base = match &role_endpoint {
+                                Some(role) => HostLink::from_role(role, observed),
+                                None => HostLink::dedicated(hub.clone(), observed),
+                            };
+                            base.with_config(cfg).with_peer_ip(peer_ip)
                         }),
                         file_limit: sig.file_limit,
                     });

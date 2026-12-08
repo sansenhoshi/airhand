@@ -389,6 +389,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
                 width: (r.right - r.left) as u32,
                 height: (r.bottom - r.top) as u32,
                 primary: is_primary(&o.desc),
+                ..Default::default()
             }
         })
         .collect())
@@ -419,6 +420,7 @@ pub struct DxgiCapturer {
     last: Option<Arc<Frame>>,
     /// 上一帧带光标的画面是按现在的画面和光标画的（不要带光标的画面时不再跟着更新）
     drawn_fresh: bool,
+    cursor_retry_at: Option<Instant>,
     /// 把光标那一块读回来用的 staging 纹理
     pointer_staging: PointerStaging,
 }
@@ -521,6 +523,7 @@ impl DxgiCapturer {
                 pointer: Pointer::default(),
                 last: None,
                 drawn_fresh: false,
+                cursor_retry_at: None,
                 pointer_staging: PointerStaging::default(),
             })
         }
@@ -580,11 +583,12 @@ impl Capturer for DxgiCapturer {
     ) -> Result<CaptureUpdate> {
         if !draw {
             self.drawn_fresh = false;
+            self.cursor_retry_at = None;
         } else if !self.drawn_fresh
             && let Some(base) = self.last.clone()
         {
             // 刚开始要带光标的画面：用最新的画面马上给一帧，不等画面变化
-            let drawn = self.draw_pointer(&base, Instant::now(), pool)?;
+            let drawn = self.draw_pointer(&base, Instant::now(), pool);
             self.drawn_fresh = true;
             return Ok(CaptureUpdate {
                 drawn: Some(drawn),
@@ -598,6 +602,18 @@ impl Capturer for DxgiCapturer {
                 .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
         } {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                if draw
+                    && self.cursor_retry_at.is_some_and(|at| Instant::now() >= at)
+                    && let Some(base) = self.last.clone()
+                {
+                    let drawn = self.draw_pointer(&base, Instant::now(), pool);
+                    if self.cursor_retry_at.is_none() {
+                        return Ok(CaptureUpdate {
+                            drawn: Some(drawn),
+                            ..Default::default()
+                        });
+                    }
+                }
                 return Ok(CaptureUpdate::default());
             }
             return Err(anyhow!("AcquireNextFrame: {e}"));
@@ -655,7 +671,7 @@ impl Capturer for DxgiCapturer {
                 && (pointer_changed || !self.drawn_fresh)
                 && let Some(base) = self.last.clone()
             {
-                update.drawn = Some(self.draw_pointer(&base, Instant::now(), pool)?);
+                update.drawn = Some(self.draw_pointer(&base, Instant::now(), pool));
                 self.drawn_fresh = true;
             }
             return Ok(update);
@@ -689,7 +705,7 @@ impl Capturer for DxgiCapturer {
         pool.keep(&frame);
         self.last = Some(frame.clone());
         if draw {
-            update.drawn = Some(self.draw_pointer(&frame, frame.captured, pool)?);
+            update.drawn = Some(self.draw_pointer(&frame, frame.captured, pool));
             self.drawn_fresh = true;
         }
         update.frame = Some(frame);
@@ -705,8 +721,21 @@ impl DxgiCapturer {
         base: &Arc<Frame>,
         captured: Instant,
         pool: &mut FramePool,
+    ) -> Arc<Frame> {
+        let pointer = &self.pointer;
+        let staging = &mut self.pointer_staging;
+        cursor_frame_or_base(base, &mut self.cursor_retry_at, Instant::now(), || {
+            Self::composite_pointer(pointer, staging, base, captured, pool)
+        })
+    }
+
+    fn composite_pointer(
+        p: &Pointer,
+        staging: &mut PointerStaging,
+        base: &Arc<Frame>,
+        captured: Instant,
+        pool: &mut FramePool,
     ) -> Result<Arc<Frame>> {
-        let p = &self.pointer;
         let (w, h) = (base.width, base.height);
         let Some(bitmap) = p.bitmap.clone().filter(|b| p.visible && b.valid()) else {
             return Ok(base.clone());
@@ -716,7 +745,7 @@ impl DxgiCapturer {
         };
         let pos = p.pos;
         let mut frame = match &base.gpu {
-            Some(g) => draw_on_gpu(&mut self.pointer_staging, g, &bitmap, pos, rect, pool)?,
+            Some(g) => draw_on_gpu(staging, g, &bitmap, pos, rect, pool)?,
             None => {
                 let mut frame = pool.checkout(w, h);
                 let f = Arc::get_mut(&mut frame).expect("unique frame");
@@ -731,6 +760,32 @@ impl DxgiCapturer {
         Arc::get_mut(&mut frame).expect("unique frame").captured = captured;
         pool.keep(&frame);
         Ok(frame)
+    }
+}
+
+// A failed optional cursor operation must not tear down desktop duplication or
+// withhold a successfully captured frame from either kind of subscriber.
+fn cursor_frame_or_base(
+    base: &Arc<Frame>,
+    retry_at: &mut Option<Instant>,
+    now: Instant,
+    composite: impl FnOnce() -> Result<Arc<Frame>>,
+) -> Arc<Frame> {
+    if retry_at.is_some_and(|at| now < at) {
+        return base.clone();
+    }
+    match composite() {
+        Ok(frame) => {
+            *retry_at = None;
+            frame
+        }
+        Err(error) => {
+            if retry_at.is_none() {
+                tracing::warn!(%error, "cursor composition failed; continuing with the captured desktop");
+            }
+            *retry_at = Some(now + Duration::from_millis(250));
+            base.clone()
+        }
     }
 }
 
@@ -1087,6 +1142,36 @@ fn outline_inverted(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_composition_failure_keeps_video_and_recovers_on_static_desktop() {
+        use crate::host::capture::FrameSlot;
+        let now = Instant::now();
+        let base = |v| Arc::new(Frame::from_pixels(1, 1, vec![v; 4], now));
+        let slot = FrameSlot::new();
+        let mut retry_at = None;
+        for n in 0..2 {
+            let raw = base(n);
+            let drawn = cursor_frame_or_base(&raw, &mut retry_at, now, || {
+                assert_eq!(n, 0, "no repeated GPU attempts during backoff");
+                anyhow::bail!("simulated cursor staging failure")
+            });
+            slot.publish(CaptureUpdate { frame: Some(raw.clone()), drawn: Some(drawn), ..Default::default() });
+            for drawn in [false, true] {
+                let (seq, got) = slot.try_newer(u64::from(n), drawn).unwrap();
+                assert_eq!(seq, u64::from(n) + 1);
+                assert!(Arc::ptr_eq(&got, &raw));
+            }
+        }
+        let raw = slot.try_newer(0, false).unwrap().1;
+        let composed = base(99);
+        let deadline = retry_at.unwrap();
+        let drawn = cursor_frame_or_base(&raw, &mut retry_at, deadline, || Ok(composed.clone()));
+        slot.publish(CaptureUpdate { drawn: Some(drawn), ..Default::default() });
+        assert!(retry_at.is_none());
+        assert!(slot.try_newer(2, false).is_none());
+        assert!(Arc::ptr_eq(&slot.try_newer(2, true).unwrap().1, &composed));
+    }
 
     /// `w`×`h` 的测试画面：每个像素记着自己的坐标，每行末尾有 `pad` 字节填充（模拟 RowPitch）
     fn image(w: usize, h: usize, pad: usize) -> (Vec<u8>, usize) {

@@ -10,12 +10,14 @@
 //! 和网页控制台一样用 [`Frontend::Browser`]：画面在 Kotlin 那边确认；默认送进解码器后确认，
 //! 音画同步时进入有界等待队列后确认，避免主动等待被当成网络拥塞。剪贴板也由 Kotlin 自己处理。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use airhand_link::controller::{Command, ConnectOptions, ControllerService, Frontend, HostOnline};
-use airhand_link::net::{MemoryTrust, Report, TrustStore, format_fingerprint, parse_fingerprint};
+use airhand_link::net::{
+    MemoryTrust, Report, SharedPorts, TrustStore, format_fingerprint, parse_fingerprint,
+};
 use airhand_link::secure::{Identity, hex, unhex32};
 use airhand_link::{LinkConfig, Problem, ServerState};
 use anyhow::Result;
@@ -82,6 +84,29 @@ impl TrustStore for EventTrust {
     }
 }
 
+const MAX_SHARED_PORT_PROFILES: usize = 8;
+static SHARED_PORTS: LazyLock<Mutex<VecDeque<((String, [u8; 32]), SharedPorts)>>> =
+    LazyLock::new(Mutex::default);
+
+/// Share alternate relay sockets and learned peer-punch order between `Ctl` and `Host`
+/// within the same mobile process, strictly isolated per `(server, public_key)`.
+pub(crate) fn shared_ports_for(server: &str, public_key: [u8; 32]) -> SharedPorts {
+    let key = (server.trim().to_owned(), public_key);
+    let mut entries = SHARED_PORTS.lock().unwrap();
+    if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+        let entry = entries.remove(pos).expect("checked index");
+        let ports = entry.1.clone();
+        entries.push_back(entry);
+        return ports;
+    }
+    if entries.len() >= MAX_SHARED_PORT_PROFILES {
+        entries.pop_front();
+    }
+    let ports = SharedPorts::default();
+    entries.push_back((key, ports.clone()));
+    ports
+}
+
 impl LinkSettings {
     /// 本机的身份（见 [`LinkSettings::identity`]）。没有就生成一个，把它作为事件（[`IDENTITY_EVENT`]）放进 `events`
     pub fn identity(&self, events: &Queue<String>) -> Identity {
@@ -110,6 +135,13 @@ impl LinkSettings {
             self.os.clone(),
         )?
         .with_store(Arc::new(EventTrust { mem, events })))
+    }
+
+    /// 与同进程、同一 `(server, identity)` 的被控端/控制端共用直连端口目录和首发顺序缓存
+    pub fn link_for(&self, identity: &Identity, events: Arc<Queue<String>>) -> Result<LinkConfig> {
+        let mut cfg = self.link(events)?;
+        cfg.shared_ports = Some(shared_ports_for(&cfg.server, *identity.public()));
+        Ok(cfg)
     }
 }
 
@@ -147,7 +179,8 @@ pub struct Ctl {
 impl Ctl {
     pub fn start(cfg: &LinkSettings) -> Result<Arc<Ctl>> {
         let events = Arc::new(Queue::new(256));
-        let link = Arc::new(cfg.link(events.clone())?);
+        let identity = cfg.identity(&events);
+        let link = Arc::new(cfg.link_for(&identity, events.clone())?);
         let ev = events.clone();
         let report: Report = Arc::new(move |s: ServerState| {
             ev.push(json!({ "type": "server", "state": s }).to_string());
@@ -156,7 +189,6 @@ impl Ctl {
         let host_online: HostOnline = Arc::new(move |code: u32| {
             ev.push(json!({ "type": "hostOnline", "code": code }).to_string());
         });
-        let identity = cfg.identity(&events);
         let svc =
             ControllerService::start(link, rt().handle().clone(), report, host_online, identity);
         let ev=events.clone();
@@ -384,5 +416,51 @@ mod tests {
             e,
             json!({ "type": "server", "state": { "state": "connecting" } })
         );
+    }
+
+    #[test]
+    fn shared_ports_isolate_by_server_and_identity_and_share_across_roles() {
+        let id_a = Identity::from_private([0x21; 32]);
+        let id_b = Identity::from_private([0x42; 32]);
+        let cfg_ctl = LinkSettings {
+            server: " relay.example:4433 ".into(),
+            fingerprint: String::new(),
+            trust: None,
+            name: "phone".into(),
+            os: "Android".into(),
+            identity: None,
+        };
+        let cfg_host = LinkSettings {
+            server: "relay.example:4433".into(),
+            fingerprint: String::new(),
+            trust: None,
+            name: "phone".into(),
+            os: "Android".into(),
+            identity: None,
+        };
+        let cfg_other_server = LinkSettings {
+            server: "other.example:4433".into(),
+            fingerprint: String::new(),
+            trust: None,
+            name: "phone".into(),
+            os: "Android".into(),
+            identity: None,
+        };
+
+        let link_ctl = cfg_ctl.link_for(&id_a, Arc::new(Queue::new(4))).unwrap();
+        let link_host = cfg_host.link_for(&id_a, Arc::new(Queue::new(4))).unwrap();
+        let link_other_id = cfg_host.link_for(&id_b, Arc::new(Queue::new(4))).unwrap();
+        let link_other_srv = cfg_other_server
+            .link_for(&id_a, Arc::new(Queue::new(4)))
+            .unwrap();
+
+        let p_ctl = link_ctl.shared_ports.as_ref().unwrap();
+        let p_host = link_host.shared_ports.as_ref().unwrap();
+        let p_other_id = link_other_id.shared_ports.as_ref().unwrap();
+        let p_other_srv = link_other_srv.shared_ports.as_ref().unwrap();
+
+        assert!(p_ctl.same_directory(p_host));
+        assert!(!p_ctl.same_directory(p_other_id));
+        assert!(!p_ctl.same_directory(p_other_srv));
     }
 }

@@ -46,6 +46,9 @@ pub trait Peer: Send + Sync + 'static {
 
 /// 给的一方读本机的文件（见模块说明）。方法都是阻塞的：在 `spawn_blocking` 的线程上调用
 pub trait Provider: Send + Sync + 'static {
+    /// Sender-side observations only; finishing a stream is not a remote save receipt.
+    fn transfer_state(&self, _fetch: u32, _state: TransferState) {}
+
     /// 公告里的那几项（用户选中的，按选中的顺序）：路径只有一段（名称），名称各不相同
     fn items(&self) -> Vec<FileEntry>;
 
@@ -61,6 +64,16 @@ pub trait Provider: Send + Sync + 'static {
 }
 
 /// 值得告诉用户的事（控制端交给界面显示）
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferState {
+    Requested,
+    SourceFinished,
+    Interrupted,
+    Failed,
+}
+
+/// 值得告诉用户的文件失败原因
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileNotice {
     /// 哪个文件（名称）

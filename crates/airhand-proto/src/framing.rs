@@ -526,6 +526,10 @@ mod tests {
             cert: [0xc5; 32],
             force_relay: false,
             reverse_cert: None,
+            punch_cookie: None,
+            punch_reports: None,
+            host_first: false,
+            host_ready: false,
         };
         // 关闭开关时保持旧的三字段数组，缺省字段解码成 false。
         assert_eq!(to_vec(&offer)[0], 0x83);
@@ -543,15 +547,34 @@ mod tests {
         };
         let back: ControllerMsg = next(&mut &encode(&ControllerMsg::Direct(forced.clone()))[..]);
         assert!(matches!(back, ControllerMsg::Direct(ref o) if *o == forced));
-        for force_relay in [false, true] {
+        for (force_relay, host_first, host_ready) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             let reverse = DirectOffer {
                 force_relay,
                 reverse_cert: Some(vec![0xa7; 32]),
+                punch_cookie: Some([0x25; 16]),
+                punch_reports: Some(crate::session::PunchReports { request: true,
+                    previous: Some(crate::session::PunchRoundReport { round: 2, received: Some(0), submitted: Some(120), local_errors: Some(0) }) }),
+                host_first,
+                host_ready,
                 ..forced.clone()
             };
             let back: ControllerMsg =
                 next(&mut &encode(&ControllerMsg::Direct(reverse.clone()))[..]);
             assert!(matches!(back, ControllerMsg::Direct(ref o) if *o == reverse));
+            #[derive(minicbor::Decode)]
+            struct OldOffer {
+                #[n(0)] round: u32,
+                #[cbor(n(4), skip_if = "crate::session::is_false")] force_relay: bool,
+            }
+            let legacy = minicbor::decode::<OldOffer>(&to_vec(&reverse)).unwrap();
+            assert_eq!(legacy.round, reverse.round);
+            assert_eq!(legacy.force_relay, force_relay);
+            assert!(!format!("{reverse:?}").contains("37, 37"));
         }
     }
 

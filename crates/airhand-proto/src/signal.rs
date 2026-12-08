@@ -112,6 +112,10 @@ pub struct ServerHello {
     /// Optional so new clients can connect to an older relay without sending extensions.
     #[n(2)]
     pub capabilities: Option<u32>,
+    /// The authenticated relay's observation of this specific signalling
+    /// connection. Older relays omit it; a session grant can supply it later.
+    #[n(3)]
+    pub observed: Option<SocketAddr>,
 }
 
 impl ServerHello {
@@ -120,6 +124,7 @@ impl ServerHello {
             version: SIGNAL_VERSION,
             file_limit,
             capabilities: Some(crate::presence::CAPABILITY),
+            observed: None,
         }
     }
 }
@@ -360,6 +365,27 @@ open_enum! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_observed_mapping_is_optional_in_both_directions() {
+        #[derive(minicbor::Encode, minicbor::Decode)]
+        struct LegacyHello {
+            #[n(0)] version: u16,
+            #[n(1)] file_limit: Option<u64>,
+            #[n(2)] capabilities: Option<u32>,
+        }
+
+        let legacy = LegacyHello { version: SIGNAL_VERSION, file_limit: Some(123), capabilities: Some(7) };
+        let before = minicbor::to_vec(&legacy).unwrap();
+        let mut hello: ServerHello = minicbor::decode(&before).unwrap();
+        assert_eq!(hello.observed, None);
+        assert_eq!(minicbor::to_vec(&hello).unwrap(), before);
+        hello.observed = Some("192.0.2.10:40991".parse().unwrap());
+        let after = minicbor::to_vec(&hello).unwrap();
+        assert_eq!(minicbor::decode::<ServerHello>(&after).unwrap(), hello);
+        let old: LegacyHello = minicbor::decode(&after).unwrap();
+        assert_eq!((old.version, old.file_limit, old.capabilities), (SIGNAL_VERSION, Some(123), Some(7)));
+    }
 
     #[test]
     fn unknown_connect_errors_keep_their_value() {

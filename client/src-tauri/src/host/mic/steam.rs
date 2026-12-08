@@ -169,6 +169,8 @@ impl Package {
     }
 
     fn install(self) -> Result<()> {
+        #[cfg(all(windows, feature="winui-host"))]
+        ensure!(!crate::windows_client::development_mode(),"source mode never installs microphone drivers; use an existing device or validate deployment separately");
         let dir = tempfile::Builder::new().prefix("airhand-mic-").tempdir()?;
         let inf = self
             .stage(dir.path())

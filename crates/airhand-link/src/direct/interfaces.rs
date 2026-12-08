@@ -1,33 +1,80 @@
 //! 用活动网卡补全直连候选。系统访问中转或公网时选择的出口可能全在 VPN 上。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{LazyLock, Mutex};
 
 use airhand_proto::session::MAX_DIRECT_ADDRS;
 use if_addrs::Interface;
 use tracing::debug;
 
-/// 系统枚举可能阻塞。枚举失败时照样发中转观察到的地址和路由选出的地址。
+const MAX_PLATFORM_INTERFACES: usize = 64;
+
+/// 平台侧（例如 Android `ConnectivityManager`，在 API 30+ Netlink `getifaddrs` 受限时）同步的活动网卡地址
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformInterface {
+    pub name: String,
+    pub ip: IpAddr,
+    pub point_to_point: bool,
+}
+
+static PLATFORM_INTERFACES: LazyLock<Mutex<Vec<PlatformInterface>>> =
+    LazyLock::new(Mutex::default);
+
+pub fn set_platform_interfaces(mut list: Vec<PlatformInterface>) {
+    list.truncate(MAX_PLATFORM_INTERFACES);
+    *PLATFORM_INTERFACES.lock().unwrap() = list;
+}
+
+/// 系统枚举可能阻塞。枚举失败（或 Android 11+ Netlink 受限）时自动合并平台同步的活动网卡快照。
 pub(super) async fn add(out: &mut Vec<SocketAddr>, local: SocketAddr, round: u32) {
     let interfaces = tokio::task::spawn_blocking(if_addrs::get_if_addrs)
         .await
         .map_err(std::io::Error::other)
         .and_then(|r| r);
+    let platform = PLATFORM_INTERFACES.lock().unwrap().clone();
     match interfaces {
-        Ok(interfaces) => append(out, local, round, &interfaces),
-        Err(e) => debug!(%e, "couldn't enumerate network interfaces for the direct path"),
+        Ok(interfaces) => append_with_platform(out, local, round, &interfaces, &platform),
+        Err(e) => {
+            debug!(
+                %e,
+                fallback = platform.len(),
+                "couldn't enumerate network interfaces via OS; using platform snapshot"
+            );
+            append_with_platform(out, local, round, &[], &platform);
+        }
     }
 }
 
+#[cfg(test)]
 fn append(out: &mut Vec<SocketAddr>, local: SocketAddr, round: u32, interfaces: &[Interface]) {
-    let mut by_interface: BTreeMap<_, BTreeSet<SocketAddr>> = BTreeMap::new();
-    for iface in interfaces.iter().filter(|i| i.is_oper_up()) {
-        let ip = iface.ip().to_canonical();
+    append_with_platform(out, local, round, interfaces, &[]);
+}
+
+fn append_with_platform(
+    out: &mut Vec<SocketAddr>,
+    local: SocketAddr,
+    round: u32,
+    interfaces: &[Interface],
+    platform: &[PlatformInterface],
+) {
+    let mut by_interface: BTreeMap<(bool, &str), BTreeSet<SocketAddr>> = BTreeMap::new();
+    let entries = interfaces
+        .iter()
+        .filter(|i| i.is_oper_up())
+        .map(|i| (i.is_p2p(), i.name.as_str(), i.ip()))
+        .chain(
+            platform
+                .iter()
+                .map(|i| (i.point_to_point, i.name.as_str(), i.ip)),
+        );
+    for (point_to_point, name, raw_ip) in entries {
+        let ip = raw_ip.to_canonical();
         if ip.is_loopback() || !super::usable_ip(ip) || (ip.is_ipv6() && local.is_ipv4()) {
             continue;
         }
         by_interface
-            .entry((iface.is_p2p(), &iface.name))
+            .entry((point_to_point, name))
             .or_default()
             .insert(SocketAddr::new(ip, local.port()));
     }
@@ -156,5 +203,57 @@ mod tests {
             interfaces.reverse();
         }
         assert_eq!(offered.len(), interfaces.len() + 2);
+    }
+
+    #[test]
+    fn platform_snapshot_backfills_lan_before_vpn_when_os_enumeration_fails() {
+        let observed: SocketAddr = "203.0.113.10:43000".parse().unwrap();
+        let route_vpn: SocketAddr = "10.8.0.2:5000".parse().unwrap();
+        let mut out = vec![observed, route_vpn];
+        let platform = [
+            PlatformInterface {
+                name: "tun0".into(),
+                ip: "10.8.0.2".parse().unwrap(),
+                point_to_point: true,
+            },
+            PlatformInterface {
+                name: "tun0".into(),
+                ip: "10.8.0.9".parse().unwrap(),
+                point_to_point: true,
+            },
+            PlatformInterface {
+                name: "tun1".into(),
+                ip: "10.9.0.2".parse().unwrap(),
+                point_to_point: true,
+            },
+            PlatformInterface {
+                name: "wlan0".into(),
+                ip: "fd00::25".parse().unwrap(),
+                point_to_point: false,
+            },
+            PlatformInterface {
+                name: "wlan0".into(),
+                ip: "192.168.1.25".parse().unwrap(),
+                point_to_point: false,
+            },
+            PlatformInterface {
+                name: "ap0".into(),
+                ip: "192.168.43.1".parse().unwrap(),
+                point_to_point: false,
+            },
+        ];
+        append_with_platform(&mut out, "[::]:5000".parse().unwrap(), 1, &[], &platform);
+        assert_eq!(
+            out,
+            vec![
+                observed,
+                route_vpn,
+                "192.168.1.25:5000".parse().unwrap(),
+                "192.168.43.1:5000".parse().unwrap(),
+                "10.9.0.2:5000".parse().unwrap(),
+                "[fd00::25]:5000".parse().unwrap(),
+                "10.8.0.9:5000".parse().unwrap(),
+            ]
+        );
     }
 }

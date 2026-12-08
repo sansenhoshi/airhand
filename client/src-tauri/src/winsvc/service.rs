@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::{
     DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId, TokenUIAccess,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
@@ -297,6 +297,15 @@ fn spawn_agent(session: u32) -> Result<Agent> {
             std::mem::size_of::<u32>() as u32,
         )
         .context("SetTokenInformation(TokenSessionId)")?;
+        let ui_access: u32 = 1;
+        if let Err(e) = SetTokenInformation(
+            primary.0,
+            TokenUIAccess,
+            &ui_access as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) {
+            warn!("can't enable TokenUIAccess on the host token: {e}");
+        }
 
         // 被控端继承这个事件的句柄，服务用它通知被控端退出
         let sa = SECURITY_ATTRIBUTES {

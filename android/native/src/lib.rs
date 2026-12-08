@@ -106,6 +106,23 @@ pub extern "system" fn Java_app_airhand_android_core_Native_checkFingerprint(
     new_string(&mut env, r)
 }
 
+/// 同步 Android ConnectivityManager 观察到的本机活动网卡列表，补全 API 30+ 直连局域网候选地址
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_setNetworkInterfaces(
+    mut env: JNIEnv,
+    _: JClass,
+    json: JString,
+) {
+    let Some(json) = get_string(&mut env, &json) else {
+        return;
+    };
+    let _ = guard((), || {
+        if let Err(e) = airhand_mobile::set_network_interfaces(&json) {
+            tracing::debug!("ignoring malformed network interface snapshot: {e:#}");
+        }
+    });
+}
+
 // ───────────────────────────── 控制端 ─────────────────────────────
 
 #[unsafe(no_mangle)]

@@ -44,6 +44,8 @@ pub struct Pipeline {
 }
 
 struct Ctrl {
+    #[cfg(windows)]
+    output: super::pipeline_output::OutputFence,
     settings: Mutex<QualitySettings>,
     settings_ver: AtomicU64,
     force_key: AtomicBool,
@@ -84,6 +86,8 @@ impl Pipeline {
             cursor,
         } = config;
         let ctrl = Arc::new(Ctrl {
+            #[cfg(windows)]
+            output: Default::default(),
             settings: Mutex::new(settings),
             settings_ver: AtomicU64::new(0),
             force_key: AtomicBool::new(true),
@@ -129,6 +133,24 @@ impl Pipeline {
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
+    }
+
+    /// Stop publishing before the next Windows display takes over the flow,
+    /// then join/destroy the old encoder independently of new-screen startup.
+    /// The caller bounds retirements per stream and joins them on session exit.
+    #[cfg(windows)]
+    pub fn retire(mut self) -> (tokio::sync::oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+        self.ctrl.stop.store(true, Ordering::Release);
+        self.ctrl.flow.wake();
+        let ctrl = self.ctrl.clone();
+        let thread = self.thread.take();
+        let (ready, fenced) = tokio::sync::oneshot::channel();
+        let join = tokio::task::spawn_blocking(move || {
+            ctrl.output.wait();
+            let _ = ready.send(());
+            if let Some(thread) = thread { let _ = thread.join(); }
+        });
+        (fenced, join)
     }
 }
 
@@ -202,8 +224,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     let mut last_frame: Option<Arc<Frame>> = None;
     let mut pacer = Pacer::new(settings.fps);
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
-    ctrl.flow
-        .set_target(settings.bitrate_kbps, settings.adaptive);
+    {
+        #[cfg(windows)]
+        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { return; };
+        ctrl.flow.set_target(settings.bitrate_kbps, settings.adaptive);
+    }
     let mut reported_error: Option<String> = None;
     // 补画质：还要补几次、最早什么时候补
     let mut refine_left = 0u8;
@@ -211,7 +236,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     info!(stream, screen, ?settings, "encoding pipeline started");
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
-    let send = |msg: &HostMsg| send_msg_cancellable(&out, &ctrl.stop, msg);
+    let send = |msg: &HostMsg| {
+        #[cfg(windows)]
+        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { return false; };
+        send_msg_cancellable(&out, &ctrl.stop, msg)
+    };
     let notice = |n: Notice| send(&HostMsg::Notice(Some(n)));
 
     while !ctrl.stop.load(Ordering::Acquire) {
@@ -223,26 +252,29 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             // 只有 macOS 在采集时缩放，其余平台改分辨率不用换采集
             let resized = cfg!(target_os = "macos") && settings.max_short != prev_short;
             if resized || settings.draw_cursor != draw {
-                // 换一路采集：旧的画面不再用，等新的一路的第一帧（采集一开始就会给）；光标状态重新发。
-                // 只是要不要光标变了：画面只差一个光标，接着编增量帧，不用关键帧
+                // 换一路采集：强制编一个关键帧，保证控制端解码参考链在切换采集源后严格同步；
+                // 未改尺寸时保留上一帧作兜底，防止静止桌面在等待新路首帧期间无法响应关键帧探测。
                 info!(
                     max_short = settings.max_short,
                     draw = settings.draw_cursor,
                     "switching the capture"
                 );
-                if resized {
-                    ctrl.force_key.store(true, Ordering::Release);
-                }
+                ctrl.force_key.store(true, Ordering::Release);
                 draw = settings.draw_cursor;
                 sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
-                last_frame = None;
+                if resized {
+                    last_frame = None;
+                }
                 refine_left = 0;
             }
             sub.set_fps(settings.fps);
             pacer.set_fps(settings.fps);
-            ctrl.flow
-                .set_target(settings.bitrate_kbps, settings.adaptive);
+            {
+                #[cfg(windows)]
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
+                ctrl.flow.set_target(settings.bitrate_kbps, settings.adaptive);
+            }
             if let Some(e) = &mut enc {
                 e.set_bitrate(ctrl.flow.bitrate_kbps());
                 // 需要重建编码器（例如换了编码格式）：用上一帧马上重建，画面静止时也立即生效，
@@ -279,11 +311,14 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 Some(s) if c.shape_seq > shape_seq => Some(s.as_ref()),
                 _ => None,
             };
-            let reported =
+            let reported = {
+                #[cfg(windows)]
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
                 ctrl.cursor
                     .lock()
                     .unwrap()
-                    .report(stream, c.here, &out, c.visibility, shape);
+                    .report(stream, c.here, &out, c.visibility, shape)
+            };
             match reported {
                 Ok(Reported::Sent) => {
                     shape_seq = c.shape_seq;
@@ -390,7 +425,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的
         e.set_bitrate(ctrl.flow.bitrate_kbps());
         // 参考帧：控制端等不到帧时从它有的长期参考帧恢复（做不到就编关键帧），平时隔一阵标一个长期参考帧
-        let plan = ctrl.flow.plan(e.ltr_slots());
+        let plan = {
+            #[cfg(windows)]
+            let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
+            ctrl.flow.plan(e.ltr_slots())
+        };
         force |= plan.key;
         let plan = if force {
             Plan {
@@ -434,6 +473,10 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                         return;
                     }
                 }
+                // Fence the entire commit/send/rollback. A retired producer
+                // must never roll back bytes belonging to the new pipeline.
+                #[cfg(windows)]
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
                 let (seq, reference) = ctrl.flow.sent_frame(size, ef.key, plan, ef.ltr);
                 if ef.key {
                     ctrl.last_key.store(seq, Ordering::Release);

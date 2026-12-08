@@ -49,6 +49,8 @@ impl Injector {
     /// 处理一批输入事件。`display` 为当前画面对应的显示器（用于坐标换算）。
     #[allow(unused_variables)]
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
+        #[cfg(all(windows, feature = "winui-host"))]
+        if crate::windows_client::observe_isolated_input(events) { return; }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.inner.handle(events, display);
     }

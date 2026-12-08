@@ -1,0 +1,281 @@
+using System.Text.Json;
+
+namespace Airhand.WinUI;
+
+internal readonly record struct RemoteResolution(int Width, int Height)
+{
+    internal bool IsValid => Width > 0 && Height > 0;
+    public override string ToString() => $"{Width} × {Height}";
+}
+
+internal sealed record RemoteDisplay(
+    int Index,
+    string Name,
+    int Width,
+    int Height,
+    bool Primary,
+    string Label = "",
+    RemoteResolution[]? Modes = null,
+    RemoteResolution? NativeMode = null,
+    int ScalePercent = 0,
+    int RecommendedScalePercent = 0,
+    int[]? Scales = null)
+{
+    internal RemoteResolution[] AvailableModes => Modes ?? [];
+    internal int[] AvailableScales => Scales ?? [];
+    internal RemoteResolution CurrentMode => new(Width, Height);
+    internal RemoteResolution EffectiveNativeMode => NativeMode is { IsValid: true } native ? native : CurrentMode;
+    internal bool SupportsResolutionChange => AvailableModes.Length > 0;
+    internal bool SupportsScaleChange => AvailableScales.Length > 0;
+    internal bool CanUseResolution(RemoteResolution mode) =>
+        mode.IsValid && (AvailableModes.Contains(mode) || EffectiveNativeMode == mode || CurrentMode == mode);
+    internal string FormatScaleChoice(int scale) =>
+        scale == RecommendedScalePercent ? $"缩放 {scale}% (推荐)" : $"缩放 {scale}%";
+    internal (int[] Primary, int[] Extra) PartitionScales()
+    {
+        var all = AvailableScales.Where(s => s is >= 50 and <= 1000).Distinct().OrderBy(s => s).ToArray();
+        return (all.Where(s => s <= 200).ToArray(), all.Where(s => s > 200).ToArray());
+    }
+}
+
+internal sealed class SessionDisplayState
+{
+    internal RemoteDisplay[] Displays { get; private set; } = [];
+    internal int? Current { get; private set; }
+    internal int? Pending { get; private set; }
+    internal int Position(int index) => Array.FindIndex(Displays, d => d.Index == index) + 1;
+    internal RemoteDisplay? ActiveMonitor
+    {
+        get
+        {
+            int? target = Pending ?? Current;
+            if (target is int index && Displays.FirstOrDefault(d => d.Index == index) is { } found) return found;
+            return Displays.Length == 1 ? Displays[0] : null;
+        }
+    }
+    internal string Caption => Displays.Length == 0 ? "显示器待报告" : Pending is int requested ? $"切至 {Position(requested)}/{Displays.Length}…" : Current is int current ? $"显示器 {Position(current)}/{Displays.Length}" : $"{Displays.Length} 个显示器";
+    internal string MenuTitle
+    {
+        get
+        {
+            if (Displays.Length == 0) return "显示屏待报告";
+            if (Pending is int requested) return $"切至显示屏 {Position(requested)}/{Displays.Length}…";
+            if (ActiveMonitor is { } active)
+            {
+                int pos = Position(active.Index);
+                string prefix = Displays.Length == 1 ? $"显示屏 {pos}" : $"显示屏 {pos}/{Displays.Length}";
+                if (!string.IsNullOrWhiteSpace(active.Label)) return $"{prefix} ({active.Label.Trim()})";
+                return Displays.Length == 1 && active.Width > 0 && active.Height > 0 ? $"{prefix} ({active.Width} × {active.Height})" : prefix;
+            }
+            return $"{Displays.Length} 个显示屏";
+        }
+    }
+    internal void Reset() { Displays = []; Current = Pending = null; }
+    internal void SetLocalSelection(int current, int? pending)
+    {
+        if (!Displays.Any(d => d.Index == current) || pending is int target && !Displays.Any(d => d.Index == target))
+            throw new InvalidOperationException("Local display selection must use confirmed display identities.");
+        Current = current; Pending = pending;
+    }
+    internal void Read(JsonElement value)
+    {
+        if (!value.TryGetProperty("displays", out var list) || list.ValueKind != JsonValueKind.Array) return;
+        var displays = new List<RemoteDisplay>();
+        foreach (var item in list.EnumerateArray())
+        {
+            if (!item.TryGetProperty("index", out var id) || !id.TryGetInt32(out int index) || index is < 0 or > 255 || displays.Any(d => d.Index == index)) continue;
+            string name = item.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()! : "";
+            string label = item.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString()!.Trim() : "";
+            int Number(string key) => item.TryGetProperty(key, out var v) && v.TryGetInt32(out int number) ? Math.Max(0, number) : 0;
+            static RemoteResolution? ReadMode(JsonElement element)
+            {
+                if (element.ValueKind != JsonValueKind.Object) return null;
+                if (!element.TryGetProperty("width", out var wProp) || !wProp.TryGetInt32(out int w) || w is < 1 or > 16384) return null;
+                if (!element.TryGetProperty("height", out var hProp) || !hProp.TryGetInt32(out int h) || h is < 1 or > 16384) return null;
+                return new RemoteResolution(w, h);
+            }
+            var modes = new List<RemoteResolution>();
+            if (item.TryGetProperty("modes", out var modesProp) && modesProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in modesProp.EnumerateArray())
+                {
+                    if (ReadMode(m) is { } parsed && !modes.Contains(parsed)) modes.Add(parsed);
+                }
+            }
+            RemoteResolution? nativeMode = item.TryGetProperty("nativeMode", out var nativeProp) ? ReadMode(nativeProp) : null;
+            int scalePercent = Number("scalePercent");
+            if (scalePercent is < 50 or > 1000) scalePercent = 0;
+            int recommendedScale = Number("recommendedScalePercent");
+            if (recommendedScale is < 50 or > 1000) recommendedScale = 0;
+            var scales = new List<int>();
+            if (item.TryGetProperty("scales", out var scalesProp) && scalesProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var s in scalesProp.EnumerateArray())
+                {
+                    if (s.TryGetInt32(out int scale) && scale is >= 50 and <= 1000 && !scales.Contains(scale)) scales.Add(scale);
+                }
+            }
+            displays.Add(new(
+                index,
+                name,
+                Number("width"),
+                Number("height"),
+                item.TryGetProperty("primary", out var p) && p.ValueKind == JsonValueKind.True,
+                label,
+                modes.ToArray(),
+                nativeMode,
+                scalePercent,
+                recommendedScale,
+                scales.ToArray()));
+        }
+        Displays = displays.ToArray();
+        Current = value.TryGetProperty("current", out var c) && c.TryGetInt32(out int current) && Displays.Any(d => d.Index == current) ? current : null;
+        if (Pending == Current || !Displays.Any(d => d.Index == Pending)) Pending = null;
+    }
+    internal bool Request(int index, bool reconfirm = false)
+    {
+        if (!Displays.Any(d => d.Index == index) || !reconfirm && (Pending ?? Current) == index) return false;
+        Pending = index; return true;
+    }
+    internal int? Next()
+    {
+        if (Displays.Length < 2) return null;
+        int position = Array.FindIndex(Displays, d => d.Index == (Pending ?? Current));
+        return Displays[(position + 1) % Displays.Length].Index;
+    }
+    internal void Cancel() => Pending = null;
+}
+
+internal enum SessionMetricTier
+{
+    None = 0,
+    RttOnly = 1,
+    RateAndRtt = 2,
+    Full = 3
+}
+
+internal readonly record struct SessionChromeLayout(
+    SessionMetricTier MetricTier,
+    double IdentityWidth,
+    double MetricsWidth,
+    double ControlsWidth,
+    bool CompactControls)
+{
+    internal const double TitleHeight = 32;
+    internal const double ControlHeight = 26;
+    internal const double MaxIdentityWidth = 192;
+    internal const double MinIdentityWidth = 36;
+    internal const double IconButtonWidth = 32;
+    internal const double FullControlsWidth = 96;
+    internal const double FpsWidth = 48;
+    internal const double RateWidth = 68;
+    internal const double RttWidth = 50;
+    internal const double MetricGap = 6;
+    internal const double MetricPadding = 4;
+    internal const double RttMetricsWidth = 2 * MetricPadding + RttWidth;
+    internal const double RateAndRttMetricsWidth = 2 * MetricPadding + RateWidth + MetricGap + RttWidth;
+    internal const double FullMetricsWidth = 2 * MetricPadding + FpsWidth + MetricGap + RateWidth + MetricGap + RttWidth;
+
+    internal static SessionChromeLayout Measure(double toolbarWidth, double horizontalPadding, double columnSpacing, int displayCount)
+    {
+        double contentWidth = Math.Max(0, toolbarWidth - horizontalPadding - columnSpacing * 3);
+        bool compactControls = toolbarWidth < 760;
+        double controlsWidth = compactControls ? IconButtonWidth : FullControlsWidth;
+
+        double fullTabs = displayCount > 1 ? Math.Min(364, displayCount * 140d + 4) : 0;
+        double fullDrag = displayCount > 1 ? 32 : 48;
+        double mediumTabs = displayCount > 1 ? Math.Min(320, displayCount * 105d + 4) : 0;
+        const double mediumIdentity = 128;
+        const double mediumDrag = 16;
+
+        SessionMetricTier tier;
+        double metricsWidth;
+        if (contentWidth >= MaxIdentityWidth + fullTabs + fullDrag + FullMetricsWidth + controlsWidth)
+        {
+            tier = SessionMetricTier.Full;
+            metricsWidth = FullMetricsWidth;
+        }
+        else if (contentWidth >= mediumIdentity + mediumTabs + mediumDrag + RateAndRttMetricsWidth + controlsWidth)
+        {
+            tier = SessionMetricTier.RateAndRtt;
+            metricsWidth = RateAndRttMetricsWidth;
+        }
+        else if (contentWidth >= MinIdentityWidth + RttMetricsWidth + controlsWidth)
+        {
+            tier = SessionMetricTier.RttOnly;
+            metricsWidth = RttMetricsWidth;
+        }
+        else
+        {
+            tier = SessionMetricTier.None;
+            metricsWidth = 0;
+        }
+
+        double tabsBudget = displayCount > 1 ? Math.Min(360, displayCount * 90d + 4) : 0;
+        double remainingForIdentity = contentWidth - tabsBudget - metricsWidth - controlsWidth;
+        double maxFitIdentity = Math.Max(0, contentWidth - metricsWidth - controlsWidth);
+        double identityWidth = Math.Min(maxFitIdentity, Math.Clamp(remainingForIdentity, MinIdentityWidth, MaxIdentityWidth));
+        return new(tier, identityWidth, metricsWidth, controlsWidth, compactControls);
+    }
+}
+
+internal sealed class SessionTelemetry
+{
+    internal bool? Direct { get; private set; }
+    internal double? LossImpactPercent { get; private set; }
+    internal string Link => Direct is null ? "协商中" : Direct.Value ? "直连" : "中转";
+    internal string Statistics { get; private set; } = "帧率 — · 码率 — · 延迟 —";
+    internal string HeaderFps { get; private set; } = "— FPS";
+    internal string HeaderRate { get; private set; } = "—Mbps";
+    internal string HeaderRtt { get; private set; } = "—ms";
+    internal string LossSummary => LossImpactPercent is double pct ? $"{pct:0.#}%" : "—";
+    internal string Resolution { get; private set; } = "等待视频尺寸";
+    internal string Encoder { get; private set; } = "编码器待报告";
+    internal string EncoderName { get; private set; } = "";
+    internal static string FormatDeviceSummary(string displayName, string? reportedName)
+    {
+        string primary = string.IsNullOrWhiteSpace(displayName) ? "—" : displayName.Trim();
+        if (!string.IsNullOrWhiteSpace(reportedName))
+        {
+            string reported = reportedName.Trim();
+            if (!string.Equals(primary, reported, StringComparison.Ordinal)) return $"{primary}（{reported}）";
+        }
+        return primary;
+    }
+    internal string FormatHoverSummary(string displayName, string? reportedName, string formattedCode)
+    {
+        string code = string.IsNullOrWhiteSpace(formattedCode) ? "—" : formattedCode.Trim();
+        return string.Join("\n",
+            $"设备：{FormatDeviceSummary(displayName, reportedName)}",
+            $"连接码：{code}",
+            $"连接方式：{Link}",
+            $"性能：{Statistics}",
+            $"编码方式：{Encoder}",
+            $"丢包影响：{LossSummary}");
+    }
+    internal void Reset()
+    {
+        Direct = null; LossImpactPercent = null;
+        Statistics = "帧率 — · 码率 — · 延迟 —"; Resolution = "等待视频尺寸"; Encoder = "编码器待报告"; EncoderName = "";
+        HeaderFps = "— FPS"; HeaderRate = "—Mbps"; HeaderRtt = "—ms";
+    }
+    internal void ReadStats(JsonElement value)
+    {
+        Direct = value.TryGetProperty("direct", out var direct) && direct.ValueKind is JsonValueKind.True or JsonValueKind.False ? direct.GetBoolean() : null;
+        LossImpactPercent = value.TryGetProperty("stallPct", out var stall) && stall.ValueKind == JsonValueKind.Number && double.IsFinite(stall.GetDouble())
+            ? Math.Clamp(stall.GetDouble(), 0, 100) : null;
+        double fps = value.GetProperty("fps").GetDouble(), kbps = value.GetProperty("kbps").GetDouble();
+        string rtt = value.TryGetProperty("rttMs", out var ms) && ms.ValueKind == JsonValueKind.Number ? $"{ms.GetDouble():0} ms" : "—";
+        HeaderFps = $"{fps:0} FPS";
+        HeaderRate = kbps >= 1000 ? $"{kbps / 1000:0.#}Mbps" : $"{kbps:0}kbps";
+        HeaderRtt = ms.ValueKind == JsonValueKind.Number ? $"{ms.GetDouble():0}ms" : "—ms";
+        Statistics = $"{fps:0} fps · {(kbps >= 1000 ? $"{kbps / 1000:0.0} Mbps" : $"{kbps:0} kbps")} · {rtt}";
+        Resolution = $"{value.GetProperty("width")} × {value.GetProperty("height")}";
+    }
+    internal void ReadEncoder(JsonElement value)
+    {
+        string codec = value.GetProperty("codec").GetString()!;
+        Encoder = (codec switch { "h264" => "H.264", "h265" or "hevc" => "H.265", _ => codec.ToUpperInvariant() }) + (value.GetProperty("hardware").GetBoolean() ? " · 硬件编码" : " · 软件编码");
+        EncoderName = value.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+    }
+}

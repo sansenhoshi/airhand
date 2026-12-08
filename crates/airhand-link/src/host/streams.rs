@@ -286,6 +286,25 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
+        ControllerMsg::ConfigureDisplay {
+            index,
+            width,
+            height,
+            scale_percent,
+        } => {
+            if width.is_none() && height.is_none() && scale_percent.is_none() {
+                return None;
+            }
+            if width.is_some() != height.is_some() {
+                return None;
+            }
+            Request::ConfigureDisplay {
+                index,
+                width,
+                height,
+                scale_percent,
+            }
+        }
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）；对方版本新增的终端消息跳过
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) | ControllerMsg::Terminal(None) => {
@@ -820,6 +839,52 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::Privacy { on: false }),
             Some(Request::Privacy(false))
+        );
+        assert_eq!(
+            request(ControllerMsg::ConfigureDisplay {
+                index: 1,
+                width: Some(1920),
+                height: Some(1080),
+                scale_percent: None,
+            }),
+            Some(Request::ConfigureDisplay {
+                index: 1,
+                width: Some(1920),
+                height: Some(1080),
+                scale_percent: None,
+            })
+        );
+        assert_eq!(
+            request(ControllerMsg::ConfigureDisplay {
+                index: 0,
+                width: None,
+                height: None,
+                scale_percent: Some(125),
+            }),
+            Some(Request::ConfigureDisplay {
+                index: 0,
+                width: None,
+                height: None,
+                scale_percent: Some(125),
+            })
+        );
+        assert_eq!(
+            request(ControllerMsg::ConfigureDisplay {
+                index: 0,
+                width: Some(1920),
+                height: None,
+                scale_percent: None,
+            }),
+            None
+        );
+        assert_eq!(
+            request(ControllerMsg::ConfigureDisplay {
+                index: 0,
+                width: None,
+                height: None,
+                scale_percent: None,
+            }),
+            None
         );
         let wild = QualitySettings {
             fps: 0,

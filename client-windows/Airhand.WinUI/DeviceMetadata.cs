@@ -1,0 +1,119 @@
+using System.Buffers.Binary;
+using System.Text.Json;
+
+namespace Airhand.WinUI;
+
+internal sealed record DeviceStatusInfo(string State, long? LastSeenMs, bool Preview);
+internal sealed record DeviceSnapshot(byte[] Png, int Width, int Height, long CapturedMs)
+{
+    internal bool IsValid() => Png is { Length: >= 33 and <= 262144 } && Width is >= 1 and <= 1920 &&
+        Height is >= 1 and <= 1080 && CapturedMs is >= 1 and <= 253402300799999 &&
+        Png.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) &&
+        Png.AsSpan(12, 4).SequenceEqual("IHDR"u8) && BinaryPrimitives.ReadUInt32BigEndian(Png.AsSpan(16)) == Width &&
+        BinaryPrimitives.ReadUInt32BigEndian(Png.AsSpan(20)) == Height;
+}
+internal sealed class DeviceMetadata
+{
+    private Dictionary<string, string> identities = [];
+    private readonly Dictionary<string, string> aliases = [];
+    private readonly Dictionary<string, DeviceStatusInfo> statuses = [];
+    private readonly Dictionary<string, DeviceSnapshot> snapshots = [];
+    private readonly HashSet<string> requested = [], unavailable = [];
+    internal bool Connected { get; private set; }
+    internal void ReplaceDevices(JsonElement devices)
+    {
+        var next = devices.EnumerateArray().ToDictionary(d => d.GetProperty("code").ToString(), d => d.TryGetProperty("hostKey", out var key) && key.ValueKind == JsonValueKind.String ? key.GetString() ?? "" : "");
+        foreach (string code in identities.Keys.Union(next.Keys).ToArray())
+            if (!identities.TryGetValue(code, out var old) || !next.TryGetValue(code, out var current) || old != current) Clear(code);
+        identities = next;
+        aliases.Clear();
+        foreach (var device in devices.EnumerateArray())
+        {
+            if (device.TryGetProperty("alias", out var alias) && alias.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(alias.GetString()))
+                aliases[device.GetProperty("code").ToString()] = alias.GetString()!;
+        }
+    }
+    internal string SessionName(string code, string? hostKey, string? reportedName)
+    {
+        if (!string.IsNullOrEmpty(hostKey) && identities.GetValueOrDefault(code) == hostKey &&
+            aliases.TryGetValue(code, out var alias)) return alias;
+        return string.IsNullOrWhiteSpace(reportedName) ? code : reportedName;
+    }
+    private void Clear(string code) { statuses.Remove(code); snapshots.Remove(code); requested.Remove(code); unavailable.Remove(code); }
+    internal void SetConnected(bool connected)
+    {
+        Connected = connected;
+        if (!connected) { statuses.Clear(); requested.Clear(); unavailable.Clear(); }
+    }
+    internal DeviceStatusInfo Status(string code)
+    {
+        if (!Connected) return new("unknown", null, false);
+        if (!identities.TryGetValue(code, out var identity) || identity.Length == 0) return new("unpaired", null, false);
+        return statuses.GetValueOrDefault(code) ?? new("unknown", null, false);
+    }
+    internal static string Caption(string state) => state switch { "online" => "在线", "offline" => "离线", "unpaired" => "需要重新配对", _ => "状态未知" };
+    internal bool ApplyStatus(JsonElement value)
+    {
+        string code = value.GetProperty("code").ToString(); if (!Connected || !identities.ContainsKey(code)) return false;
+        string? state = value.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+        if (state is not ("online" or "offline" or "unpaired" or "unknown")) return false;
+        long? lastSeen = value.TryGetProperty("lastSeenMs", out var seen) && seen.ValueKind == JsonValueKind.Number && seen.TryGetInt64(out long time) && time is > 0 and <= 253402300799999 ? time : null;
+        bool preview = state == "online" && value.TryGetProperty("preview", out var p) && p.ValueKind == JsonValueKind.True;
+        statuses[code] = new(state, lastSeen, preview);
+        if (!preview) { if (state == "unpaired") snapshots.Remove(code); requested.Remove(code); unavailable.Remove(code); }
+        return true;
+    }
+    internal bool BeginPreview(string code) => Status(code) is { State: "online", Preview: true } && !unavailable.Contains(code) && requested.Add(code);
+    internal bool PreviewPending(string code) => requested.Contains(code);
+    internal void ResetPreviewRequests() { requested.Clear(); unavailable.Clear(); }
+    internal void RetryPreview(string code) { requested.Remove(code); unavailable.Remove(code); }
+    internal void PreviewFailed(string code) { requested.Remove(code); unavailable.Add(code); }
+    internal DeviceSnapshot? Snapshot(string code) => snapshots.GetValueOrDefault(code);
+    internal string? SnapshotIdentity(string code) => identities.GetValueOrDefault(code);
+    internal bool RestoreSnapshot(string code, string identity, DeviceSnapshot snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(identity) || SnapshotIdentity(code) != identity || Status(code).State == "unpaired" ||
+            snapshots.ContainsKey(code) || !snapshot.IsValid()) return false;
+        snapshots[code] = snapshot;
+        return true;
+    }
+    internal string PreviewCaption(string code) => Status(code) is not { State: "online" } state ? "设备快照不可用"
+        : !state.Preview || unavailable.Contains(code) ? "对端暂不能提供快照" : requested.Contains(code) ? "正在获取设备快照…" : "尚无设备快照";
+    internal bool ApplyPreview(string code, JsonElement value)
+    {
+        requested.Remove(code);
+        if (Status(code) is not { State: "online", Preview: true }) return false;
+        try
+        {
+            if (value.ValueKind != JsonValueKind.Object) { PreviewFailed(code); return true; }
+            string png = value.GetProperty("png").GetString() ?? "";
+            if (png.Length > 350000) throw new InvalidDataException();
+            byte[] bytes = Convert.FromBase64String(png);
+            int width = value.GetProperty("width").GetInt32(), height = value.GetProperty("height").GetInt32();
+            long captured = value.GetProperty("capturedMs").GetInt64();
+            var snapshot = new DeviceSnapshot(bytes, width, height, captured);
+            if (!snapshot.IsValid()) throw new InvalidDataException();
+            snapshots[code] = snapshot; unavailable.Remove(code); return true;
+        }
+        catch (Exception error) when (error is FormatException or InvalidDataException or InvalidOperationException or KeyNotFoundException or OverflowException) { PreviewFailed(code); return true; }
+    }
+}
+
+internal sealed record PairedController(string Key, long Since, string Name)
+{
+    internal string ShortKey => Key[..Math.Min(12, Key.Length)];
+    internal string Selection => Key + ":" + Since;
+    internal static PairedController[] Read(JsonElement host)
+    {
+        if (host.ValueKind != JsonValueKind.Object || !host.TryGetProperty("pairingsAvailable", out var available) || available.ValueKind != JsonValueKind.True || !host.TryGetProperty("pairedControllers", out var list) || list.ValueKind != JsonValueKind.Array) return [];
+        return list.EnumerateArray().Select(value =>
+        {
+            string? key = value.TryGetProperty("key", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
+            if (key is not { Length: 64 } || !key.All(Uri.IsHexDigit) || !value.TryGetProperty("since", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetInt64(out long since)) return null;
+            string name = value.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : "未命名控制端";
+            return new PairedController(key.ToLowerInvariant(), since, name);
+        }).Where(value => value is not null).Cast<PairedController>().Reverse().ToArray();
+    }
+    internal bool IsCurrent(JsonElement host) => Read(host).Any(p => p.Key == Key && p.Since == Since);
+}

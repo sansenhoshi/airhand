@@ -15,6 +15,7 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.TerminalSession
 import app.airhand.android.core.CrashLog
 import app.airhand.android.core.Native
+import app.airhand.android.core.NetworkInterfaces
 import app.airhand.android.core.Updater
 import app.airhand.android.data.DeviceStore
 import app.airhand.android.data.GameStore
@@ -68,6 +69,7 @@ class AirhandApp : Application() {
         CrashLog.install(this)
         instance = this
         Native.init(if (BuildConfig.DEBUG) "debug,quinn=info,rustls=info" else "info,quinn=warn")
+        NetworkInterfaces.install(this)
         settings = SettingsStore(this)
         devices = DeviceStore(this)
         hostCodes = HostCodeStore(this)
@@ -90,6 +92,7 @@ class AirhandApp : Application() {
      */
     fun startSession(code: String, viewOnly: Boolean, pairing: String? = null): RemoteSession {
         android.util.Log.i("airhand", "connecting to $code${if (viewOnly) " (view only)" else ""}")
+        NetworkInterfaces.refreshAsync()
         _session.value?.close()
         val saved = devices.get(code)
         val s = RemoteSession(this, code, saved?.resume, viewOnly, saved?.hostKey, pairing)
@@ -109,6 +112,7 @@ class AirhandApp : Application() {
      */
     fun startTerminal(code: String, pairing: String? = null): TerminalSession {
         android.util.Log.i("airhand", "opening a terminal on $code")
+        NetworkInterfaces.refreshAsync()
         _terminal.value?.close()
         val s = TerminalSession(this, code, pairing)
         _terminal.value = s

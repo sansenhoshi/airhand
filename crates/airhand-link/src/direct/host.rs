@@ -8,7 +8,7 @@
 //!   按 [`Selector`] 换路；断了过一会儿再来一轮。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::select::{PROBE_EVERY, Selector, Switch};
+use super::diagnostics::{self, Event, Trace};
 use super::tls::{self, Cert, client_config};
 use super::{Punch, Via, candidates, usable};
 use crate::clock::now_us;
@@ -36,9 +37,8 @@ const MAX_ARRIVING: usize = 8;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 收到控制端的回答之后最多等它连过来这么久；连过来的连接最多等它的回答这么久（回答和连接谁先到都可能）
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// 打洞包每隔这么久发一轮，发这么多轮（之后控制端还在重发 QUIC 的握手包，NAT 上的映射也还在）
-const PUNCH_EVERY: Duration = Duration::from_millis(100);
-const PUNCHES: usize = 30;
+/// 前几轮快速遍历双向首发时序和备用/临时端口，满 30 轮打洞（3.0 秒）后留 0.5 秒握手余量即可进入下一组合
+const INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(3500);
 /// 直连断了之后过这么久再来一轮
 const RETRY_AFTER_LOSS: Duration = Duration::from_secs(2);
 /// 打不通时退避，之后保持最长间隔重试，网络恢复后还能切回直连。
@@ -56,11 +56,12 @@ struct HubState {
 pub struct DirectHub {
     endpoint: Endpoint,
     punch: Punch,
-    relay: Connection,
+    pub(crate) reverse: Arc<super::reverse::ReverseHub>,
     cert: Cert,
     state: Mutex<HubState>,
     /// 有会话开始等控制端了
     expected: Notify,
+    peers: crate::net::PeerOrderCache,
 }
 
 /// 交给每个会话的直连（[`crate::host::Incoming::direct`]）
@@ -69,6 +70,71 @@ pub struct HostLink {
     pub hub: Arc<DirectHub>,
     /// 服务器看到的本机地址（`ServerMsg::Incoming::observed`）
     pub observed: SocketAddr,
+    role: Option<std::sync::Weak<crate::net::SharedEndpoint>>,
+    cfg: Option<Arc<crate::net::LinkConfig>>,
+    peer_ip: Option<IpAddr>,
+}
+
+impl HostLink {
+    pub fn dedicated(hub: Arc<DirectHub>, observed: SocketAddr) -> Self {
+        Self {
+            hub,
+            observed,
+            role: None,
+            cfg: None,
+            peer_ip: None,
+        }
+    }
+
+    pub(crate) fn from_role(role: &Arc<crate::net::SharedEndpoint>, observed: SocketAddr) -> Self {
+        role.observe(observed);
+        Self {
+            hub: role.hub.clone(),
+            observed,
+            role: Some(Arc::downgrade(role)),
+            cfg: None,
+            peer_ip: None,
+        }
+    }
+
+    pub fn with_config(mut self, cfg: Arc<crate::net::LinkConfig>) -> Self {
+        self.cfg = Some(cfg);
+        self
+    }
+
+    pub fn with_peer_ip(mut self, peer_ip: IpAddr) -> Self {
+        self.peer_ip = Some(peer_ip);
+        self
+    }
+
+    fn prefers_host_first(&self) -> bool {
+        let Some(ip) = self.peer_ip else {
+            return false;
+        };
+        if let Some(ports) = self.cfg.as_ref().and_then(|c| c.shared_ports.as_ref()) {
+            return ports.prefers_host_first(ip);
+        }
+        self.hub.peers.prefers_host_first(ip)
+    }
+
+    fn record_host_first(&self, host_first: bool) {
+        let Some(ip) = self.peer_ip else {
+            return;
+        };
+        if let Some(ports) = self.cfg.as_ref().and_then(|c| c.shared_ports.as_ref()) {
+            ports.record_host_first(ip, host_first);
+        }
+        self.hub.peers.record(ip, host_first);
+    }
+}
+
+impl crate::net::Signal {
+    /// Bind this authenticated incoming grant to its role's current endpoint.
+    pub fn host_link(&self, observed: SocketAddr) -> Option<HostLink> {
+        let cfg = self.link_config().clone();
+        self.shared_endpoint()
+            .map(|role| HostLink::from_role(&role, observed).with_config(cfg))
+    }
 }
 
 /// 一个会话在发候选地址（[`DirectHub::offering`]），丢掉时不再算
@@ -95,17 +161,22 @@ impl DirectHub {
     pub fn start(
         endpoint: &Endpoint,
         punch: &Punch,
-        relay: &Connection,
+        _relay: &Connection,
     ) -> Result<(Arc<Self>, OwnedTask<()>)> {
+        Self::listen(endpoint, punch)
+    }
+
+    pub(crate) fn listen(endpoint: &Endpoint, punch: &Punch) -> Result<(Arc<Self>, OwnedTask<()>)> {
         let cert = Cert::generate()?;
         endpoint.set_server_config(Some(tls::server_config(&cert)?));
         let hub = Arc::new(Self {
             endpoint: endpoint.clone(),
             punch: punch.clone(),
-            relay: relay.clone(),
+            reverse: super::reverse::ReverseHub::new(cert.fingerprint),
             cert,
             state: Mutex::default(),
             expected: Notify::new(),
+            peers: Default::default(),
         });
         let task = OwnedTask(tokio::spawn(hub.clone().accept()));
         Ok((hub, task))
@@ -126,7 +197,7 @@ impl DirectHub {
     async fn accept(self: Arc<Self>) {
         let arriving = Arc::new(Semaphore::new(MAX_ARRIVING));
         while let Some(incoming) = self.endpoint.accept().await {
-            let wanted = self.state.lock().unwrap().offering > 0;
+            let wanted = self.state.lock().unwrap().offering > 0 || self.reverse.listening();
             let permit = arriving.clone().try_acquire_owned();
             let (true, Ok(permit)) = (wanted, permit) else {
                 incoming.refuse();
@@ -149,6 +220,14 @@ impl DirectHub {
     async fn arrive(&self, incoming: quinn::Incoming) -> Result<()> {
         let conn = incoming.accept()?.await?;
         let fp = tls::peer_fingerprint(&conn).context("no client certificate")?;
+        // Reverse dials present the remote host certificate; forward dials
+        // present a fresh per-session controller certificate. Never dispatch
+        // on an address or an unauthenticated stream header.
+        if self.reverse.expects_peer(&fp) {
+            Trace::new("shared-listener", 0, 0).stage("incoming-reverse-quic");
+            return self.reverse.bind_incoming(conn, fp).await;
+        }
+        anyhow::ensure!(self.state.lock().unwrap().offering > 0, "no host session is offering");
         loop {
             let expected = self.expected.notified();
             let to = self.state.lock().unwrap().expecting.get(&fp).cloned();
@@ -186,9 +265,12 @@ pub(crate) struct Session {
 
 /// 会话的直连任务（见模块说明）。会话结束时被丢掉
 pub(crate) async fn run(mut s: Session) {
+    Trace::new("host", s.session_id, 0).emit(|| Event::Waiting);
     s.started.notified().await;
     let mut round = 0;
     let mut failures = 0;
+    let mut reports = diagnostics::RoundReports::default();
+    let mut prefer_host_first = s.link.prefers_host_first();
     loop {
         // 强制中转时暂停建链；控制中心关闭开关后，马上发新一轮候选地址。
         if s.answers
@@ -199,39 +281,92 @@ pub(crate) async fn run(mut s: Session) {
             return;
         }
         round += 1;
-        let hub = s.link.hub.clone();
-        let ours = candidates(&hub.endpoint, &hub.relay, s.link.observed, round).await;
+        if (round - 1) % super::EXPLORATION_ROUNDS == 0 {
+            prefer_host_first = s.link.prefers_host_first();
+        }
+        let plan = super::host_plan(round, prefer_host_first);
+        let role = s.link.role.as_ref().and_then(|r| r.upgrade());
+        let (alternate, mut ephemeral) = match plan.host_socket {
+            super::SlotSocket::Primary => (None, None),
+            super::SlotSocket::AlternateOrEphemeral => {
+                if let Some(alt) = super::available_alternate(role.as_deref()) {
+                    (Some(alt), None)
+                } else if let Some(cfg) = s.link.cfg.as_deref() {
+                    (None, super::HostEphemeral::open(cfg).await)
+                } else {
+                    (None, None)
+                }
+            }
+            super::SlotSocket::FreshEphemeral => {
+                let eph = match s.link.cfg.as_deref() {
+                    Some(cfg) => super::HostEphemeral::open(cfg).await,
+                    None => None,
+                };
+                if eph.is_some() {
+                    (None, eph)
+                } else {
+                    (super::available_alternate(role.as_deref()), None)
+                }
+            }
+        };
+        let (hub, ours, endpoint_stage) = if let Some(eph) = &ephemeral {
+            let addrs = candidates(&eph.hub.endpoint, &eph.probe.relay, eph.probe.observed, round).await;
+            (eph.hub.clone(), addrs, "endpoint-ephemeral")
+        } else if let Some(alt) = &alternate {
+            let addrs = candidates(&alt.socket.hub.endpoint, &alt.relay, alt.observed, round).await;
+            (alt.socket.hub.clone(), addrs, "endpoint-alternate")
+        } else {
+            let addrs = candidates(&s.link.hub.endpoint, s.paths.relay(), s.link.observed, round).await;
+            (s.link.hub.clone(), addrs, "endpoint-primary")
+        };
+        let trace = Trace::new("host", s.session_id, round);
+        trace.stage(endpoint_stage);
+        trace.emit(|| Event::Offer { candidates: diagnostics::candidates(&ours) });
         debug!(
             session_id = s.session_id,
             round,
+            host_first = plan.host_first,
             ?ours,
             "offering a direct path"
         );
         // 先开始接受再发：控制端一收到就会连过来
         let offering = hub.offering();
+        let mut observation = hub.punch.observe(trace);
+        let (punch_reports, expected) = reports.begin(round, true);
         let offer = DirectOffer {
             round,
             addrs: ours,
             cert: hub.cert.fingerprint,
             force_relay: false,
             reverse_cert: Some(hub.cert.fingerprint.to_vec()),
+            punch_cookie: Some(observation.cookie()),
+            punch_reports,
+            host_first: plan.host_first,
+            host_ready: false,
         };
         if s.out.send(&HostMsg::Direct(offer)).is_err() {
             return;
         }
-        let conn = establish(&mut s, round).await;
+        let conn = establish(&mut s, round, plan.host_first, &hub, &mut observation, &reports, expected).await;
+        drop(observation);
         drop(offering);
+        if let Some(eph) = &mut ephemeral {
+            eph.probe.close_relay();
+        }
         let used = match conn {
             Some((conn, first)) => {
+                s.link.record_host_first(plan.host_first);
                 info!(
                     session_id = s.session_id,
                     peer = %conn.remote_address(),
                     "direct path established"
                 );
-                serve(&mut s, conn, first).await
+                trace.stage("direct-selected");
+                serve(&mut s, conn, first, trace).await
             }
             None => false,
         };
+        drop(ephemeral);
         if s.answers.borrow().as_ref().is_some_and(|a| a.force_relay) {
             continue;
         }
@@ -241,8 +376,18 @@ pub(crate) async fn run(mut s: Session) {
             continue;
         }
         // 没连上，或者连上了却用不了：都算没打通，间隔越来越长（不能每轮都当成"通过又断了"，那样会一直重来）
-        let wait = RETRY_AFTER_FAILURE[failures];
-        failures = (failures + 1).min(RETRY_AFTER_FAILURE.len() - 1);
+        // 遍历完整一轮双向首发时序和备用/临时端口之后再退避。
+        let cycle_len = if s.link.cfg.is_some() || role.is_some() {
+            super::EXPLORATION_ROUNDS
+        } else {
+            2
+        };
+        let try_next_pair = round % cycle_len != 0;
+        let wait = if try_next_pair { Duration::ZERO } else { RETRY_AFTER_FAILURE[failures] };
+        trace.emit(|| Event::Retry { seconds: wait.as_secs() });
+        if !try_next_pair {
+            failures = (failures + 1).min(RETRY_AFTER_FAILURE.len() - 1);
+        }
         debug!(
             session_id = s.session_id,
             round, "no direct path this round"
@@ -255,15 +400,28 @@ pub(crate) async fn run(mut s: Session) {
 }
 
 /// 等控制端回答这一轮、打洞、等它连过来。返回它用的那条连接和它在上面开的第一条流（见 [`chosen`]）
-async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStream)> {
+async fn establish(
+    s: &mut Session,
+    round: u32,
+    host_first: bool,
+    hub: &Arc<DirectHub>,
+    observation: &mut super::socket::PunchObservation,
+    reports: &diagnostics::RoundReports,
+    expected: Option<u32>,
+) -> Option<(Connection, RecvStream)> {
+    let trace = Trace::new("host", s.session_id, round);
     let answer = tokio::time::timeout(ANSWER_TIMEOUT, async {
         loop {
             let answer = s.answers.borrow_and_update().clone();
             if let Some(a) = answer {
+                if a.round == round && !a.host_ready {
+                    trace.peer_punch(expected, a.punch_reports);
+                }
                 if a.force_relay {
+                    trace.stage("forced-relay");
                     return None;
                 }
-                if a.round == round {
+                if a.round == round && !a.host_ready {
                     return Some(a);
                 }
             }
@@ -271,32 +429,64 @@ async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStrea
         }
     })
     .await
-    .ok()
+    .inspect_err(|_| trace.stage("answer-timeout")).ok()
     .flatten()?;
-    let hub = s.link.hub.clone();
+    observation.share_counts(round, reports.slot_for(answer.punch_reports));
     let (mut arrived, _expecting) = hub.expect(answer.cert);
     let addrs = usable(&answer.addrs, &hub.endpoint);
-    debug!(session_id = s.session_id, ?addrs, "punching");
-    // 往控制端的地址发打洞包（打开本端 NAT 上的映射，控制端的握手包才进得来），同时等它连过来
-    let punch = async {
-        for _ in 0..PUNCHES {
-            for a in &addrs {
-                hub.punch.send(*a);
-            }
-            tokio::time::sleep(PUNCH_EVERY).await;
-        }
-        std::future::pending::<()>().await;
+    if answer.punch_cookie.is_some() { observation.negotiated(&addrs); }
+    let mut observed_sources = observation.take_sources();
+    let host_leads = host_first && answer.host_first;
+    trace.emit(|| Event::Stage {
+        outcome: if host_leads {
+            "answer-host-first"
+        } else if answer.reverse_cert.as_ref().is_some_and(|c| c.len() == 32) {
+            "answer-reverse-enabled"
+        } else {
+            "answer-forward-only"
+        },
+    });
+    trace.stage("punch-start");
+    debug!(session_id = s.session_id, host_leads, ?addrs, "punching");
+    if host_leads {
+        // 先把本端第一轮打洞包同步发出去，在本地 NAT 建立出站映射，再通知控制端放行出站包。
+        observation.prime(&addrs, answer.punch_cookie);
+    }
+    let round_timeout = if round <= super::EXPLORATION_ROUNDS {
+        INITIAL_CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
     };
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
+    let out = s.out.clone();
+    let cert_fp = hub.cert.fingerprint;
+    // 往控制端的地址发打洞包（打开本端 NAT 上的映射，控制端的握手包才进得来），同时等它连过来
+    tokio::time::timeout(round_timeout, async {
         tokio::select! {
-            () = punch => None,
-            c = chosen(&mut arrived) => c,
-            Some(c) = reverse_connect(&hub, &answer, &addrs, s.session_id) => Some(c),
+            () = observation.burst(&addrs, answer.punch_cookie) => None,
+            () = async {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let ready = DirectOffer {
+                    round,
+                    addrs: Vec::new(),
+                    cert: cert_fp,
+                    force_relay: false,
+                    reverse_cert: None,
+                    punch_cookie: None,
+                    punch_reports: None,
+                    host_first: true,
+                    host_ready: true,
+                };
+                let _ = out.send(&HostMsg::Direct(ready));
+                trace.stage("host-first-ready-sent");
+                std::future::pending::<()>().await
+            }, if host_leads => unreachable!(),
+            c = chosen(&mut arrived) => { if c.is_some() {trace.stage("forward-selected");} c },
+            Some(c) = reverse_connect(hub, &answer, &addrs, &mut observed_sources, s.session_id) => Some(c),
             _ = s.answers.wait_for(|a| a.as_ref().is_some_and(|a| a.force_relay)) => None,
         }
     })
     .await
-    .ok()
+    .inspect_err(|_| trace.stage("round-timeout")).ok()
     .flatten()
 }
 
@@ -306,29 +496,19 @@ async fn reverse_connect(
     hub: &DirectHub,
     answer: &DirectOffer,
     addrs: &[SocketAddr],
+    observed: &mut mpsc::Receiver<SocketAddr>,
     session_id: u64,
 ) -> Option<(Connection, RecvStream)> {
     let fingerprint: [u8; 32] = answer.reverse_cert.as_ref()?.as_slice().try_into().ok()?;
-    let config = client_config(&hub.cert, fingerprint).ok()?;
-    let mut attempts = JoinSet::new();
-    for &addr in addrs {
-        let endpoint = hub.endpoint.clone();
-        let config = config.clone();
-        attempts.spawn(async move {
-            let conn = endpoint
-                .connect_with(config, addr, tls::SERVER_NAME)?
-                .await?;
-            super::reverse::bind(&conn, session_id).await?;
-            let first = conn.accept_uni().await?;
-            anyhow::Ok((conn, first))
-        });
-    }
-    while let Some(done) = attempts.join_next().await {
-        if let Ok(Ok(chosen)) = done {
-            return Some(chosen);
-        }
-    }
-    None
+    let trace = Trace::new("host", session_id, answer.round);
+    let config = client_config(&hub.cert, fingerprint).inspect_err(|_| trace.stage("reverse-tls-setup-failed")).ok()?;
+    super::dial::race(&hub.endpoint, config, addrs, observed, trace, move |index, addr, conn| async move {
+        super::reverse::bind(&conn, session_id).await.inspect_err(|_| trace.dial(index, addr, "binding-failed"))?;
+        trace.dial(index, addr, "binding-sent");
+        let first = conn.accept_uni().await.inspect_err(|_| trace.dial(index, addr, "control-lane-not-received"))?;
+        trace.dial(index, addr, "reverse-selected");
+        Ok((conn, first))
+    }).await.ok()
 }
 
 /// 控制端连过来的直连里它用的那一条，和它在上面开的第一条流。
@@ -360,7 +540,7 @@ async fn chosen(arrived: &mut mpsc::Receiver<Connection>) -> Option<(Connection,
 
 /// 直连通着的时候：两条路上探测，按 [`Selector`] 换路，直到直连断了。`first`：控制端在它上面开的第一条流。
 /// 本端的通道开不了（直连没用上）时返回 false
-async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
+async fn serve(s: &mut Session, conn: Connection, first: RecvStream, trace: Trace) -> bool {
     let mut tasks = JoinSet::new();
     tasks.spawn(accept_direct(
         conn.clone(),
@@ -371,17 +551,22 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
     match open_lane(&conn, s.session_id, SessionLane::Control).await {
         Ok(send) => {
             tasks.spawn(s.paths.attach(conn.clone(), send));
+            trace.stage("direct-attached");
         }
         Err(e) => {
             warn!(
                 session_id = s.session_id,
                 "can't open the direct lanes: {e:#}"
             );
+            trace.stage("control-lane-failed");
             conn.close(0u32.into(), b"lanes");
             return false;
         }
     }
     let mut sel = Selector::default();
+    let mut relay_echoes = 0u32;
+    let mut direct_echoes = 0u32;
+    let mut next_report = Instant::now() + Duration::from_secs(5);
     // 往这条直连上写画面失败了（之前报告的都是别的直连的）
     let mut broken = s.paths.broken();
     let mut tick = tokio::time::interval(PROBE_EVERY);
@@ -393,10 +578,17 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
                 let probe = HostDatagram::Probe { t: now_us() };
                 s.datagrams.send_on(Via::Relay, &probe);
                 s.datagrams.send_on(Via::Direct, &probe);
+                if Instant::now() >= next_report {
+                    trace.emit(|| Event::Probes { relay_echoes, direct_echoes, direct: sel.media() == Via::Direct });
+                    relay_echoes = 0;
+                    direct_echoes = 0;
+                    next_report = Instant::now() + Duration::from_secs(10);
+                }
                 sel.decide(Instant::now())
             }
             e = s.echoes.recv() => {
                 let Some((via, t)) = e else { break };
+                match via { Via::Relay => relay_echoes += 1, Via::Direct => direct_echoes += 1 }
                 let rtt = now_us().saturating_sub(t) as f64 / 1000.0;
                 sel.sample(via, rtt, Instant::now());
                 None
@@ -419,6 +611,7 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
             }
         };
         if let Some(sw) = switch {
+            trace.emit(|| Event::Path { direct: sw.to == Via::Direct, reason: if sw.lost { "direct-unhealthy" } else { "healthy-direct" } });
             info!(
                 session_id = s.session_id,
                 to = ?sw.to,
@@ -431,6 +624,7 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
         }
     }
     if sel.media() == Via::Direct {
+        trace.emit(|| Event::Path { direct: false, reason: "direct-detached" });
         apply(
             s,
             Switch {
@@ -440,6 +634,7 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
         );
     }
     s.paths.detach();
+    trace.stage("direct-detached");
     conn.close(0u32.into(), b"closed");
     true
 }

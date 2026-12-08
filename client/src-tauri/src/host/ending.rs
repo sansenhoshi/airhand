@@ -250,6 +250,7 @@ fn run(action: Action) {
         Action::End => spawn(|| {
             info!("the remote control ended");
             lock();
+            super::display_config::restore_all();
             virtual_display::release_privacy();
         }),
     }
@@ -297,6 +298,7 @@ pub fn shutdown() {
         info!("stopping with a remote control going on");
         lock();
     }
+    super::display_config::restore_all();
 }
 
 #[cfg(windows)]

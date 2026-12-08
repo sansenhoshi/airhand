@@ -554,6 +554,8 @@ pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription
 
 /// 连续打开失败这么多次（每次间隔 250 ms）才算采集失败
 const REPORT_AFTER: u32 = 4;
+/// 打开成功但连续抓帧失败这么多次（每次间隔 50 ms，约 1 秒）同样上报采集失败
+const REPORT_NEXT_AFTER: u32 = 20;
 
 fn capture_loop(shared: Arc<CaptureShared>) {
     let (index, max_short, system_cursor) = shared.key;
@@ -570,6 +572,7 @@ fn capture_loop(shared: Arc<CaptureShared>) {
     let mut pool = FramePool::default();
     let mut cap: Option<Box<dyn Capturer>> = None;
     let mut failures = 0u32;
+    let mut next_failures = 0u32;
     let mut fps = shared.max_fps();
     let mut pacer = Pacer::new(fps);
     while !shared.stop.load(Ordering::Acquire) {
@@ -617,6 +620,10 @@ fn capture_loop(shared: Arc<CaptureShared>) {
         }
         match c.next(Duration::from_millis(100), &mut pool, draw) {
             Ok(u) => {
+                if next_failures > 0 {
+                    next_failures = 0;
+                    shared.slot.set_error(None);
+                }
                 // 只有光标动了（带光标的画面）也算一帧：鼠标一动就是每秒几百次更新，也要按帧率来
                 if let Some(f) = u.frame.as_ref().or(u.drawn.as_ref()) {
                     pacer.done(f.captured);
@@ -632,7 +639,16 @@ fn capture_loop(shared: Arc<CaptureShared>) {
             }
             Err(e) => {
                 // 常见于：分辨率变化、UAC/锁屏导致的桌面切换、显卡驱动重置
-                info!(screen = index, "capture interrupted, reopening: {e:#}");
+                next_failures += 1;
+                if next_failures == 1 || next_failures.is_multiple_of(20) {
+                    info!(screen = index, next_failures, "capture interrupted, reopening: {e:#}");
+                }
+                let permission = super::missing_permission(&e);
+                if permission || next_failures >= REPORT_NEXT_AFTER {
+                    shared
+                        .slot
+                        .set_error((!permission).then(|| wire_detail(&e)));
+                }
                 cap = None;
                 // 池里的纹理属于旧的设备，重新打开之后用不上了（会话还拿着的帧不受影响）
                 pool = FramePool::default();
@@ -693,6 +709,7 @@ fn open(_index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<
 
 /// Fresh one-shot source on its own thread; never reuse a frame from an earlier
 /// secure desktop and never change a pooled worker's Win32 desktop attachment.
+#[allow(dead_code)]
 pub(super) fn preview_frame() -> Result<Arc<Frame>> {
     std::thread::Builder::new()
         .name("airhand-preview".into())
@@ -726,8 +743,8 @@ pub(super) fn preview_frame() -> Result<Arc<Frame>> {
         .map_err(|_| anyhow!("preview capture thread stopped"))?
 }
 
-/// 列出所有显示器。
-pub fn displays() -> Vec<DisplayInfo> {
+/// 列出所有显示器（不含型号、可选分辨率与缩放扩展信息）。
+pub(crate) fn raw_displays() -> Vec<DisplayInfo> {
     #[cfg(windows)]
     {
         super::dpi_aware(|| dxgi::displays().unwrap_or_default())
@@ -747,6 +764,13 @@ pub fn displays() -> Vec<DisplayInfo> {
     {
         Vec::new()
     }
+}
+
+/// 列出所有显示器（含型号、可用分辨率、原始分辨率与系统缩放）。
+pub fn displays() -> Vec<DisplayInfo> {
+    let mut list = raw_displays();
+    super::display_config::enrich(&mut list);
+    list
 }
 
 /// 被控端运行环境需要让控制端知道的情况（例如 Linux 的 Wayland 桌面只能采集 X11 程序）。

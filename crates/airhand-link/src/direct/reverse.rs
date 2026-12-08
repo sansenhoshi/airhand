@@ -15,6 +15,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tracing::debug;
 
 use super::tls::{self, Cert};
+use super::diagnostics::{self, Trace};
 use crate::lanes::open_lane;
 use crate::tasks::OwnedTask;
 
@@ -37,13 +38,22 @@ impl Drop for Registration {
 }
 
 impl ReverseHub {
+    pub(super) fn new(cert: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self { cert, expected: Mutex::default() })
+    }
+
+    pub(super) fn expects_peer(&self, peer: &[u8; 32]) -> bool {
+        self.expected.lock().unwrap().keys().any(|(fp, _)| fp == peer)
+    }
+
+    pub(super) fn listening(&self) -> bool {
+        !self.expected.lock().unwrap().is_empty()
+    }
+
     pub fn start(endpoint: &Endpoint) -> Result<(Arc<Self>, OwnedTask<()>)> {
         let cert = Cert::generate()?;
         endpoint.set_server_config(Some(tls::server_config(&cert)?));
-        let hub = Arc::new(Self {
-            cert: cert.fingerprint,
-            expected: Mutex::default(),
-        });
+        let hub = Self::new(cert.fingerprint);
         let task = OwnedTask(tokio::spawn(hub.clone().accept(endpoint.clone())));
         Ok((hub, task))
     }
@@ -80,10 +90,19 @@ impl ReverseHub {
                     let hub = self.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
+                        let listener = Trace::new("controller-listener", 0, 0);
+                        listener.stage("incoming-quic");
                         match tokio::time::timeout(Duration::from_secs(8), hub.arrive(incoming)).await {
                             Ok(Ok(())) => {},
-                            Ok(Err(e)) => debug!("refused a reverse direct connection: {e:#}"),
-                            Err(_) => debug!("a reverse direct connection timed out"),
+                            Ok(Err(e)) => {
+                                listener.stage(e.downcast_ref::<quinn::ConnectionError>()
+                                    .map(diagnostics::failure).unwrap_or("reverse-rejected"));
+                                debug!("refused a reverse direct connection: {e:#}");
+                            },
+                            Err(_) => {
+                                listener.stage("handshake-or-binding-timeout");
+                                debug!("a reverse direct connection timed out");
+                            },
                         }
                     });
                 }
@@ -95,6 +114,10 @@ impl ReverseHub {
     async fn arrive(&self, incoming: quinn::Incoming) -> Result<()> {
         let conn = incoming.accept()?.await?;
         let peer = tls::peer_fingerprint(&conn).context("no peer certificate")?;
+        self.bind_incoming(conn, peer).await
+    }
+
+    pub(super) async fn bind_incoming(&self, conn: Connection, peer: [u8; 32]) -> Result<()> {
         ensure!(
             self.expected
                 .lock()
@@ -119,6 +142,7 @@ impl ReverseHub {
             .get(&(peer, header.session_id))
             .cloned()
             .context("no authorized session for this connection")?;
+        Trace::new("controller", header.session_id, 0).stage("reverse-binding-verified");
         to.try_send(conn)
             .map_err(|_| anyhow::anyhow!("the session no longer needs this connection"))
     }

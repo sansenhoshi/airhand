@@ -3,7 +3,7 @@
 #include "../src-tauri/src/native/viewer.cpp"
 #include <cmath>
 
-static int run() {
+static int run(bool composition) {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx");
     check(MFStartup(MF_VERSION), "MFStartup");
     HWND window = CreateWindowExW(0, L"STATIC", L"Airhand color regression",
@@ -11,7 +11,7 @@ static int run() {
     if (!window) return 2;
     int failures = 0;
     {
-        Graphics graphics; graphics.initialize(window);
+        Graphics graphics; graphics.initialize(window, composition);
         constexpr UINT size = 256, block = 64;
         const std::array<std::array<int, 3>, 16> colors{{
             {0, 0, 0}, {8, 8, 8}, {32, 32, 32}, {64, 64, 64},
@@ -43,6 +43,7 @@ static int run() {
         uint64_t creations = 0;
         for (UINT targetSize : {256u, 384u, 192u, 256u}) {
             SetWindowPos(window, nullptr, 0, 0, targetSize, targetSize, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            graphics.surfaceWidth = targetSize; graphics.surfaceHeight = targetSize;
             graphics.present(texture.Get(), 0, size, size, false);
             graphics.present(texture.Get(), 0, size, size, false);
             if (graphics.processorCreations != ++creations) ++failures;
@@ -89,8 +90,8 @@ static int run() {
     return failures ? 1 : 0;
 }
 
-int main() {
-    try { return run(); }
+int main(int argc, char** argv) {
+    try { return run(argc == 2 && std::string(argv[1]) == "--composition"); }
     catch (const Failure& error) { std::fprintf(stderr, "%s: HRESULT=0x%08lx\n", error.what(), error.hr); }
     catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); }
     return 2;

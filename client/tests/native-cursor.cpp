@@ -68,8 +68,9 @@ static void exercise(Viewer& viewer, const char* pattern, float scale) {
             UINT count = 0; for (UINT x = 0; x < w; ++x) count += canvas.white(x, row);
             expect(count > w/2, "I-beam cap survives", scale);
         }
-        UINT count = 0; for (UINT y = 2; y+2 < h; ++y) count += canvas.white(15*w/32, y);
-        expect(count >= h-4, "I-beam stem survives", scale);
+        UINT margin = std::max(2u, UINT(std::ceil(scale)));
+        UINT count = 0; for (UINT y = margin; y+margin < h; ++y) count += canvas.white(15*w/32, y);
+        expect(count >= h-2*margin, "I-beam stem survives", scale);
     } else if (std::string(pattern) == "edge") {
         UINT count = 0; for (UINT y = 0; y < h; ++y) count += canvas.white(w-1, y);
         expect(count == h, "right edge is not discarded", scale);
@@ -138,7 +139,7 @@ int main() {
         exerciseAlpha(viewer, {255, 255, 255, 128});
         exerciseAlpha(viewer, {180, 90, 30, 128});
         exerciseAlpha(viewer, {180, 90, 30, 64});
-        for (float scale : {1.0f, 0.5f, 0.35f, 0.73f, 1.5f, 2.0f}) {
+        for (float scale : {1.0f, 0.5f, 0.35f, 0.73f, 1.5f, 2.0f, 3.0f}) {
             for (const char* pattern : {"ibeam", "edge", "corner", "transparent"}) {
                 std::printf("pattern=%s\n", pattern); exercise(viewer, pattern, scale);
             }

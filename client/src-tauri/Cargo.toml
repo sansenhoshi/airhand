@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -14,6 +14,8 @@ name = "airhand_lib"
 crate-type = ["rlib"]
 
 [features]
+# Framework-neutral facade for the separate WinUI host; legacy UI stays the default.
+winui-host = []
 # Opt-in tests that launch the real WebView2 console on an interactive desktop.
 native-gui-tests = []
 # Read-only portable clipboard investigation tool; not enabled in the installer.

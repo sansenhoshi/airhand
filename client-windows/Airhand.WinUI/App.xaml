@@ -1,0 +1,108 @@
+<Application x:Class="Airhand.WinUI.App"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+ <Application.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries>
+  <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+ </ResourceDictionary.MergedDictionaries>
+ <ResourceDictionary.ThemeDictionaries>
+  <ResourceDictionary x:Key="Light">
+   <LinearGradientBrush x:Key="SnapshotCaptionBrush" StartPoint="0,0" EndPoint="0,1">
+    <GradientStop Offset="0" Color="#00000000"/><GradientStop Offset="0.65" Color="#B0000000"/><GradientStop Offset="1" Color="#DE000000"/>
+   </LinearGradientBrush>
+   <SolidColorBrush x:Key="SnapshotCaptionForeground" Color="White"/>
+   <SolidColorBrush x:Key="SessionTabStripBrush" Color="#E6E6E6"/>
+   <SolidColorBrush x:Key="ConsoleShellBrush" Color="#EFF4F7"/>
+   <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="#F8FAFC"/>
+  </ResourceDictionary>
+  <ResourceDictionary x:Key="Default">
+   <LinearGradientBrush x:Key="SnapshotCaptionBrush" StartPoint="0,0" EndPoint="0,1">
+    <GradientStop Offset="0" Color="#00000000"/><GradientStop Offset="0.65" Color="#B0000000"/><GradientStop Offset="1" Color="#DE000000"/>
+   </LinearGradientBrush>
+   <SolidColorBrush x:Key="SnapshotCaptionForeground" Color="White"/>
+   <SolidColorBrush x:Key="SessionTabStripBrush" Color="#171717"/>
+   <SolidColorBrush x:Key="ConsoleShellBrush" Color="#202427"/>
+   <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="#282D31"/>
+  </ResourceDictionary>
+  <ResourceDictionary x:Key="HighContrast">
+   <SolidColorBrush x:Key="SnapshotCaptionBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+   <SolidColorBrush x:Key="SnapshotCaptionForeground" Color="{ThemeResource SystemColorWindowTextColor}"/>
+   <SolidColorBrush x:Key="SessionTabStripBrush" Color="{ThemeResource SystemColorButtonFaceColor}"/>
+   <SolidColorBrush x:Key="ConsoleShellBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+   <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+  </ResourceDictionary>
+ </ResourceDictionary.ThemeDictionaries>
+ <!-- Equal-width display tabs can shrink to one icon before native overflow starts. -->
+ <x:Double x:Key="TabViewItemMinWidth">40</x:Double>
+ <ControlTemplate x:Key="DeviceGroupHeaderTemplate" TargetType="NavigationViewItemHeader">
+  <StackPanel Orientation="Horizontal" Height="40" Spacing="8" Margin="{ThemeResource NavigationViewItemInnerHeaderMargin}">
+   <BitmapIcon Width="16" Height="16" UriSource="ms-appx:///Assets/Icons/layers.png" ShowAsMonochrome="True" VerticalAlignment="Center" Foreground="{TemplateBinding Foreground}"/>
+   <TextBlock x:Name="DeviceGroupTitle" Text="{TemplateBinding Content}" Style="{StaticResource NavigationViewItemHeaderTextStyle}"
+              Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center" TextWrapping="NoWrap"/>
+  </StackPanel>
+ </ControlTemplate>
+ <Style x:Key="AirhandStreamNoticeStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/>
+  <Setter Property="BorderBrush" Value="{ThemeResource SurfaceStrokeColorDefaultBrush}"/>
+  <Setter Property="BorderThickness" Value="1"/>
+ </Style>
+ <Style x:Key="ConsoleShellStyle" TargetType="Grid">
+  <Setter Property="Background" Value="{ThemeResource ConsoleShellBrush}"/>
+ </Style>
+ <Style x:Key="ConsoleCardStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
+  <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
+  <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="8"/>
+ </Style>
+ <Style x:Key="SnapshotCaptionStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource SnapshotCaptionBrush}"/>
+ </Style>
+ <Style x:Key="SnapshotActionTextStyle" TargetType="TextBlock">
+  <Setter Property="Foreground" Value="{ThemeResource SnapshotCaptionForeground}"/><Setter Property="FontWeight" Value="SemiBold"/>
+ </Style>
+ <Style x:Key="ConsoleInsetStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+  <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/><Setter Property="BorderThickness" Value="1"/>
+ </Style>
+ <!-- The details panel owns its scrolling. Do not wrap it in a second
+      scrolling presenter, which could measure long lines at infinite width. -->
+ <Style x:Key="SessionDetailsPresenterStyle" TargetType="FlyoutPresenter">
+  <Setter Property="MinWidth" Value="0"/>
+  <Setter Property="MinHeight" Value="0"/>
+  <Setter Property="MaxWidth" Value="560"/>
+  <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/>
+  <Setter Property="Template">
+   <Setter.Value>
+    <ControlTemplate TargetType="FlyoutPresenter">
+     <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                       HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+    </ControlTemplate>
+   </Setter.Value>
+  </Setter>
+ </Style>
+ <Style x:Key="SessionControlMenuPresenterStyle" TargetType="MenuFlyoutPresenter" BasedOn="{StaticResource DefaultMenuFlyoutPresenterStyle}">
+  <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/>
+  <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/>
+ </Style>
+ <Style x:Key="SessionNoticeSurfaceStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/>
+  <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/><Setter Property="BorderThickness" Value="1"/>
+ </Style>
+ <Style x:Key="ConsoleDevicePageStyle" TargetType="ScrollViewer">
+  <Setter Property="Background" Value="{ThemeResource ConsoleDevicePageBrush}"/>
+ </Style>
+ <Style x:Key="SessionTitleStripStyle" TargetType="Grid">
+  <Setter Property="Background" Value="{ThemeResource SessionTabStripBrush}"/>
+ </Style>
+ <Style x:Key="SessionTextStyle" TargetType="TextBlock">
+  <Setter Property="FontSize" Value="13"/><Setter Property="VerticalAlignment" Value="Center"/>
+  <Setter Property="TextWrapping" Value="NoWrap"/><Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/>
+ </Style>
+ <Style x:Key="SessionSecondaryTextStyle" TargetType="TextBlock" BasedOn="{StaticResource SessionTextStyle}">
+  <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+ </Style>
+ <Style x:Key="SessionLinkBadgeStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+  <Setter Property="CornerRadius" Value="5"/><Setter Property="Padding" Value="8,5"/><Setter Property="VerticalAlignment" Value="Center"/>
+ </Style>
+ </ResourceDictionary></Application.Resources>
+</Application>

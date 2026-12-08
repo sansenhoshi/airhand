@@ -3,11 +3,14 @@
 //! 注入在一个专用线程上进行：`SendInput` 只对调用线程所在的桌面有效，这个线程每次注入前都切到当前的输入桌面
 //!（UAC 确认框、锁屏所在的安全桌面也一样，见 [`crate::host::desktop`]）。所有会话共用这个线程，事件按顺序注入。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
@@ -26,11 +29,24 @@ use super::keymap::{self, Key};
 /// （见 `host::virtual_display` 的 `block`）。别的程序也能注入输入（屏幕键盘、按键精灵），只看"是不是注入的"不够
 pub(crate) const INJECTED: usize = 0x4169_7248; // "AirH"
 
-#[derive(Default)]
+static NEXT_INJECTOR_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct WinInjector {
+    id: u64,
     keys: HashSet<Key>,
     buttons: HashSet<MouseButton>,
     batch: Vec<INPUT>,
+}
+
+impl Default for WinInjector {
+    fn default() -> Self {
+        Self {
+            id: NEXT_INJECTOR_ID.fetch_add(1, Ordering::Relaxed),
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            batch: Vec::new(),
+        }
+    }
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -209,20 +225,290 @@ impl WinInjector {
         if self.batch.is_empty() {
             return;
         }
-        let _ = INJECTOR.send(std::mem::take(&mut self.batch));
+        let _ = INJECTOR.send(InjectorBatch {
+            owner: self.id,
+            inputs: std::mem::take(&mut self.batch),
+        });
+    }
+}
+
+struct InjectorBatch {
+    owner: u64,
+    inputs: Vec<INPUT>,
+}
+
+/// 当高权限前台窗口（例如管理员运行的截图工具）触发 Windows UIPI 时，`KEYUP` / `BUTTONUP` 可能在 `KEYDOWN` 成功后
+/// 被 `SendInput` 静默拒绝（返回 0），导致系统修饰键（如 `Ctrl`）卡死。每隔此间隔尝试补发待释放的按键，平时无待释放项时线程完全休眠。
+const PENDING_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// 连续超过此时长仍无法注入释放事件时放弃后台轮询，避免数分钟后突然补发过期的按键抬起。
+const PENDING_GIVE_UP: Duration = Duration::from_secs(60);
+/// `SendInput` 注入失败日志的节流间隔，避免鼠标移动期间高频刷屏。
+const WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldTarget {
+    Key { vk: u16, scan: u16, flags: u32 },
+    Mouse { up_flags: u32, data: u32 },
+}
+
+impl HeldTarget {
+    fn release_input(self) -> INPUT {
+        match self {
+            Self::Key { vk, scan, flags } => {
+                keybd(vk, scan, KEYBD_EVENT_FLAGS(flags | KEYEVENTF_KEYUP.0))
+            }
+            Self::Mouse { up_flags, data } => mouse(MOUSE_EVENT_FLAGS(up_flags), 0, 0, data),
+        }
+    }
+}
+
+fn classify(input: &INPUT) -> Option<(HeldTarget, bool)> {
+    if input.r#type == INPUT_KEYBOARD {
+        let ki = unsafe { input.Anonymous.ki };
+        if (ki.dwFlags.0 & KEYEVENTF_UNICODE.0) != 0 {
+            return None;
+        }
+        let flags = ki.dwFlags.0 & (KEYEVENTF_SCANCODE.0 | KEYEVENTF_EXTENDEDKEY.0);
+        let down = (ki.dwFlags.0 & KEYEVENTF_KEYUP.0) == 0;
+        return Some((
+            HeldTarget::Key {
+                vk: ki.wVk.0,
+                scan: ki.wScan,
+                flags,
+            },
+            down,
+        ));
+    }
+    if input.r#type == INPUT_MOUSE {
+        let mi = unsafe { input.Anonymous.mi };
+        let f = mi.dwFlags.0;
+        return if (f & MOUSEEVENTF_LEFTDOWN.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_LEFTUP.0,
+                    data: 0,
+                },
+                true,
+            ))
+        } else if (f & MOUSEEVENTF_LEFTUP.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_LEFTUP.0,
+                    data: 0,
+                },
+                false,
+            ))
+        } else if (f & MOUSEEVENTF_RIGHTDOWN.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_RIGHTUP.0,
+                    data: 0,
+                },
+                true,
+            ))
+        } else if (f & MOUSEEVENTF_RIGHTUP.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_RIGHTUP.0,
+                    data: 0,
+                },
+                false,
+            ))
+        } else if (f & MOUSEEVENTF_MIDDLEDOWN.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_MIDDLEUP.0,
+                    data: 0,
+                },
+                true,
+            ))
+        } else if (f & MOUSEEVENTF_MIDDLEUP.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_MIDDLEUP.0,
+                    data: 0,
+                },
+                false,
+            ))
+        } else if (f & MOUSEEVENTF_XDOWN.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_XUP.0,
+                    data: mi.mouseData,
+                },
+                true,
+            ))
+        } else if (f & MOUSEEVENTF_XUP.0) != 0 {
+            Some((
+                HeldTarget::Mouse {
+                    up_flags: MOUSEEVENTF_XUP.0,
+                    data: mi.mouseData,
+                },
+                false,
+            ))
+        } else {
+            None
+        };
+    }
+    None
+}
+
+#[derive(Default)]
+struct InjectorState {
+    /// 已被 Windows `SendInput` 实际接受按下、尚未成功注入抬起的键 / 鼠标键
+    os_held: Vec<HeldTarget>,
+    /// 各会话当前希望保持按下的键 / 鼠标键（按 `WinInjector::id` 去重，自动重复按下不会累积计数）
+    wanted_down: HashMap<HeldTarget, HashSet<u64>>,
+    pending_since: Option<Instant>,
+    last_warn: Option<Instant>,
+}
+
+impl InjectorState {
+    fn pending_targets(&self) -> Vec<HeldTarget> {
+        self.os_held
+            .iter()
+            .rev()
+            .copied()
+            .filter(|t| self.wanted_down.get(t).is_none_or(HashSet::is_empty))
+            .collect()
+    }
+
+    fn pending_count(&self) -> usize {
+        self.os_held
+            .iter()
+            .filter(|t| self.wanted_down.get(t).is_none_or(HashSet::is_empty))
+            .count()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_count() > 0
+    }
+
+    fn should_warn(&mut self, now: Instant) -> bool {
+        if self
+            .last_warn
+            .is_some_and(|prev| now.saturating_duration_since(prev) < WARN_INTERVAL)
+        {
+            return false;
+        }
+        self.last_warn = Some(now);
+        true
+    }
+
+    fn retry_pending(&mut self, now: Instant, send: &mut impl FnMut(&[INPUT]) -> usize) {
+        let pending = self.pending_targets();
+        if pending.is_empty() {
+            self.pending_since = None;
+            return;
+        }
+        let releases: Vec<INPUT> = pending.iter().copied().map(HeldTarget::release_input).collect();
+        let sent = send(&releases).min(releases.len());
+        for released in &pending[..sent] {
+            self.os_held.retain(|t| t != released);
+        }
+        if !self.has_pending() {
+            self.pending_since = None;
+        } else if self
+            .pending_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= PENDING_GIVE_UP)
+        {
+            let stale = self.pending_targets();
+            self.os_held.retain(|t| !stale.contains(t));
+            self.pending_since = None;
+        }
+    }
+
+    fn submit(
+        &mut self,
+        owner: u64,
+        batch: &[INPUT],
+        now: Instant,
+        mut send: impl FnMut(&[INPUT]) -> usize,
+    ) -> usize {
+        self.retry_pending(now, &mut send);
+        if batch.is_empty() {
+            return 0;
+        }
+        for input in batch {
+            if let Some((target, down)) = classify(input) {
+                if down {
+                    self.wanted_down.entry(target).or_default().insert(owner);
+                } else if let Some(owners) = self.wanted_down.get_mut(&target) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        self.wanted_down.remove(&target);
+                    }
+                }
+            }
+        }
+        let sent = send(batch).min(batch.len());
+        for input in &batch[..sent] {
+            if let Some((target, down)) = classify(input) {
+                if down {
+                    if !self.os_held.contains(&target) {
+                        self.os_held.push(target);
+                    }
+                } else {
+                    self.os_held.retain(|t| *t != target);
+                }
+            }
+        }
+        if self.has_pending() {
+            self.pending_since.get_or_insert(now);
+        } else {
+            self.pending_since = None;
+        }
+        sent
     }
 }
 
 /// 注入线程（第一次使用时启动，随进程退出）
-static INJECTOR: LazyLock<mpsc::Sender<Vec<INPUT>>> = LazyLock::new(|| {
-    let (tx, rx) = mpsc::channel::<Vec<INPUT>>();
+static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<InjectorBatch>();
     std::thread::Builder::new()
         .name("airhand-input".into())
         .spawn(move || {
-            while let Ok(batch) = rx.recv() {
+            let mut state = InjectorState::default();
+            loop {
+                let next = if state.has_pending() {
+                    match rx.recv_timeout(PENDING_RETRY_INTERVAL) {
+                        Ok(batch) => Some(batch),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(batch) => Some(batch),
+                        Err(_) => break,
+                    }
+                };
+                let now = Instant::now();
                 crate::host::desktop::follow();
-                crate::host::dpi_aware(|| unsafe {
-                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                crate::host::dpi_aware(|| {
+                    if let Some(batch) = next {
+                        let total = batch.inputs.len();
+                        let mut last_err = 0u32;
+                        let sent = state.submit(batch.owner, &batch.inputs, now, |inputs| unsafe {
+                            let n = SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize;
+                            if n < inputs.len() {
+                                last_err = GetLastError().0;
+                            }
+                            n
+                        });
+                        if sent < total && state.should_warn(now) {
+                            tracing::warn!(
+                                sent,
+                                total,
+                                win32_error = last_err,
+                                pending_releases = state.pending_count(),
+                                "SendInput was blocked or partially rejected (likely Windows UIPI from an elevated foreground window)"
+                            );
+                        }
+                    } else {
+                        state.retry_pending(now, &mut |inputs| unsafe {
+                            SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize
+                        });
+                    }
                 });
             }
         })
@@ -257,5 +543,95 @@ mod tests {
         }
         released.sort_unstable();
         assert_eq!(released, [1, 2]);
+    }
+
+    #[test]
+    fn uipi_blocked_keyup_keeps_pending_release_and_recovers_after_overlay_closes() {
+        let mut state = InjectorState::default();
+        let t0 = Instant::now();
+        let ctrl = keymap::lookup("ControlLeft").unwrap();
+        let home = keymap::lookup("Home").unwrap();
+
+        // Ctrl+Home 按下时截图遮罩尚未弹出，SendInput 全部成功。
+        let down_batch = [key_input(ctrl, true), key_input(home, true)];
+        let mut delivered = Vec::new();
+        assert_eq!(
+            state.submit(1, &down_batch, t0, |inputs| {
+                delivered.extend_from_slice(inputs);
+                inputs.len()
+            }),
+            2
+        );
+        assert!(!state.has_pending());
+
+        // 高权限截图遮罩抢占前台，抬起事件被 UIPI 拒绝（SendInput 返回 0）。
+        let up_batch = [key_input(home, false), key_input(ctrl, false)];
+        assert_eq!(
+            state.submit(1, &up_batch, t0 + Duration::from_millis(50), |_| 0),
+            0
+        );
+        assert_eq!(state.pending_count(), 2);
+
+        // 遮罩仍在前台时后台重试继续返回 0，待释放状态不能丢失。
+        state.retry_pending(t0 + Duration::from_millis(150), &mut |_| 0);
+        assert_eq!(state.pending_count(), 2);
+
+        // 即使会话已断开不再发新事件，遮罩关闭后的下一次后台重试也会补发 Home 与 Ctrl 的抬起（逆序释放）。
+        let mut recovered = Vec::new();
+        state.retry_pending(t0 + Duration::from_millis(250), &mut |inputs| {
+            recovered.extend_from_slice(inputs);
+            inputs.len()
+        });
+        assert!(!state.has_pending());
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(
+            classify(&recovered[0]),
+            classify(&key_input(home, false))
+        );
+        assert_eq!(
+            classify(&recovered[1]),
+            classify(&key_input(ctrl, false))
+        );
+    }
+
+    #[test]
+    fn partial_send_and_auto_repeat_only_release_actually_held_targets() {
+        let mut state = InjectorState::default();
+        let t0 = Instant::now();
+        let ctrl = keymap::lookup("ControlLeft").unwrap();
+        let key_a = keymap::lookup("KeyA").unwrap();
+
+        // 自动重复按下多次 Ctrl，随后同一批里 Ctrl 成功但 KeyA 被拒（返回 1）。
+        state.submit(7, &[key_input(ctrl, true)], t0, |i| i.len());
+        state.submit(
+            7,
+            &[key_input(ctrl, true), key_input(key_a, true)],
+            t0 + Duration::from_millis(20),
+            |_| 1,
+        );
+        // 随后抬起全部被拒：只有真正在 OS 按下过的 Ctrl 进入待释放，KeyA 不会多发伪抬起。
+        state.submit(
+            7,
+            &[key_input(key_a, false), key_input(ctrl, false)],
+            t0 + Duration::from_millis(40),
+            |_| 0,
+        );
+        assert_eq!(state.pending_count(), 1);
+
+        let mut recovered = Vec::new();
+        state.retry_pending(t0 + Duration::from_millis(140), &mut |inputs| {
+            recovered.extend_from_slice(inputs);
+            inputs.len()
+        });
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(classify(&recovered[0]), classify(&key_input(ctrl, false)));
+        assert!(!state.has_pending());
+
+        // 超过上限仍被阻塞的待释放项自动过期清理，防止长时间后误触发。
+        state.submit(7, &[key_input(ctrl, true)], t0, |i| i.len());
+        state.submit(7, &[key_input(ctrl, false)], t0, |_| 0);
+        assert!(state.has_pending());
+        state.retry_pending(t0 + PENDING_GIVE_UP + Duration::from_secs(1), &mut |_| 0);
+        assert!(!state.has_pending());
     }
 }

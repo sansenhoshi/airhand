@@ -1,0 +1,7282 @@
+{
+  "schemaVersion": 1,
+  "baselineDate": "2026-12-04",
+  "timeZone": "Asia/Shanghai",
+  "gitHead": "122f1709c7cf418d71638e43b6fd1c34e6111b6d",
+  "packageVersion": "0.4.4",
+  "evidence": {
+    "basis": "working-tree source and existing test definitions",
+    "screenshotsCaptured": false,
+    "runtimeBehaviorVerified": false,
+    "performanceMeasured": false,
+    "winuiImplementationStarted": false
+  },
+  "trackedChangesAtCapture": [
+    {
+      "status": " M",
+      "path": "client/package-lock.json"
+    },
+    {
+      "status": " M",
+      "path": "client/package.json"
+    },
+    {
+      "status": " M",
+      "path": "client/src-tauri/Cargo.lock"
+    },
+    {
+      "status": " M",
+      "path": "client/src-tauri/Cargo.toml"
+    },
+    {
+      "status": " M",
+      "path": "client/src-tauri/tauri.conf.json"
+    }
+  ],
+  "documents": [
+    "README.md",
+    "01-visual-system.md",
+    "02-console-and-devices.md",
+    "03-settings-and-server.md",
+    "04-session-and-control-center.md",
+    "05-input-media-and-files.md",
+    "06-terminal-and-lifecycle.md",
+    "07-conflicts-and-decisions.md",
+    "08-acceptance-and-migration.md",
+    "09-implementation-handoff.md",
+    "10-m0-m1-validation.md",
+    "11-client-candidate-and-regressions.md"
+  ],
+  "surfaces": [
+    {
+      "id": "V01",
+      "title": "样式权威和单位",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V02",
+      "title": "主题和调色板",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V03",
+      "title": "字体、图标与数字",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V04",
+      "title": "几何与响应式布局",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V05",
+      "title": "控件状态与通用交互",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V06",
+      "title": "动画与顺滑性",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "V07",
+      "title": "视觉证据缺口",
+      "document": "01-visual-system.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON01",
+      "title": "控制台外壳和导航",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON02",
+      "title": "连接首页",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON03",
+      "title": "邀请导入与分享",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON04",
+      "title": "连接创建与去重",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON05",
+      "title": "本机信息卡和本机页",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON06",
+      "title": "我的设备列表和状态",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON07",
+      "title": "设备详情与预览",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON08",
+      "title": "重命名与移除",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON09",
+      "title": "已配对控制端详情",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CON10",
+      "title": "控制台键盘边界",
+      "document": "02-console-and-devices.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET01",
+      "title": "设置页容器",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET02",
+      "title": "外观与语言",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET03",
+      "title": "本机运行设置",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET04",
+      "title": "本机号码管理",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET05",
+      "title": "缺省连接画质与自定义画质",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET06",
+      "title": "网络策略",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SRV01",
+      "title": "顶栏服务器状态与详情",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SRV02",
+      "title": "编辑服务器",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "UPD01",
+      "title": "更新卡和状态机",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SET07",
+      "title": "帮助与配置路径",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "DLG01",
+      "title": "通用危险确认",
+      "document": "03-settings-and-server.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES01",
+      "title": "独立操控窗口",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES02",
+      "title": "视频区域与本地布局",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES03",
+      "title": "会话状态覆盖层",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES04",
+      "title": "全屏和悬浮工具栏",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC01",
+      "title": "控制中心主菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC02",
+      "title": "显示器子菜单和顶部快捷页签",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC03",
+      "title": "画质子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC04",
+      "title": "窗口/显示方式子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC05",
+      "title": "声音子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC06",
+      "title": "安全/防窥子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC07",
+      "title": "鼠标与外设子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC08",
+      "title": "剪贴板子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "CC09",
+      "title": "快捷工具子菜单",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES05",
+      "title": "显示器弹出窗口",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES06",
+      "title": "文件栏、通知与局部状态",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SES07",
+      "title": "公共实现中的兼容界面",
+      "document": "04-session-and-control-center.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IN01",
+      "title": "输入所有权",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IN02",
+      "title": "按键与组合键",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IN03",
+      "title": "退出捕获与鼠标模式",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IN04",
+      "title": "显示方式与滚屏",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IN05",
+      "title": "触摸与笔",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "AV01",
+      "title": "视频与缩放时序",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "AV02",
+      "title": "声音、音量与同步",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "AV03",
+      "title": "麦克风",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IO01",
+      "title": "剪贴板同步和发送文本",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "IO02",
+      "title": "文件公告、接收与拖放",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "PAD01",
+      "title": "手柄",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "AV04",
+      "title": "本地画面增强",
+      "document": "05-input-media-and-files.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "TERM01",
+      "title": "终端页面与入口",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "TERM02",
+      "title": "文本呈现与编辑行为",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "TERM03",
+      "title": "终端状态与重连",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "LIFE01",
+      "title": "现有生命周期契约",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "LIFE02",
+      "title": "状态机与取消",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "LIFE03",
+      "title": "多窗口、焦点、DPI与持久化",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SHELL01",
+      "title": "托盘",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SHELL02",
+      "title": "安装模式与权限提示",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "SHELL03",
+      "title": "卸载和升级",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    },
+    {
+      "id": "LIFE04",
+      "title": "Windows外的兼容界面",
+      "document": "06-terminal-and-lifecycle.md",
+      "sourceStatus": "documented-from-source",
+      "runtimeStatus": "not-verified",
+      "winuiStatus": "not-started"
+    }
+  ],
+  "components": [
+    {
+      "source": "client/src/App.tsx",
+      "documents": [
+        "README.md",
+        "02-console-and-devices.md",
+        "06-terminal-and-lifecycle.md"
+      ],
+      "declarations": [
+        {
+          "name": "App",
+          "line": 22
+        },
+        {
+          "name": "shortcut",
+          "line": 34
+        },
+        {
+          "name": "Console",
+          "line": 59
+        }
+      ],
+      "literalMessageKeys": [],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/AppMenu.tsx",
+      "documents": [
+        "03-settings-and-server.md"
+      ],
+      "declarations": [
+        {
+          "name": "useMenu",
+          "line": 25
+        },
+        {
+          "name": "SettingsInfo",
+          "line": 37
+        },
+        {
+          "name": "UpdateGroup",
+          "line": 69
+        },
+        {
+          "name": "updateStateText",
+          "line": 118
+        },
+        {
+          "name": "UpdateButton",
+          "line": 144
+        },
+        {
+          "name": "breakablePath",
+          "line": 167
+        },
+        {
+          "name": "CopyButton",
+          "line": 177
+        },
+        {
+          "name": "Keys",
+          "line": 201
+        },
+        {
+          "name": "LangSwitch",
+          "line": 220
+        },
+        {
+          "name": "ServerIndicator",
+          "line": 234
+        },
+        {
+          "name": "ServerPanel",
+          "line": 256
+        },
+        {
+          "name": "ServerDetails",
+          "line": 260
+        },
+        {
+          "name": "ServerForm",
+          "line": 348
+        }
+      ],
+      "literalMessageKeys": [
+        "confirm.cancel",
+        "menu.config",
+        "menu.configHint",
+        "menu.shortcuts",
+        "menu.version",
+        "server.address",
+        "server.applyHint",
+        "server.edit",
+        "server.editHint",
+        "server.fingerprint",
+        "server.fingerprintPlaceholder",
+        "server.hint",
+        "server.invalidAddress",
+        "server.invalidFingerprint",
+        "server.optional",
+        "server.pinRemembered",
+        "server.remembered",
+        "server.save",
+        "server.title",
+        "server.unpinned",
+        "server.unpinnedHint",
+        "server.useDefault",
+        "server.useDefaultHint",
+        "shortcut.closeTab",
+        "shortcut.newTab",
+        "shortcut.nextTab",
+        "shortcut.nthTab",
+        "shortcut.reopen",
+        "update.auto",
+        "update.autoHint",
+        "update.available",
+        "update.channel",
+        "update.check",
+        "update.checking",
+        "update.download",
+        "update.downloading",
+        "update.failedCheck",
+        "update.failedInstall",
+        "update.idle",
+        "update.installing",
+        "update.manualHint",
+        "update.notes",
+        "update.prereleaseBadge",
+        "update.restartHint",
+        "update.upToDate"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/ConfirmDialog.tsx",
+      "documents": [
+        "03-settings-and-server.md"
+      ],
+      "declarations": [
+        {
+          "name": "ConfirmDialog",
+          "line": 10
+        }
+      ],
+      "literalMessageKeys": [
+        "confirm.cancel"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/ConnectView.tsx",
+      "documents": [
+        "02-console-and-devices.md",
+        "03-settings-and-server.md"
+      ],
+      "declarations": [
+        {
+          "name": "ConnectView",
+          "line": 27
+        },
+        {
+          "name": "SettingsView",
+          "line": 341
+        },
+        {
+          "name": "SessionWindows",
+          "line": 411
+        },
+        {
+          "name": "SessionWindow",
+          "line": 426
+        },
+        {
+          "name": "SettingsVersion",
+          "line": 437
+        },
+        {
+          "name": "HostSettingsControls",
+          "line": 442
+        },
+        {
+          "name": "useLocalHost",
+          "line": 502
+        },
+        {
+          "name": "pairingSelection",
+          "line": 527
+        },
+        {
+          "name": "PairedControllerDetail",
+          "line": 531
+        },
+        {
+          "name": "LocalDeviceSettings",
+          "line": 564
+        },
+        {
+          "name": "LocalDevice",
+          "line": 617
+        },
+        {
+          "name": "DeviceDetail",
+          "line": 699
+        }
+      ],
+      "literalMessageKeys": [
+        "common.thisComputer",
+        "confirm.cancel",
+        "connect.busy",
+        "connect.clear",
+        "connect.code",
+        "connect.go",
+        "connect.pairing",
+        "connect.pairingHint",
+        "connect.prefer",
+        "connect.quality",
+        "connect.terminal",
+        "connect.terminalTip",
+        "connect.title",
+        "connect.waitServer",
+        "devices.confirmRemove",
+        "devices.confirmRevokePairing",
+        "devices.controllerIdentity",
+        "devices.enterDesktop",
+        "devices.forget",
+        "devices.incoming",
+        "devices.known",
+        "devices.lastSeen",
+        "devices.nameLabel",
+        "devices.noLastSeen",
+        "devices.now",
+        "devices.pairedAt",
+        "devices.pairedControllers",
+        "devices.pairingPaused",
+        "devices.previewAlt",
+        "devices.rename",
+        "devices.repair",
+        "devices.revokePairing",
+        "devices.revokePairingFailed",
+        "devices.saveAlias",
+        "devices.search",
+        "devices.searchPlaceholder",
+        "devices.title",
+        "devices.unknownHint",
+        "devices.unnamedController",
+        "menu.confirmNewCode",
+        "menu.copied",
+        "menu.copyCode",
+        "menu.copyPairing",
+        "menu.hostActionFailed",
+        "menu.hostUnavailable",
+        "menu.language",
+        "menu.lockOnEnd",
+        "menu.name",
+        "menu.newCode",
+        "menu.newPairing",
+        "menu.saveHostSettingFailed",
+        "menu.title",
+        "quality.codec",
+        "quality.custom",
+        "quality.customSummary",
+        "quality.native",
+        "server.title",
+        "settings.appearance",
+        "settings.appearanceHint",
+        "settings.codes",
+        "settings.codesHint",
+        "settings.connection",
+        "settings.connectionHint",
+        "settings.description",
+        "settings.forceRelay",
+        "settings.forceRelayHint",
+        "settings.help",
+        "settings.host",
+        "settings.hostHint",
+        "settings.network",
+        "settings.theme",
+        "share.cancel",
+        "share.copy",
+        "share.fill",
+        "share.import",
+        "share.importPlaceholder",
+        "share.importText",
+        "share.pasteText",
+        "update.badge",
+        "update.title",
+        "workspace.addPairing",
+        "workspace.allowAccess",
+        "workspace.allowHint",
+        "workspace.brandHint",
+        "workspace.codeHint",
+        "workspace.connect",
+        "workspace.connectHint",
+        "workspace.deviceOffline",
+        "workspace.disconnectWindow",
+        "workspace.inputHint",
+        "workspace.openWindow",
+        "workspace.overview",
+        "workspace.savedHint",
+        "workspace.sessionWindows",
+        "workspace.shareHint"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/CustomQuality.tsx",
+      "documents": [
+        "03-settings-and-server.md"
+      ],
+      "declarations": [
+        {
+          "name": "NumberSetting",
+          "line": 6
+        },
+        {
+          "name": "CustomQuality",
+          "line": 27
+        }
+      ],
+      "literalMessageKeys": [
+        "quality.adaptive",
+        "quality.custom",
+        "quality.customBitrate",
+        "quality.customFps",
+        "quality.customLimits",
+        "quality.native",
+        "quality.resolution"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/GridView.tsx",
+      "documents": [
+        "04-session-and-control-center.md",
+        "06-terminal-and-lifecycle.md"
+      ],
+      "declarations": [
+        {
+          "name": "GridView",
+          "line": 11
+        },
+        {
+          "name": "Tile",
+          "line": 34
+        }
+      ],
+      "literalMessageKeys": [
+        "common.disconnect",
+        "grid.add",
+        "grid.open",
+        "grid.summary"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/Icons.tsx",
+      "documents": [
+        "01-visual-system.md"
+      ],
+      "declarations": [
+        {
+          "name": "base",
+          "line": 6
+        },
+        {
+          "name": "win",
+          "line": 247
+        }
+      ],
+      "literalMessageKeys": [],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/Logo.tsx",
+      "documents": [
+        "01-visual-system.md"
+      ],
+      "declarations": [
+        {
+          "name": "Logo",
+          "line": 2
+        }
+      ],
+      "literalMessageKeys": [],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/Popover.tsx",
+      "documents": [
+        "01-visual-system.md",
+        "04-session-and-control-center.md"
+      ],
+      "declarations": [
+        {
+          "name": "Popover",
+          "line": 16
+        }
+      ],
+      "literalMessageKeys": [],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/PopoutView.tsx",
+      "documents": [
+        "04-session-and-control-center.md"
+      ],
+      "declarations": [
+        {
+          "name": "Popouts",
+          "line": 16
+        },
+        {
+          "name": "SessionPopouts",
+          "line": 27
+        },
+        {
+          "name": "IndependentSession",
+          "line": 45
+        },
+        {
+          "name": "PopoutView",
+          "line": 51
+        }
+      ],
+      "literalMessageKeys": [
+        "session.clickToLock",
+        "session.display",
+        "session.exitFullscreen",
+        "session.fullscreen",
+        "session.popIn",
+        "session.popoutClosedHint"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/QualityPanel.tsx",
+      "documents": [
+        "04-session-and-control-center.md"
+      ],
+      "declarations": [
+        {
+          "name": "Label",
+          "line": 39
+        },
+        {
+          "name": "QualityPanel",
+          "line": 53
+        }
+      ],
+      "literalMessageKeys": [
+        "quality.adaptive",
+        "quality.adaptiveHint",
+        "quality.bitrate",
+        "quality.codec",
+        "quality.custom",
+        "quality.encoder",
+        "quality.enhance",
+        "quality.enhance.hint",
+        "quality.fps",
+        "quality.hardware",
+        "quality.idleHint",
+        "quality.local",
+        "quality.native",
+        "quality.noDecoder",
+        "quality.noEncoder",
+        "quality.preset",
+        "quality.resolution",
+        "quality.software",
+        "quality.title"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/SessionView.tsx",
+      "documents": [
+        "04-session-and-control-center.md",
+        "05-input-media-and-files.md"
+      ],
+      "declarations": [
+        {
+          "name": "CanvasHost",
+          "line": 53
+        },
+        {
+          "name": "useToolbarReveal",
+          "line": 151
+        },
+        {
+          "name": "SessionView",
+          "line": 190
+        },
+        {
+          "name": "MouseMenu",
+          "line": 798
+        },
+        {
+          "name": "ScaleMenu",
+          "line": 836
+        },
+        {
+          "name": "audioHint",
+          "line": 899
+        },
+        {
+          "name": "micProblem",
+          "line": 907
+        },
+        {
+          "name": "micHint",
+          "line": 911
+        },
+        {
+          "name": "privacyActive",
+          "line": 935
+        },
+        {
+          "name": "privacyUsable",
+          "line": 940
+        },
+        {
+          "name": "privacyHint",
+          "line": 945
+        },
+        {
+          "name": "syncHint",
+          "line": 963
+        },
+        {
+          "name": "SessionSwitcher",
+          "line": 975
+        },
+        {
+          "name": "SwitcherItem",
+          "line": 994
+        },
+        {
+          "name": "MenuToggle",
+          "line": 1008
+        },
+        {
+          "name": "Dropdown",
+          "line": 1020
+        }
+      ],
+      "literalMessageKeys": [
+        "audio.jitter",
+        "audio.muted",
+        "audio.remote",
+        "connect.pairing",
+        "control.back",
+        "control.nextDisplay",
+        "control.peripherals",
+        "control.security",
+        "control.sound",
+        "control.title",
+        "control.tools",
+        "control.volume",
+        "control.volumeHint",
+        "control.window",
+        "gamepad.noRumble",
+        "gamepad.note",
+        "gamepad.pad",
+        "gamepad.pads",
+        "gamepad.send",
+        "mic.busy",
+        "mic.failed",
+        "mic.macPermission",
+        "mic.noDevice",
+        "mic.preparing",
+        "mic.preparingSteam",
+        "mic.send",
+        "mic.setupFailed",
+        "mic.steamMissing",
+        "mouse.footer",
+        "mouse.localCursor",
+        "mouse.title",
+        "notice.audioFailed",
+        "privacy.failed",
+        "privacy.notAllowed",
+        "privacy.note",
+        "privacy.on",
+        "privacy.toggle",
+        "scale.scrollStyle",
+        "scale.title",
+        "scale.zoomPercent",
+        "scale.zoomScrollbar",
+        "scale.zoomTitle",
+        "session.attempt",
+        "session.avSync",
+        "session.avSyncHint",
+        "session.clickToLock",
+        "session.clipSync",
+        "session.clipType",
+        "session.clipTypeHint",
+        "session.clipboard",
+        "session.close",
+        "session.connecting",
+        "session.direct",
+        "session.disconnect",
+        "session.display",
+        "session.download",
+        "session.downloading",
+        "session.dropFiles",
+        "session.ended",
+        "session.exitFullscreen",
+        "session.filesOffered",
+        "session.fullscreen",
+        "session.gamepad",
+        "session.gamepadOn",
+        "session.hwEncoding",
+        "session.inWindow",
+        "session.lost",
+        "session.mouseLocked",
+        "session.noClipboard",
+        "session.pairAndReconnect",
+        "session.pathTitle",
+        "session.playSound",
+        "session.popIn",
+        "session.popOut",
+        "session.popOutFailed",
+        "session.popOutHint",
+        "session.primary",
+        "session.quality",
+        "session.reconnect",
+        "session.reconnectFailed",
+        "session.reconnecting",
+        "session.relayed",
+        "session.remoteFiles",
+        "session.safety",
+        "session.safetyHint",
+        "session.shortcuts",
+        "session.showAll",
+        "session.showAllHint",
+        "session.showAllLimit",
+        "session.swEncoding",
+        "session.swapCtrlCommand",
+        "session.switchDisplay",
+        "session.switchSession",
+        "session.switchingDisplay",
+        "session.sync",
+        "session.syncTitle",
+        "session.typed",
+        "session.waiting",
+        "session.waitingHint",
+        "sync.audioDelayed",
+        "sync.audioLate",
+        "sync.needSound",
+        "sync.videoDelayed",
+        "sync.videoLate",
+        "sync.waiting",
+        "sync.wasAudioLate",
+        "sync.wasVideoLate"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/TerminalView.tsx",
+      "documents": [
+        "06-terminal-and-lifecycle.md"
+      ],
+      "declarations": [
+        {
+          "name": "TermHost",
+          "line": 15
+        },
+        {
+          "name": "TerminalView",
+          "line": 27
+        }
+      ],
+      "literalMessageKeys": [
+        "connect.pairing",
+        "session.attempt",
+        "session.close",
+        "session.connecting",
+        "session.disconnect",
+        "session.ended",
+        "session.exitFullscreen",
+        "session.fullscreen",
+        "session.lost",
+        "session.pairAndReconnect",
+        "session.reconnect",
+        "session.reconnectFailed",
+        "session.reconnecting",
+        "session.safety",
+        "session.safetyHint",
+        "session.waiting",
+        "session.waitingHint",
+        "terminal.exited",
+        "terminal.failed",
+        "terminal.fontLarger",
+        "terminal.fontSmaller",
+        "terminal.opening",
+        "terminal.restart"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/TitleBar.tsx",
+      "documents": [
+        "01-visual-system.md",
+        "02-console-and-devices.md",
+        "06-terminal-and-lifecycle.md"
+      ],
+      "declarations": [
+        {
+          "name": "TitleBar",
+          "line": 32
+        },
+        {
+          "name": "TabStrip",
+          "line": 63
+        },
+        {
+          "name": "SessionTab",
+          "line": 182
+        },
+        {
+          "name": "CloseButton",
+          "line": 225
+        },
+        {
+          "name": "WindowButtons",
+          "line": 259
+        }
+      ],
+      "literalMessageKeys": [
+        "tabs.closeDraft",
+        "tabs.closeSession",
+        "tabs.grid",
+        "tabs.new",
+        "tabs.newTip",
+        "terminal.label",
+        "window.close",
+        "window.maximize",
+        "window.minimize",
+        "window.restore",
+        "workspace.brandHint",
+        "workspace.connect"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/ui.tsx",
+      "documents": [
+        "01-visual-system.md"
+      ],
+      "declarations": [
+        {
+          "name": "Button",
+          "line": 26
+        },
+        {
+          "name": "Toggle",
+          "line": 44
+        },
+        {
+          "name": "ChoiceGroup",
+          "line": 54
+        },
+        {
+          "name": "SelectField",
+          "line": 69
+        },
+        {
+          "name": "SettingsSection",
+          "line": 86
+        }
+      ],
+      "literalMessageKeys": [],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    },
+    {
+      "source": "client/src/components/WebUnsupported.tsx",
+      "documents": [
+        "06-terminal-and-lifecycle.md"
+      ],
+      "declarations": [
+        {
+          "name": "webUnsupported",
+          "line": 14
+        },
+        {
+          "name": "WebUnsupported",
+          "line": 21
+        }
+      ],
+      "literalMessageKeys": [
+        "web.insecure.body",
+        "web.insecure.cert",
+        "web.insecure.title",
+        "web.unsupported.body",
+        "web.unsupported.title"
+      ],
+      "dynamicMessageKeys": "Resolve template/conditional keys against the full locale index; literal keys alone are not complete coverage."
+    }
+  ],
+  "localeIndex": [
+    {
+      "language": "zh",
+      "source": "client/src/locales/zh.ts",
+      "entries": [
+        {
+          "key": "app.title",
+          "line": 6
+        },
+        {
+          "key": "control.title",
+          "line": 7
+        },
+        {
+          "key": "control.nextDisplay",
+          "line": 8
+        },
+        {
+          "key": "control.window",
+          "line": 9
+        },
+        {
+          "key": "control.sound",
+          "line": 10
+        },
+        {
+          "key": "control.security",
+          "line": 11
+        },
+        {
+          "key": "control.peripherals",
+          "line": 12
+        },
+        {
+          "key": "control.tools",
+          "line": 13
+        },
+        {
+          "key": "control.back",
+          "line": 14
+        },
+        {
+          "key": "control.volume",
+          "line": 15
+        },
+        {
+          "key": "control.volumeHint",
+          "line": 16
+        },
+        {
+          "key": "session.hideToolbar",
+          "line": 17
+        },
+        {
+          "key": "session.showToolbar",
+          "line": 18
+        },
+        {
+          "key": "session.switchingDisplay",
+          "line": 19
+        },
+        {
+          "key": "workspace.brandHint",
+          "line": 20
+        },
+        {
+          "key": "workspace.connect",
+          "line": 21
+        },
+        {
+          "key": "workspace.overview",
+          "line": 22
+        },
+        {
+          "key": "workspace.connectHint",
+          "line": 23
+        },
+        {
+          "key": "workspace.codeHint",
+          "line": 24
+        },
+        {
+          "key": "workspace.inputHint",
+          "line": 25
+        },
+        {
+          "key": "workspace.addPairing",
+          "line": 26
+        },
+        {
+          "key": "workspace.allowAccess",
+          "line": 27
+        },
+        {
+          "key": "workspace.allowHint",
+          "line": 28
+        },
+        {
+          "key": "workspace.shareHint",
+          "line": 29
+        },
+        {
+          "key": "workspace.savedHint",
+          "line": 30
+        },
+        {
+          "key": "workspace.noResults",
+          "line": 31
+        },
+        {
+          "key": "workspace.noDevices",
+          "line": 32
+        },
+        {
+          "key": "workspace.connectDevice",
+          "line": 33
+        },
+        {
+          "key": "workspace.sessionWindows",
+          "line": 34
+        },
+        {
+          "key": "workspace.shortcutsHint",
+          "line": 35
+        },
+        {
+          "key": "workspace.showWindow",
+          "line": 36
+        },
+        {
+          "key": "workspace.openWindow",
+          "line": 37
+        },
+        {
+          "key": "workspace.disconnectWindow",
+          "line": 38
+        },
+        {
+          "key": "workspace.deviceOffline",
+          "line": 39
+        },
+        {
+          "key": "share.import",
+          "line": 40
+        },
+        {
+          "key": "share.cancel",
+          "line": 41
+        },
+        {
+          "key": "share.pasteText",
+          "line": 42
+        },
+        {
+          "key": "share.importText",
+          "line": 43
+        },
+        {
+          "key": "share.importPlaceholder",
+          "line": 44
+        },
+        {
+          "key": "share.fill",
+          "line": 45
+        },
+        {
+          "key": "share.imported",
+          "line": 46
+        },
+        {
+          "key": "share.invalid",
+          "line": 47
+        },
+        {
+          "key": "share.copy",
+          "line": 48
+        },
+        {
+          "key": "share.copied",
+          "line": 49
+        },
+        {
+          "key": "share.failed",
+          "line": 50
+        },
+        {
+          "key": "quality.customHint",
+          "line": 51
+        },
+        {
+          "key": "quality.customFps",
+          "line": 52
+        },
+        {
+          "key": "quality.customBitrate",
+          "line": 53
+        },
+        {
+          "key": "quality.customLimits",
+          "line": 54
+        },
+        {
+          "key": "quality.customSummary",
+          "line": 55
+        },
+        {
+          "key": "common.connecting",
+          "line": 58
+        },
+        {
+          "key": "common.disconnected",
+          "line": 59
+        },
+        {
+          "key": "common.disconnect",
+          "line": 60
+        },
+        {
+          "key": "common.reconnecting",
+          "line": 61
+        },
+        {
+          "key": "common.waiting",
+          "line": 62
+        },
+        {
+          "key": "common.thisComputer",
+          "line": 63
+        },
+        {
+          "key": "tabs.new",
+          "line": 66
+        },
+        {
+          "key": "tabs.newTip",
+          "line": 67
+        },
+        {
+          "key": "tabs.grid",
+          "line": 68
+        },
+        {
+          "key": "tabs.closeSession",
+          "line": 69
+        },
+        {
+          "key": "tabs.closeDraft",
+          "line": 70
+        },
+        {
+          "key": "window.minimize",
+          "line": 71
+        },
+        {
+          "key": "window.maximize",
+          "line": 72
+        },
+        {
+          "key": "window.restore",
+          "line": 73
+        },
+        {
+          "key": "window.close",
+          "line": 74
+        },
+        {
+          "key": "server.title",
+          "line": 76
+        },
+        {
+          "key": "settings.forceRelay",
+          "line": 77
+        },
+        {
+          "key": "settings.forceRelayHint",
+          "line": 78
+        },
+        {
+          "key": "server.connected",
+          "line": 79
+        },
+        {
+          "key": "server.connecting",
+          "line": 80
+        },
+        {
+          "key": "server.disconnected",
+          "line": 81
+        },
+        {
+          "key": "server.short.connected",
+          "line": 82
+        },
+        {
+          "key": "server.short.connecting",
+          "line": 83
+        },
+        {
+          "key": "server.short.offline",
+          "line": 84
+        },
+        {
+          "key": "server.hint",
+          "line": 85
+        },
+        {
+          "key": "server.address",
+          "line": 86
+        },
+        {
+          "key": "server.retrying",
+          "line": 87
+        },
+        {
+          "key": "server.retryLater",
+          "line": 88
+        },
+        {
+          "key": "server.unpinned",
+          "line": 89
+        },
+        {
+          "key": "server.unpinnedHint",
+          "line": 90
+        },
+        {
+          "key": "server.edit",
+          "line": 92
+        },
+        {
+          "key": "server.editHint",
+          "line": 93
+        },
+        {
+          "key": "server.fingerprint",
+          "line": 94
+        },
+        {
+          "key": "server.optional",
+          "line": 95
+        },
+        {
+          "key": "server.fingerprintPlaceholder",
+          "line": 96
+        },
+        {
+          "key": "server.invalidAddress",
+          "line": 97
+        },
+        {
+          "key": "server.invalidFingerprint",
+          "line": 98
+        },
+        {
+          "key": "server.pinnedHint",
+          "line": 99
+        },
+        {
+          "key": "server.unpinnedEditHint",
+          "line": 100
+        },
+        {
+          "key": "server.remembered",
+          "line": 101
+        },
+        {
+          "key": "server.pinRemembered",
+          "line": 102
+        },
+        {
+          "key": "server.applyHint",
+          "line": 103
+        },
+        {
+          "key": "server.useDefault",
+          "line": 104
+        },
+        {
+          "key": "server.useDefaultHint",
+          "line": 105
+        },
+        {
+          "key": "server.save",
+          "line": 106
+        },
+        {
+          "key": "settings.description",
+          "line": 109
+        },
+        {
+          "key": "settings.appearance",
+          "line": 110
+        },
+        {
+          "key": "settings.appearanceHint",
+          "line": 111
+        },
+        {
+          "key": "settings.theme",
+          "line": 112
+        },
+        {
+          "key": "settings.theme.system",
+          "line": 113
+        },
+        {
+          "key": "settings.theme.light",
+          "line": 114
+        },
+        {
+          "key": "settings.theme.dark",
+          "line": 115
+        },
+        {
+          "key": "settings.host",
+          "line": 116
+        },
+        {
+          "key": "settings.hostHint",
+          "line": 117
+        },
+        {
+          "key": "settings.codes",
+          "line": 118
+        },
+        {
+          "key": "settings.codesHint",
+          "line": 119
+        },
+        {
+          "key": "settings.connection",
+          "line": 120
+        },
+        {
+          "key": "settings.connectionHint",
+          "line": 121
+        },
+        {
+          "key": "settings.network",
+          "line": 122
+        },
+        {
+          "key": "settings.help",
+          "line": 123
+        },
+        {
+          "key": "server.showAddress",
+          "line": 124
+        },
+        {
+          "key": "server.hideAddress",
+          "line": 125
+        },
+        {
+          "key": "server.show",
+          "line": 126
+        },
+        {
+          "key": "server.hide",
+          "line": 127
+        },
+        {
+          "key": "server.connectionFailed",
+          "line": 128
+        },
+        {
+          "key": "menu.title",
+          "line": 129
+        },
+        {
+          "key": "menu.version",
+          "line": 131
+        },
+        {
+          "key": "menu.versionWeb",
+          "line": 132
+        },
+        {
+          "key": "menu.name",
+          "line": 133
+        },
+        {
+          "key": "menu.nameHintWeb",
+          "line": 134
+        },
+        {
+          "key": "menu.language",
+          "line": 135
+        },
+        {
+          "key": "menu.lockOnEnd",
+          "line": 136
+        },
+        {
+          "key": "menu.autostart",
+          "line": 137
+        },
+        {
+          "key": "menu.autostartAtSignIn",
+          "line": 138
+        },
+        {
+          "key": "menu.hostUnavailable",
+          "line": 139
+        },
+        {
+          "key": "menu.saveHostSettingFailed",
+          "line": 140
+        },
+        {
+          "key": "menu.copyCode",
+          "line": 141
+        },
+        {
+          "key": "menu.newCode",
+          "line": 142
+        },
+        {
+          "key": "menu.copyPairing",
+          "line": 143
+        },
+        {
+          "key": "menu.newPairing",
+          "line": 144
+        },
+        {
+          "key": "menu.confirmNewCode",
+          "line": 145
+        },
+        {
+          "key": "devices.pairedControllers",
+          "line": 146
+        },
+        {
+          "key": "devices.state.online",
+          "line": 147
+        },
+        {
+          "key": "devices.state.offline",
+          "line": 148
+        },
+        {
+          "key": "devices.state.unknown",
+          "line": 149
+        },
+        {
+          "key": "devices.state.unpaired",
+          "line": 150
+        },
+        {
+          "key": "devices.lastSeen",
+          "line": 151
+        },
+        {
+          "key": "devices.now",
+          "line": 152
+        },
+        {
+          "key": "devices.noLastSeen",
+          "line": 153
+        },
+        {
+          "key": "devices.previewConnect",
+          "line": 154
+        },
+        {
+          "key": "devices.previewAlt",
+          "line": 155
+        },
+        {
+          "key": "devices.previewLoading",
+          "line": 156
+        },
+        {
+          "key": "devices.previewUnavailable",
+          "line": 157
+        },
+        {
+          "key": "devices.clickPreview",
+          "line": 158
+        },
+        {
+          "key": "devices.snapshotAt",
+          "line": 159
+        },
+        {
+          "key": "devices.connectionDisabled",
+          "line": 160
+        },
+        {
+          "key": "devices.unknownHint",
+          "line": 161
+        },
+        {
+          "key": "devices.repair",
+          "line": 162
+        },
+        {
+          "key": "devices.unnamedController",
+          "line": 163
+        },
+        {
+          "key": "devices.controllerIdentity",
+          "line": 164
+        },
+        {
+          "key": "devices.pairedAt",
+          "line": 165
+        },
+        {
+          "key": "devices.revokePairing",
+          "line": 166
+        },
+        {
+          "key": "devices.confirmRevokePairing",
+          "line": 167
+        },
+        {
+          "key": "devices.revokePairingFailed",
+          "line": 168
+        },
+        {
+          "key": "menu.hostActionSaved",
+          "line": 169
+        },
+        {
+          "key": "menu.hostActionFailed",
+          "line": 170
+        },
+        {
+          "key": "menu.config",
+          "line": 171
+        },
+        {
+          "key": "menu.configHint",
+          "line": 172
+        },
+        {
+          "key": "menu.copy",
+          "line": 173
+        },
+        {
+          "key": "menu.copied",
+          "line": 174
+        },
+        {
+          "key": "menu.shortcuts",
+          "line": 175
+        },
+        {
+          "key": "menu.shortcutsHint",
+          "line": 176
+        },
+        {
+          "key": "shortcut.newTab",
+          "line": 177
+        },
+        {
+          "key": "shortcut.closeTab",
+          "line": 178
+        },
+        {
+          "key": "shortcut.nextTab",
+          "line": 179
+        },
+        {
+          "key": "shortcut.reopen",
+          "line": 180
+        },
+        {
+          "key": "shortcut.nthTab",
+          "line": 181
+        },
+        {
+          "key": "update.title",
+          "line": 184
+        },
+        {
+          "key": "update.badge",
+          "line": 185
+        },
+        {
+          "key": "update.idle",
+          "line": 186
+        },
+        {
+          "key": "update.checking",
+          "line": 187
+        },
+        {
+          "key": "update.upToDate",
+          "line": 188
+        },
+        {
+          "key": "update.available",
+          "line": 189
+        },
+        {
+          "key": "update.downloading",
+          "line": 190
+        },
+        {
+          "key": "update.installing",
+          "line": 191
+        },
+        {
+          "key": "update.failedCheck",
+          "line": 192
+        },
+        {
+          "key": "update.failedInstall",
+          "line": 193
+        },
+        {
+          "key": "update.prereleaseBadge",
+          "line": 194
+        },
+        {
+          "key": "update.check",
+          "line": 195
+        },
+        {
+          "key": "update.install",
+          "line": 196
+        },
+        {
+          "key": "update.download",
+          "line": 197
+        },
+        {
+          "key": "update.retry",
+          "line": 198
+        },
+        {
+          "key": "update.notes",
+          "line": 199
+        },
+        {
+          "key": "update.restartHint",
+          "line": 200
+        },
+        {
+          "key": "update.manualHint",
+          "line": 201
+        },
+        {
+          "key": "update.channel",
+          "line": 202
+        },
+        {
+          "key": "update.channel.stable",
+          "line": 203
+        },
+        {
+          "key": "update.channel.prerelease",
+          "line": 204
+        },
+        {
+          "key": "update.channelHint.stable",
+          "line": 205
+        },
+        {
+          "key": "update.channelHint.prerelease",
+          "line": 206
+        },
+        {
+          "key": "update.auto",
+          "line": 207
+        },
+        {
+          "key": "update.autoHint",
+          "line": 208
+        },
+        {
+          "key": "update.problem.network",
+          "line": 209
+        },
+        {
+          "key": "update.problem.corrupted",
+          "line": 210
+        },
+        {
+          "key": "update.problem.declined",
+          "line": 211
+        },
+        {
+          "key": "update.problem.noPermission",
+          "line": 212
+        },
+        {
+          "key": "update.problem.install",
+          "line": 213
+        },
+        {
+          "key": "confirm.close.title",
+          "line": 216
+        },
+        {
+          "key": "confirm.close.body",
+          "line": 217
+        },
+        {
+          "key": "confirm.close.ok",
+          "line": 218
+        },
+        {
+          "key": "confirm.cancel",
+          "line": 219
+        },
+        {
+          "key": "connect.title",
+          "line": 222
+        },
+        {
+          "key": "connect.hint",
+          "line": 223
+        },
+        {
+          "key": "connect.prefer",
+          "line": 224
+        },
+        {
+          "key": "connect.busy",
+          "line": 225
+        },
+        {
+          "key": "connect.waitServer",
+          "line": 226
+        },
+        {
+          "key": "connect.go",
+          "line": 227
+        },
+        {
+          "key": "connect.code",
+          "line": 228
+        },
+        {
+          "key": "connect.quality",
+          "line": 229
+        },
+        {
+          "key": "connect.clear",
+          "line": 230
+        },
+        {
+          "key": "connect.pairing",
+          "line": 231
+        },
+        {
+          "key": "connect.pairingHint",
+          "line": 232
+        },
+        {
+          "key": "connect.customQuality",
+          "line": 233
+        },
+        {
+          "key": "connect.terminal",
+          "line": 234
+        },
+        {
+          "key": "connect.terminalTip",
+          "line": 235
+        },
+        {
+          "key": "devices.title",
+          "line": 238
+        },
+        {
+          "key": "devices.showPairing",
+          "line": 239
+        },
+        {
+          "key": "devices.hidePairing",
+          "line": 240
+        },
+        {
+          "key": "devices.pairingPaused",
+          "line": 241
+        },
+        {
+          "key": "devices.incoming",
+          "line": 242
+        },
+        {
+          "key": "devices.showSession",
+          "line": 243
+        },
+        {
+          "key": "devices.saveAlias",
+          "line": 244
+        },
+        {
+          "key": "devices.nameLabel",
+          "line": 245
+        },
+        {
+          "key": "devices.enterDesktop",
+          "line": 246
+        },
+        {
+          "key": "devices.confirmRemove",
+          "line": 247
+        },
+        {
+          "key": "devices.hint",
+          "line": 248
+        },
+        {
+          "key": "devices.hintWeb",
+          "line": 249
+        },
+        {
+          "key": "devices.empty",
+          "line": 250
+        },
+        {
+          "key": "devices.search",
+          "line": 251
+        },
+        {
+          "key": "devices.searchPlaceholder",
+          "line": 252
+        },
+        {
+          "key": "devices.noMatch",
+          "line": 253
+        },
+        {
+          "key": "devices.rename",
+          "line": 254
+        },
+        {
+          "key": "devices.forget",
+          "line": 255
+        },
+        {
+          "key": "devices.removed",
+          "line": 256
+        },
+        {
+          "key": "devices.undo",
+          "line": 257
+        },
+        {
+          "key": "devices.open",
+          "line": 258
+        },
+        {
+          "key": "devices.known",
+          "line": 259
+        },
+        {
+          "key": "devices.terminal",
+          "line": 260
+        },
+        {
+          "key": "preset.saver",
+          "line": 263
+        },
+        {
+          "key": "preset.saver.desc",
+          "line": 264
+        },
+        {
+          "key": "preset.balanced",
+          "line": 265
+        },
+        {
+          "key": "preset.balanced.desc",
+          "line": 266
+        },
+        {
+          "key": "preset.smooth",
+          "line": 267
+        },
+        {
+          "key": "preset.smooth.desc",
+          "line": 268
+        },
+        {
+          "key": "preset.hd",
+          "line": 269
+        },
+        {
+          "key": "preset.hd.desc",
+          "line": 270
+        },
+        {
+          "key": "preset.native",
+          "line": 271
+        },
+        {
+          "key": "preset.native.desc",
+          "line": 272
+        },
+        {
+          "key": "codec.hint.h264",
+          "line": 273
+        },
+        {
+          "key": "codec.hint.h265",
+          "line": 275
+        },
+        {
+          "key": "codec.hint.av1",
+          "line": 276
+        },
+        {
+          "key": "grid.summary",
+          "line": 279
+        },
+        {
+          "key": "grid.add",
+          "line": 280
+        },
+        {
+          "key": "grid.open",
+          "line": 281
+        },
+        {
+          "key": "quality.title",
+          "line": 284
+        },
+        {
+          "key": "quality.preset",
+          "line": 285
+        },
+        {
+          "key": "quality.custom",
+          "line": 286
+        },
+        {
+          "key": "quality.resolution",
+          "line": 287
+        },
+        {
+          "key": "quality.native",
+          "line": 288
+        },
+        {
+          "key": "quality.local",
+          "line": 289
+        },
+        {
+          "key": "quality.enhance",
+          "line": 290
+        },
+        {
+          "key": "quality.enhance.off",
+          "line": 291
+        },
+        {
+          "key": "quality.enhance.low",
+          "line": 292
+        },
+        {
+          "key": "quality.enhance.medium",
+          "line": 293
+        },
+        {
+          "key": "quality.enhance.high",
+          "line": 294
+        },
+        {
+          "key": "quality.enhance.hint",
+          "line": 295
+        },
+        {
+          "key": "quality.fps",
+          "line": 296
+        },
+        {
+          "key": "quality.bitrate",
+          "line": 297
+        },
+        {
+          "key": "quality.idleHint",
+          "line": 298
+        },
+        {
+          "key": "quality.codec",
+          "line": 299
+        },
+        {
+          "key": "quality.noDecoder",
+          "line": 300
+        },
+        {
+          "key": "quality.noEncoder",
+          "line": 301
+        },
+        {
+          "key": "quality.adaptive",
+          "line": 302
+        },
+        {
+          "key": "quality.adaptiveHint",
+          "line": 303
+        },
+        {
+          "key": "quality.encoder",
+          "line": 304
+        },
+        {
+          "key": "quality.hardware",
+          "line": 305
+        },
+        {
+          "key": "quality.software",
+          "line": 306
+        },
+        {
+          "key": "session.hwEncoding",
+          "line": 309
+        },
+        {
+          "key": "session.swEncoding",
+          "line": 310
+        },
+        {
+          "key": "session.syncTitle",
+          "line": 311
+        },
+        {
+          "key": "session.sync",
+          "line": 312
+        },
+        {
+          "key": "session.direct",
+          "line": 313
+        },
+        {
+          "key": "session.relayed",
+          "line": 314
+        },
+        {
+          "key": "session.pathTitle",
+          "line": 315
+        },
+        {
+          "key": "session.switchSession",
+          "line": 316
+        },
+        {
+          "key": "session.switchDisplay",
+          "line": 317
+        },
+        {
+          "key": "session.display",
+          "line": 318
+        },
+        {
+          "key": "session.primary",
+          "line": 319
+        },
+        {
+          "key": "session.allDisplays",
+          "line": 320
+        },
+        {
+          "key": "session.showAll",
+          "line": 321
+        },
+        {
+          "key": "session.showAllHint",
+          "line": 322
+        },
+        {
+          "key": "session.showAllLimit",
+          "line": 323
+        },
+        {
+          "key": "session.popOut",
+          "line": 324
+        },
+        {
+          "key": "session.popIn",
+          "line": 325
+        },
+        {
+          "key": "session.inWindow",
+          "line": 326
+        },
+        {
+          "key": "session.popOutHint",
+          "line": 327
+        },
+        {
+          "key": "session.popOutFailed",
+          "line": 328
+        },
+        {
+          "key": "session.popoutClosedHint",
+          "line": 329
+        },
+        {
+          "key": "session.quality",
+          "line": 330
+        },
+        {
+          "key": "session.shortcuts",
+          "line": 331
+        },
+        {
+          "key": "session.swapCtrlCommand",
+          "line": 332
+        },
+        {
+          "key": "session.clipboard",
+          "line": 333
+        },
+        {
+          "key": "session.clipSync",
+          "line": 334
+        },
+        {
+          "key": "session.clipSyncHint",
+          "line": 335
+        },
+        {
+          "key": "session.clipSyncHintWeb",
+          "line": 336
+        },
+        {
+          "key": "session.clipType",
+          "line": 337
+        },
+        {
+          "key": "session.clipTypeHint",
+          "line": 338
+        },
+        {
+          "key": "session.clipFilesHint",
+          "line": 339
+        },
+        {
+          "key": "session.clipFilesHintWeb",
+          "line": 340
+        },
+        {
+          "key": "session.remoteFiles",
+          "line": 341
+        },
+        {
+          "key": "session.download",
+          "line": 342
+        },
+        {
+          "key": "session.downloading",
+          "line": 343
+        },
+        {
+          "key": "session.filesOffered",
+          "line": 344
+        },
+        {
+          "key": "session.dropFiles",
+          "line": 345
+        },
+        {
+          "key": "session.sound",
+          "line": 346
+        },
+        {
+          "key": "session.soundMuted",
+          "line": 347
+        },
+        {
+          "key": "session.playSound",
+          "line": 348
+        },
+        {
+          "key": "session.avSync",
+          "line": 349
+        },
+        {
+          "key": "session.avSyncHint",
+          "line": 350
+        },
+        {
+          "key": "session.mic",
+          "line": 351
+        },
+        {
+          "key": "session.micOn",
+          "line": 352
+        },
+        {
+          "key": "session.privacy",
+          "line": 353
+        },
+        {
+          "key": "session.privacyOn",
+          "line": 354
+        },
+        {
+          "key": "session.gamepad",
+          "line": 355
+        },
+        {
+          "key": "session.gamepadOn",
+          "line": 356
+        },
+        {
+          "key": "session.mouse",
+          "line": 357
+        },
+        {
+          "key": "session.mouseLocked",
+          "line": 358
+        },
+        {
+          "key": "session.clickToLock",
+          "line": 359
+        },
+        {
+          "key": "session.nativeWindow",
+          "line": 360
+        },
+        {
+          "key": "session.openNativeWindow",
+          "line": 361
+        },
+        {
+          "key": "mouse.title",
+          "line": 362
+        },
+        {
+          "key": "mouse.auto",
+          "line": 363
+        },
+        {
+          "key": "mouse.auto.hint",
+          "line": 364
+        },
+        {
+          "key": "mouse.desktop",
+          "line": 365
+        },
+        {
+          "key": "mouse.desktop.hint",
+          "line": 366
+        },
+        {
+          "key": "mouse.game",
+          "line": 367
+        },
+        {
+          "key": "mouse.game.hint",
+          "line": 368
+        },
+        {
+          "key": "mouse.localCursor",
+          "line": 369
+        },
+        {
+          "key": "mouse.localCursor.hint",
+          "line": 370
+        },
+        {
+          "key": "mouse.localCursor.game",
+          "line": 371
+        },
+        {
+          "key": "mouse.footer",
+          "line": 372
+        },
+        {
+          "key": "scale.title",
+          "line": 373
+        },
+        {
+          "key": "scale.zoomTitle",
+          "line": 374
+        },
+        {
+          "key": "scale.fit",
+          "line": 375
+        },
+        {
+          "key": "scale.native",
+          "line": 376
+        },
+        {
+          "key": "scale.zoomPercent",
+          "line": 377
+        },
+        {
+          "key": "scale.zoomScrollbar",
+          "line": 378
+        },
+        {
+          "key": "scale.scrollStyle",
+          "line": 379
+        },
+        {
+          "key": "scroll.auto",
+          "line": 380
+        },
+        {
+          "key": "scroll.bar",
+          "line": 381
+        },
+        {
+          "key": "scroll.edge",
+          "line": 382
+        },
+        {
+          "key": "session.fullscreen",
+          "line": 383
+        },
+        {
+          "key": "session.exitFullscreen",
+          "line": 384
+        },
+        {
+          "key": "session.disconnect",
+          "line": 385
+        },
+        {
+          "key": "session.reconnectFailed",
+          "line": 386
+        },
+        {
+          "key": "session.lost",
+          "line": 387
+        },
+        {
+          "key": "session.ended",
+          "line": 388
+        },
+        {
+          "key": "session.reconnect",
+          "line": 389
+        },
+        {
+          "key": "session.pairAndReconnect",
+          "line": 390
+        },
+        {
+          "key": "session.safety",
+          "line": 391
+        },
+        {
+          "key": "session.safetyHint",
+          "line": 392
+        },
+        {
+          "key": "session.close",
+          "line": 393
+        },
+        {
+          "key": "session.reconnecting",
+          "line": 394
+        },
+        {
+          "key": "session.connecting",
+          "line": 395
+        },
+        {
+          "key": "session.waiting",
+          "line": 396
+        },
+        {
+          "key": "action.back",
+          "line": 398
+        },
+        {
+          "key": "action.home",
+          "line": 399
+        },
+        {
+          "key": "action.recents",
+          "line": 400
+        },
+        {
+          "key": "action.notifications",
+          "line": 401
+        },
+        {
+          "key": "action.quickSettings",
+          "line": 402
+        },
+        {
+          "key": "action.screenshot",
+          "line": 403
+        },
+        {
+          "key": "action.lockScreen",
+          "line": 404
+        },
+        {
+          "key": "action.powerMenu",
+          "line": 405
+        },
+        {
+          "key": "action.volumeUp",
+          "line": 406
+        },
+        {
+          "key": "action.volumeDown",
+          "line": 407
+        },
+        {
+          "key": "session.waitingHint",
+          "line": 408
+        },
+        {
+          "key": "session.attempt",
+          "line": 409
+        },
+        {
+          "key": "session.noClipboard",
+          "line": 410
+        },
+        {
+          "key": "session.typed",
+          "line": 411
+        },
+        {
+          "key": "terminal.label",
+          "line": 414
+        },
+        {
+          "key": "terminal.opening",
+          "line": 415
+        },
+        {
+          "key": "terminal.exited",
+          "line": 416
+        },
+        {
+          "key": "terminal.failed",
+          "line": 418
+        },
+        {
+          "key": "terminal.restart",
+          "line": 419
+        },
+        {
+          "key": "terminal.gap",
+          "line": 420
+        },
+        {
+          "key": "terminal.newShell",
+          "line": 421
+        },
+        {
+          "key": "terminal.expired",
+          "line": 422
+        },
+        {
+          "key": "terminal.fontSmaller",
+          "line": 423
+        },
+        {
+          "key": "terminal.fontLarger",
+          "line": 424
+        },
+        {
+          "key": "terminal.help",
+          "line": 425
+        },
+        {
+          "key": "terminal.helpMac",
+          "line": 426
+        },
+        {
+          "key": "terminal.error.unavailable",
+          "line": 427
+        },
+        {
+          "key": "terminal.error.noUser",
+          "line": 428
+        },
+        {
+          "key": "terminal.error.tooMany",
+          "line": 429
+        },
+        {
+          "key": "terminal.error.expired",
+          "line": 430
+        },
+        {
+          "key": "terminal.error.spawnFailed",
+          "line": 431
+        },
+        {
+          "key": "audio.muted",
+          "line": 434
+        },
+        {
+          "key": "audio.jitter",
+          "line": 435
+        },
+        {
+          "key": "audio.remote",
+          "line": 436
+        },
+        {
+          "key": "sync.needSound",
+          "line": 437
+        },
+        {
+          "key": "sync.waiting",
+          "line": 438
+        },
+        {
+          "key": "sync.audioLate",
+          "line": 439
+        },
+        {
+          "key": "sync.videoLate",
+          "line": 440
+        },
+        {
+          "key": "sync.wasAudioLate",
+          "line": 441
+        },
+        {
+          "key": "sync.wasVideoLate",
+          "line": 442
+        },
+        {
+          "key": "sync.audioDelayed",
+          "line": 443
+        },
+        {
+          "key": "sync.videoDelayed",
+          "line": 444
+        },
+        {
+          "key": "mic.send",
+          "line": 447
+        },
+        {
+          "key": "mic.ready",
+          "line": 448
+        },
+        {
+          "key": "mic.live",
+          "line": 449
+        },
+        {
+          "key": "mic.macPermission",
+          "line": 450
+        },
+        {
+          "key": "mic.noDevice",
+          "line": 451
+        },
+        {
+          "key": "mic.steamMissing",
+          "line": 452
+        },
+        {
+          "key": "mic.preparing",
+          "line": 453
+        },
+        {
+          "key": "mic.preparingSteam",
+          "line": 454
+        },
+        {
+          "key": "mic.setupFailed",
+          "line": 455
+        },
+        {
+          "key": "mic.busy",
+          "line": 456
+        },
+        {
+          "key": "mic.failed",
+          "line": 457
+        },
+        {
+          "key": "mic.local.unsupported",
+          "line": 458
+        },
+        {
+          "key": "mic.local.denied",
+          "line": 459
+        },
+        {
+          "key": "mic.local.noDevice",
+          "line": 460
+        },
+        {
+          "key": "mic.local.failed",
+          "line": 461
+        },
+        {
+          "key": "privacy.toggle",
+          "line": 464
+        },
+        {
+          "key": "privacy.off",
+          "line": 465
+        },
+        {
+          "key": "privacy.starting",
+          "line": 466
+        },
+        {
+          "key": "privacy.on",
+          "line": 467
+        },
+        {
+          "key": "privacy.failed",
+          "line": 468
+        },
+        {
+          "key": "privacy.unavailable",
+          "line": 469
+        },
+        {
+          "key": "privacy.notAllowed",
+          "line": 470
+        },
+        {
+          "key": "privacy.note",
+          "line": 471
+        },
+        {
+          "key": "privacy.offMac",
+          "line": 473
+        },
+        {
+          "key": "privacy.startingMac",
+          "line": 474
+        },
+        {
+          "key": "privacy.unavailableMac",
+          "line": 475
+        },
+        {
+          "key": "gamepad.send",
+          "line": 478
+        },
+        {
+          "key": "gamepad.ready",
+          "line": 479
+        },
+        {
+          "key": "gamepad.noDriverWindows",
+          "line": 480
+        },
+        {
+          "key": "gamepad.noDriverLinux",
+          "line": 481
+        },
+        {
+          "key": "gamepad.noPermission",
+          "line": 482
+        },
+        {
+          "key": "gamepad.failed",
+          "line": 483
+        },
+        {
+          "key": "gamepad.unsupported",
+          "line": 484
+        },
+        {
+          "key": "gamepad.unsupportedMac",
+          "line": 485
+        },
+        {
+          "key": "gamepad.pads",
+          "line": 486
+        },
+        {
+          "key": "gamepad.pad",
+          "line": 487
+        },
+        {
+          "key": "gamepad.noRumble",
+          "line": 488
+        },
+        {
+          "key": "gamepad.note",
+          "line": 489
+        },
+        {
+          "key": "combo.winStart",
+          "line": 492
+        },
+        {
+          "key": "combo.altTab",
+          "line": 493
+        },
+        {
+          "key": "combo.winD",
+          "line": 494
+        },
+        {
+          "key": "combo.winE",
+          "line": 495
+        },
+        {
+          "key": "combo.winV",
+          "line": 496
+        },
+        {
+          "key": "combo.winR",
+          "line": 497
+        },
+        {
+          "key": "combo.taskManager",
+          "line": 498
+        },
+        {
+          "key": "combo.altF4",
+          "line": 499
+        },
+        {
+          "key": "combo.printScreen",
+          "line": 500
+        },
+        {
+          "key": "combo.super",
+          "line": 501
+        },
+        {
+          "key": "combo.superD",
+          "line": 502
+        },
+        {
+          "key": "combo.terminal",
+          "line": 503
+        },
+        {
+          "key": "combo.altF2",
+          "line": 504
+        },
+        {
+          "key": "combo.superL",
+          "line": 505
+        },
+        {
+          "key": "combo.cmdTab",
+          "line": 506
+        },
+        {
+          "key": "combo.spotlight",
+          "line": 507
+        },
+        {
+          "key": "combo.missionControl",
+          "line": 508
+        },
+        {
+          "key": "combo.forceQuit",
+          "line": 509
+        },
+        {
+          "key": "combo.cmdQ",
+          "line": 510
+        },
+        {
+          "key": "combo.lockMac",
+          "line": 511
+        },
+        {
+          "key": "combo.screenshotMac",
+          "line": 512
+        },
+        {
+          "key": "notice.noDisplays",
+          "line": 515
+        },
+        {
+          "key": "notice.wayland",
+          "line": 516
+        },
+        {
+          "key": "notice.captureFailed",
+          "line": 517
+        },
+        {
+          "key": "notice.audioFailed",
+          "line": 518
+        },
+        {
+          "key": "notice.missingPermissions",
+          "line": 520
+        },
+        {
+          "key": "notice.awdl",
+          "line": 526
+        },
+        {
+          "key": "notice.windowsToGo",
+          "line": 528
+        },
+        {
+          "key": "notice.h264Undecodable",
+          "line": 531
+        },
+        {
+          "key": "notice.codecFallback",
+          "line": 532
+        },
+        {
+          "key": "notice.noOpus",
+          "line": 533
+        },
+        {
+          "key": "notice.iosViewOnly",
+          "line": 534
+        },
+        {
+          "key": "notice.androidNoInput",
+          "line": 535
+        },
+        {
+          "key": "notice.fileError",
+          "line": 536
+        },
+        {
+          "key": "notice.filesUnsupported",
+          "line": 537
+        },
+        {
+          "key": "notice.gamepadUnavailable",
+          "line": 538
+        },
+        {
+          "key": "fileError.notFound",
+          "line": 539
+        },
+        {
+          "key": "fileError.denied",
+          "line": 540
+        },
+        {
+          "key": "fileError.changed",
+          "line": 541
+        },
+        {
+          "key": "fileError.io",
+          "line": 542
+        },
+        {
+          "key": "fileError.tooLarge",
+          "line": 543
+        },
+        {
+          "key": "fileError.expired",
+          "line": 544
+        },
+        {
+          "key": "fileError.invalid",
+          "line": 545
+        },
+        {
+          "key": "fileError.busy",
+          "line": 546
+        },
+        {
+          "key": "fileError.tooMany",
+          "line": 547
+        },
+        {
+          "key": "fileError.closed",
+          "line": 548
+        },
+        {
+          "key": "web.insecure.title",
+          "line": 551
+        },
+        {
+          "key": "web.insecure.body",
+          "line": 552
+        },
+        {
+          "key": "web.insecure.cert",
+          "line": 553
+        },
+        {
+          "key": "web.unsupported.title",
+          "line": 554
+        },
+        {
+          "key": "web.unsupported.body",
+          "line": 555
+        },
+        {
+          "key": "problem.serverUnreachable",
+          "line": 558
+        },
+        {
+          "key": "problem.certMismatch",
+          "line": 559
+        },
+        {
+          "key": "problem.incompatible",
+          "line": 560
+        },
+        {
+          "key": "problem.serverLost",
+          "line": 562
+        },
+        {
+          "key": "problem.notConnected",
+          "line": 564
+        },
+        {
+          "key": "problem.invalidCode",
+          "line": 565
+        },
+        {
+          "key": "problem.codeNotFound",
+          "line": 566
+        },
+        {
+          "key": "problem.rateLimited",
+          "line": 567
+        },
+        {
+          "key": "problem.hostBusy",
+          "line": 568
+        },
+        {
+          "key": "problem.serverTimeout",
+          "line": 569
+        },
+        {
+          "key": "problem.hostOffline",
+          "line": 570
+        },
+        {
+          "key": "problem.hostKeyChanged",
+          "line": 572
+        },
+        {
+          "key": "problem.pairingRequired",
+          "line": 574
+        },
+        {
+          "key": "problem.pairingFailed",
+          "line": 575
+        },
+        {
+          "key": "problem.pairingUnavailable",
+          "line": 576
+        },
+        {
+          "key": "problem.peerIncompatible",
+          "line": 577
+        },
+        {
+          "key": "problem.terminalUnavailable",
+          "line": 579
+        },
+        {
+          "key": "problem.hostEnded",
+          "line": 581
+        },
+        {
+          "key": "problem.hostUnresponsive",
+          "line": 582
+        },
+        {
+          "key": "problem.kicked",
+          "line": 583
+        },
+        {
+          "key": "problem.codeChanged",
+          "line": 584
+        },
+        {
+          "key": "problem.sessionEnded",
+          "line": 585
+        },
+        {
+          "key": "problem.noSession",
+          "line": 587
+        },
+        {
+          "key": "problem.noClipboardText",
+          "line": 588
+        },
+        {
+          "key": "problem.failed",
+          "line": 589
+        },
+        {
+          "key": "problem.consoleLost",
+          "line": 590
+        },
+        {
+          "key": "problem.clipboardBlocked",
+          "line": 591
+        }
+      ]
+    },
+    {
+      "language": "en",
+      "source": "client/src/locales/en.ts",
+      "entries": [
+        {
+          "key": "app.title",
+          "line": 6
+        },
+        {
+          "key": "control.title",
+          "line": 7
+        },
+        {
+          "key": "control.nextDisplay",
+          "line": 8
+        },
+        {
+          "key": "control.window",
+          "line": 9
+        },
+        {
+          "key": "control.sound",
+          "line": 10
+        },
+        {
+          "key": "control.security",
+          "line": 11
+        },
+        {
+          "key": "control.peripherals",
+          "line": 12
+        },
+        {
+          "key": "control.tools",
+          "line": 13
+        },
+        {
+          "key": "control.back",
+          "line": 14
+        },
+        {
+          "key": "control.volume",
+          "line": 15
+        },
+        {
+          "key": "control.volumeHint",
+          "line": 16
+        },
+        {
+          "key": "session.hideToolbar",
+          "line": 17
+        },
+        {
+          "key": "session.showToolbar",
+          "line": 18
+        },
+        {
+          "key": "session.switchingDisplay",
+          "line": 19
+        },
+        {
+          "key": "workspace.brandHint",
+          "line": 20
+        },
+        {
+          "key": "workspace.connect",
+          "line": 21
+        },
+        {
+          "key": "workspace.overview",
+          "line": 22
+        },
+        {
+          "key": "workspace.connectHint",
+          "line": 23
+        },
+        {
+          "key": "workspace.codeHint",
+          "line": 24
+        },
+        {
+          "key": "workspace.inputHint",
+          "line": 25
+        },
+        {
+          "key": "workspace.addPairing",
+          "line": 26
+        },
+        {
+          "key": "workspace.allowAccess",
+          "line": 27
+        },
+        {
+          "key": "workspace.allowHint",
+          "line": 28
+        },
+        {
+          "key": "workspace.shareHint",
+          "line": 29
+        },
+        {
+          "key": "workspace.savedHint",
+          "line": 30
+        },
+        {
+          "key": "workspace.noResults",
+          "line": 31
+        },
+        {
+          "key": "workspace.noDevices",
+          "line": 32
+        },
+        {
+          "key": "workspace.connectDevice",
+          "line": 33
+        },
+        {
+          "key": "workspace.sessionWindows",
+          "line": 34
+        },
+        {
+          "key": "workspace.shortcutsHint",
+          "line": 35
+        },
+        {
+          "key": "workspace.showWindow",
+          "line": 36
+        },
+        {
+          "key": "workspace.openWindow",
+          "line": 37
+        },
+        {
+          "key": "workspace.disconnectWindow",
+          "line": 38
+        },
+        {
+          "key": "workspace.deviceOffline",
+          "line": 39
+        },
+        {
+          "key": "share.import",
+          "line": 40
+        },
+        {
+          "key": "share.cancel",
+          "line": 41
+        },
+        {
+          "key": "share.pasteText",
+          "line": 42
+        },
+        {
+          "key": "share.importText",
+          "line": 43
+        },
+        {
+          "key": "share.importPlaceholder",
+          "line": 44
+        },
+        {
+          "key": "share.fill",
+          "line": 45
+        },
+        {
+          "key": "share.imported",
+          "line": 46
+        },
+        {
+          "key": "share.invalid",
+          "line": 47
+        },
+        {
+          "key": "share.copy",
+          "line": 48
+        },
+        {
+          "key": "share.copied",
+          "line": 49
+        },
+        {
+          "key": "share.failed",
+          "line": 50
+        },
+        {
+          "key": "quality.customHint",
+          "line": 51
+        },
+        {
+          "key": "quality.customFps",
+          "line": 52
+        },
+        {
+          "key": "quality.customBitrate",
+          "line": 53
+        },
+        {
+          "key": "quality.customLimits",
+          "line": 54
+        },
+        {
+          "key": "quality.customSummary",
+          "line": 55
+        },
+        {
+          "key": "common.connecting",
+          "line": 56
+        },
+        {
+          "key": "common.disconnected",
+          "line": 58
+        },
+        {
+          "key": "common.disconnect",
+          "line": 59
+        },
+        {
+          "key": "common.reconnecting",
+          "line": 60
+        },
+        {
+          "key": "common.waiting",
+          "line": 61
+        },
+        {
+          "key": "common.thisComputer",
+          "line": 62
+        },
+        {
+          "key": "tabs.new",
+          "line": 63
+        },
+        {
+          "key": "tabs.newTip",
+          "line": 65
+        },
+        {
+          "key": "tabs.grid",
+          "line": 66
+        },
+        {
+          "key": "tabs.closeSession",
+          "line": 67
+        },
+        {
+          "key": "tabs.closeDraft",
+          "line": 68
+        },
+        {
+          "key": "window.minimize",
+          "line": 69
+        },
+        {
+          "key": "window.maximize",
+          "line": 70
+        },
+        {
+          "key": "window.restore",
+          "line": 71
+        },
+        {
+          "key": "window.close",
+          "line": 72
+        },
+        {
+          "key": "server.title",
+          "line": 73
+        },
+        {
+          "key": "settings.forceRelay",
+          "line": 74
+        },
+        {
+          "key": "settings.forceRelayHint",
+          "line": 75
+        },
+        {
+          "key": "server.connected",
+          "line": 76
+        },
+        {
+          "key": "server.connecting",
+          "line": 77
+        },
+        {
+          "key": "server.disconnected",
+          "line": 78
+        },
+        {
+          "key": "server.short.connected",
+          "line": 79
+        },
+        {
+          "key": "server.short.connecting",
+          "line": 80
+        },
+        {
+          "key": "server.short.offline",
+          "line": 81
+        },
+        {
+          "key": "server.hint",
+          "line": 82
+        },
+        {
+          "key": "server.address",
+          "line": 83
+        },
+        {
+          "key": "server.retrying",
+          "line": 84
+        },
+        {
+          "key": "server.retryLater",
+          "line": 85
+        },
+        {
+          "key": "server.unpinned",
+          "line": 86
+        },
+        {
+          "key": "server.unpinnedHint",
+          "line": 87
+        },
+        {
+          "key": "server.edit",
+          "line": 88
+        },
+        {
+          "key": "server.editHint",
+          "line": 89
+        },
+        {
+          "key": "server.fingerprint",
+          "line": 90
+        },
+        {
+          "key": "server.optional",
+          "line": 91
+        },
+        {
+          "key": "server.fingerprintPlaceholder",
+          "line": 92
+        },
+        {
+          "key": "server.invalidAddress",
+          "line": 93
+        },
+        {
+          "key": "server.invalidFingerprint",
+          "line": 94
+        },
+        {
+          "key": "server.pinnedHint",
+          "line": 95
+        },
+        {
+          "key": "server.unpinnedEditHint",
+          "line": 96
+        },
+        {
+          "key": "server.remembered",
+          "line": 97
+        },
+        {
+          "key": "server.pinRemembered",
+          "line": 98
+        },
+        {
+          "key": "server.applyHint",
+          "line": 99
+        },
+        {
+          "key": "server.useDefault",
+          "line": 100
+        },
+        {
+          "key": "server.useDefaultHint",
+          "line": 101
+        },
+        {
+          "key": "server.save",
+          "line": 102
+        },
+        {
+          "key": "settings.description",
+          "line": 103
+        },
+        {
+          "key": "settings.appearance",
+          "line": 105
+        },
+        {
+          "key": "settings.appearanceHint",
+          "line": 106
+        },
+        {
+          "key": "settings.theme",
+          "line": 107
+        },
+        {
+          "key": "settings.theme.system",
+          "line": 108
+        },
+        {
+          "key": "settings.theme.light",
+          "line": 109
+        },
+        {
+          "key": "settings.theme.dark",
+          "line": 110
+        },
+        {
+          "key": "settings.host",
+          "line": 111
+        },
+        {
+          "key": "settings.hostHint",
+          "line": 112
+        },
+        {
+          "key": "settings.codes",
+          "line": 113
+        },
+        {
+          "key": "settings.codesHint",
+          "line": 114
+        },
+        {
+          "key": "settings.connection",
+          "line": 115
+        },
+        {
+          "key": "settings.connectionHint",
+          "line": 116
+        },
+        {
+          "key": "settings.network",
+          "line": 117
+        },
+        {
+          "key": "settings.help",
+          "line": 118
+        },
+        {
+          "key": "server.showAddress",
+          "line": 119
+        },
+        {
+          "key": "server.hideAddress",
+          "line": 120
+        },
+        {
+          "key": "server.show",
+          "line": 121
+        },
+        {
+          "key": "server.hide",
+          "line": 122
+        },
+        {
+          "key": "server.connectionFailed",
+          "line": 123
+        },
+        {
+          "key": "menu.title",
+          "line": 124
+        },
+        {
+          "key": "menu.version",
+          "line": 126
+        },
+        {
+          "key": "menu.versionWeb",
+          "line": 127
+        },
+        {
+          "key": "menu.name",
+          "line": 128
+        },
+        {
+          "key": "menu.nameHintWeb",
+          "line": 129
+        },
+        {
+          "key": "menu.language",
+          "line": 130
+        },
+        {
+          "key": "menu.lockOnEnd",
+          "line": 131
+        },
+        {
+          "key": "menu.autostart",
+          "line": 132
+        },
+        {
+          "key": "menu.autostartAtSignIn",
+          "line": 133
+        },
+        {
+          "key": "menu.hostUnavailable",
+          "line": 134
+        },
+        {
+          "key": "menu.saveHostSettingFailed",
+          "line": 135
+        },
+        {
+          "key": "menu.copyCode",
+          "line": 136
+        },
+        {
+          "key": "menu.newCode",
+          "line": 137
+        },
+        {
+          "key": "menu.copyPairing",
+          "line": 138
+        },
+        {
+          "key": "menu.newPairing",
+          "line": 139
+        },
+        {
+          "key": "menu.confirmNewCode",
+          "line": 140
+        },
+        {
+          "key": "devices.pairedControllers",
+          "line": 141
+        },
+        {
+          "key": "devices.state.online",
+          "line": 142
+        },
+        {
+          "key": "devices.state.offline",
+          "line": 143
+        },
+        {
+          "key": "devices.state.unknown",
+          "line": 144
+        },
+        {
+          "key": "devices.state.unpaired",
+          "line": 145
+        },
+        {
+          "key": "devices.lastSeen",
+          "line": 146
+        },
+        {
+          "key": "devices.now",
+          "line": 147
+        },
+        {
+          "key": "devices.noLastSeen",
+          "line": 148
+        },
+        {
+          "key": "devices.previewConnect",
+          "line": 149
+        },
+        {
+          "key": "devices.previewAlt",
+          "line": 150
+        },
+        {
+          "key": "devices.previewLoading",
+          "line": 151
+        },
+        {
+          "key": "devices.previewUnavailable",
+          "line": 152
+        },
+        {
+          "key": "devices.clickPreview",
+          "line": 153
+        },
+        {
+          "key": "devices.snapshotAt",
+          "line": 154
+        },
+        {
+          "key": "devices.connectionDisabled",
+          "line": 155
+        },
+        {
+          "key": "devices.unknownHint",
+          "line": 156
+        },
+        {
+          "key": "devices.repair",
+          "line": 157
+        },
+        {
+          "key": "devices.unnamedController",
+          "line": 158
+        },
+        {
+          "key": "devices.controllerIdentity",
+          "line": 159
+        },
+        {
+          "key": "devices.pairedAt",
+          "line": 160
+        },
+        {
+          "key": "devices.revokePairing",
+          "line": 161
+        },
+        {
+          "key": "devices.confirmRevokePairing",
+          "line": 162
+        },
+        {
+          "key": "devices.revokePairingFailed",
+          "line": 163
+        },
+        {
+          "key": "menu.hostActionSaved",
+          "line": 164
+        },
+        {
+          "key": "menu.hostActionFailed",
+          "line": 165
+        },
+        {
+          "key": "menu.config",
+          "line": 166
+        },
+        {
+          "key": "menu.configHint",
+          "line": 167
+        },
+        {
+          "key": "menu.copy",
+          "line": 168
+        },
+        {
+          "key": "menu.copied",
+          "line": 169
+        },
+        {
+          "key": "menu.shortcuts",
+          "line": 170
+        },
+        {
+          "key": "menu.shortcutsHint",
+          "line": 171
+        },
+        {
+          "key": "shortcut.newTab",
+          "line": 172
+        },
+        {
+          "key": "shortcut.closeTab",
+          "line": 173
+        },
+        {
+          "key": "shortcut.nextTab",
+          "line": 174
+        },
+        {
+          "key": "shortcut.reopen",
+          "line": 175
+        },
+        {
+          "key": "shortcut.nthTab",
+          "line": 176
+        },
+        {
+          "key": "update.title",
+          "line": 177
+        },
+        {
+          "key": "update.badge",
+          "line": 179
+        },
+        {
+          "key": "update.idle",
+          "line": 180
+        },
+        {
+          "key": "update.checking",
+          "line": 181
+        },
+        {
+          "key": "update.upToDate",
+          "line": 182
+        },
+        {
+          "key": "update.available",
+          "line": 183
+        },
+        {
+          "key": "update.downloading",
+          "line": 184
+        },
+        {
+          "key": "update.installing",
+          "line": 185
+        },
+        {
+          "key": "update.failedCheck",
+          "line": 186
+        },
+        {
+          "key": "update.failedInstall",
+          "line": 187
+        },
+        {
+          "key": "update.prereleaseBadge",
+          "line": 188
+        },
+        {
+          "key": "update.check",
+          "line": 189
+        },
+        {
+          "key": "update.install",
+          "line": 190
+        },
+        {
+          "key": "update.download",
+          "line": 191
+        },
+        {
+          "key": "update.retry",
+          "line": 192
+        },
+        {
+          "key": "update.notes",
+          "line": 193
+        },
+        {
+          "key": "update.restartHint",
+          "line": 194
+        },
+        {
+          "key": "update.manualHint",
+          "line": 195
+        },
+        {
+          "key": "update.channel",
+          "line": 196
+        },
+        {
+          "key": "update.channel.stable",
+          "line": 197
+        },
+        {
+          "key": "update.channel.prerelease",
+          "line": 198
+        },
+        {
+          "key": "update.channelHint.stable",
+          "line": 199
+        },
+        {
+          "key": "update.channelHint.prerelease",
+          "line": 200
+        },
+        {
+          "key": "update.auto",
+          "line": 201
+        },
+        {
+          "key": "update.autoHint",
+          "line": 202
+        },
+        {
+          "key": "update.problem.network",
+          "line": 203
+        },
+        {
+          "key": "update.problem.corrupted",
+          "line": 204
+        },
+        {
+          "key": "update.problem.declined",
+          "line": 205
+        },
+        {
+          "key": "update.problem.noPermission",
+          "line": 206
+        },
+        {
+          "key": "update.problem.install",
+          "line": 207
+        },
+        {
+          "key": "confirm.close.title",
+          "line": 208
+        },
+        {
+          "key": "confirm.close.body",
+          "line": 210
+        },
+        {
+          "key": "confirm.close.ok",
+          "line": 212
+        },
+        {
+          "key": "confirm.cancel",
+          "line": 213
+        },
+        {
+          "key": "connect.title",
+          "line": 214
+        },
+        {
+          "key": "connect.hint",
+          "line": 216
+        },
+        {
+          "key": "connect.prefer",
+          "line": 217
+        },
+        {
+          "key": "connect.busy",
+          "line": 218
+        },
+        {
+          "key": "connect.waitServer",
+          "line": 219
+        },
+        {
+          "key": "connect.go",
+          "line": 220
+        },
+        {
+          "key": "connect.code",
+          "line": 221
+        },
+        {
+          "key": "connect.quality",
+          "line": 222
+        },
+        {
+          "key": "connect.clear",
+          "line": 223
+        },
+        {
+          "key": "connect.pairing",
+          "line": 224
+        },
+        {
+          "key": "connect.pairingHint",
+          "line": 225
+        },
+        {
+          "key": "connect.customQuality",
+          "line": 226
+        },
+        {
+          "key": "connect.terminal",
+          "line": 227
+        },
+        {
+          "key": "connect.terminalTip",
+          "line": 228
+        },
+        {
+          "key": "devices.title",
+          "line": 229
+        },
+        {
+          "key": "devices.showPairing",
+          "line": 231
+        },
+        {
+          "key": "devices.hidePairing",
+          "line": 232
+        },
+        {
+          "key": "devices.pairingPaused",
+          "line": 233
+        },
+        {
+          "key": "devices.incoming",
+          "line": 234
+        },
+        {
+          "key": "devices.showSession",
+          "line": 235
+        },
+        {
+          "key": "devices.saveAlias",
+          "line": 236
+        },
+        {
+          "key": "devices.nameLabel",
+          "line": 237
+        },
+        {
+          "key": "devices.enterDesktop",
+          "line": 238
+        },
+        {
+          "key": "devices.confirmRemove",
+          "line": 239
+        },
+        {
+          "key": "devices.hint",
+          "line": 240
+        },
+        {
+          "key": "devices.hintWeb",
+          "line": 241
+        },
+        {
+          "key": "devices.empty",
+          "line": 242
+        },
+        {
+          "key": "devices.search",
+          "line": 243
+        },
+        {
+          "key": "devices.searchPlaceholder",
+          "line": 244
+        },
+        {
+          "key": "devices.noMatch",
+          "line": 245
+        },
+        {
+          "key": "devices.rename",
+          "line": 246
+        },
+        {
+          "key": "devices.forget",
+          "line": 247
+        },
+        {
+          "key": "devices.removed",
+          "line": 248
+        },
+        {
+          "key": "devices.undo",
+          "line": 249
+        },
+        {
+          "key": "devices.open",
+          "line": 250
+        },
+        {
+          "key": "devices.known",
+          "line": 251
+        },
+        {
+          "key": "devices.terminal",
+          "line": 252
+        },
+        {
+          "key": "preset.saver",
+          "line": 253
+        },
+        {
+          "key": "preset.saver.desc",
+          "line": 255
+        },
+        {
+          "key": "preset.balanced",
+          "line": 256
+        },
+        {
+          "key": "preset.balanced.desc",
+          "line": 257
+        },
+        {
+          "key": "preset.smooth",
+          "line": 258
+        },
+        {
+          "key": "preset.smooth.desc",
+          "line": 259
+        },
+        {
+          "key": "preset.hd",
+          "line": 260
+        },
+        {
+          "key": "preset.hd.desc",
+          "line": 261
+        },
+        {
+          "key": "preset.native",
+          "line": 262
+        },
+        {
+          "key": "preset.native.desc",
+          "line": 263
+        },
+        {
+          "key": "codec.hint.h264",
+          "line": 264
+        },
+        {
+          "key": "codec.hint.h265",
+          "line": 266
+        },
+        {
+          "key": "codec.hint.av1",
+          "line": 267
+        },
+        {
+          "key": "grid.summary",
+          "line": 268
+        },
+        {
+          "key": "grid.add",
+          "line": 270
+        },
+        {
+          "key": "grid.open",
+          "line": 271
+        },
+        {
+          "key": "quality.title",
+          "line": 272
+        },
+        {
+          "key": "quality.preset",
+          "line": 274
+        },
+        {
+          "key": "quality.custom",
+          "line": 275
+        },
+        {
+          "key": "quality.resolution",
+          "line": 276
+        },
+        {
+          "key": "quality.native",
+          "line": 277
+        },
+        {
+          "key": "quality.local",
+          "line": 278
+        },
+        {
+          "key": "quality.enhance",
+          "line": 279
+        },
+        {
+          "key": "quality.enhance.off",
+          "line": 280
+        },
+        {
+          "key": "quality.enhance.low",
+          "line": 281
+        },
+        {
+          "key": "quality.enhance.medium",
+          "line": 282
+        },
+        {
+          "key": "quality.enhance.high",
+          "line": 283
+        },
+        {
+          "key": "quality.enhance.hint",
+          "line": 284
+        },
+        {
+          "key": "quality.fps",
+          "line": 285
+        },
+        {
+          "key": "quality.bitrate",
+          "line": 286
+        },
+        {
+          "key": "quality.idleHint",
+          "line": 287
+        },
+        {
+          "key": "quality.codec",
+          "line": 288
+        },
+        {
+          "key": "quality.noDecoder",
+          "line": 289
+        },
+        {
+          "key": "quality.noEncoder",
+          "line": 290
+        },
+        {
+          "key": "quality.adaptive",
+          "line": 291
+        },
+        {
+          "key": "quality.adaptiveHint",
+          "line": 292
+        },
+        {
+          "key": "quality.encoder",
+          "line": 293
+        },
+        {
+          "key": "quality.hardware",
+          "line": 294
+        },
+        {
+          "key": "quality.software",
+          "line": 295
+        },
+        {
+          "key": "session.hwEncoding",
+          "line": 296
+        },
+        {
+          "key": "session.swEncoding",
+          "line": 298
+        },
+        {
+          "key": "session.syncTitle",
+          "line": 299
+        },
+        {
+          "key": "session.sync",
+          "line": 300
+        },
+        {
+          "key": "session.direct",
+          "line": 301
+        },
+        {
+          "key": "session.relayed",
+          "line": 302
+        },
+        {
+          "key": "session.pathTitle",
+          "line": 303
+        },
+        {
+          "key": "session.switchSession",
+          "line": 304
+        },
+        {
+          "key": "session.switchDisplay",
+          "line": 305
+        },
+        {
+          "key": "session.display",
+          "line": 306
+        },
+        {
+          "key": "session.primary",
+          "line": 307
+        },
+        {
+          "key": "session.allDisplays",
+          "line": 308
+        },
+        {
+          "key": "session.showAll",
+          "line": 309
+        },
+        {
+          "key": "session.showAllHint",
+          "line": 310
+        },
+        {
+          "key": "session.showAllLimit",
+          "line": 311
+        },
+        {
+          "key": "session.popOut",
+          "line": 312
+        },
+        {
+          "key": "session.popIn",
+          "line": 313
+        },
+        {
+          "key": "session.inWindow",
+          "line": 314
+        },
+        {
+          "key": "session.popOutHint",
+          "line": 315
+        },
+        {
+          "key": "session.popOutFailed",
+          "line": 316
+        },
+        {
+          "key": "session.popoutClosedHint",
+          "line": 317
+        },
+        {
+          "key": "session.quality",
+          "line": 318
+        },
+        {
+          "key": "session.shortcuts",
+          "line": 319
+        },
+        {
+          "key": "session.swapCtrlCommand",
+          "line": 320
+        },
+        {
+          "key": "session.clipboard",
+          "line": 321
+        },
+        {
+          "key": "session.clipSync",
+          "line": 322
+        },
+        {
+          "key": "session.clipSyncHint",
+          "line": 323
+        },
+        {
+          "key": "session.clipSyncHintWeb",
+          "line": 324
+        },
+        {
+          "key": "session.clipType",
+          "line": 326
+        },
+        {
+          "key": "session.clipTypeHint",
+          "line": 327
+        },
+        {
+          "key": "session.clipFilesHint",
+          "line": 328
+        },
+        {
+          "key": "session.clipFilesHintWeb",
+          "line": 329
+        },
+        {
+          "key": "session.remoteFiles",
+          "line": 331
+        },
+        {
+          "key": "session.download",
+          "line": 332
+        },
+        {
+          "key": "session.downloading",
+          "line": 333
+        },
+        {
+          "key": "session.filesOffered",
+          "line": 334
+        },
+        {
+          "key": "session.dropFiles",
+          "line": 335
+        },
+        {
+          "key": "session.sound",
+          "line": 336
+        },
+        {
+          "key": "session.soundMuted",
+          "line": 337
+        },
+        {
+          "key": "session.playSound",
+          "line": 338
+        },
+        {
+          "key": "session.avSync",
+          "line": 339
+        },
+        {
+          "key": "session.avSyncHint",
+          "line": 340
+        },
+        {
+          "key": "session.mic",
+          "line": 341
+        },
+        {
+          "key": "session.micOn",
+          "line": 342
+        },
+        {
+          "key": "session.privacy",
+          "line": 343
+        },
+        {
+          "key": "session.privacyOn",
+          "line": 344
+        },
+        {
+          "key": "session.gamepad",
+          "line": 345
+        },
+        {
+          "key": "session.gamepadOn",
+          "line": 346
+        },
+        {
+          "key": "session.mouse",
+          "line": 347
+        },
+        {
+          "key": "session.mouseLocked",
+          "line": 348
+        },
+        {
+          "key": "session.clickToLock",
+          "line": 349
+        },
+        {
+          "key": "session.nativeWindow",
+          "line": 350
+        },
+        {
+          "key": "session.openNativeWindow",
+          "line": 351
+        },
+        {
+          "key": "mouse.title",
+          "line": 352
+        },
+        {
+          "key": "mouse.auto",
+          "line": 353
+        },
+        {
+          "key": "mouse.auto.hint",
+          "line": 354
+        },
+        {
+          "key": "mouse.desktop",
+          "line": 355
+        },
+        {
+          "key": "mouse.desktop.hint",
+          "line": 356
+        },
+        {
+          "key": "mouse.game",
+          "line": 357
+        },
+        {
+          "key": "mouse.game.hint",
+          "line": 358
+        },
+        {
+          "key": "mouse.localCursor",
+          "line": 359
+        },
+        {
+          "key": "mouse.localCursor.hint",
+          "line": 360
+        },
+        {
+          "key": "mouse.localCursor.game",
+          "line": 361
+        },
+        {
+          "key": "mouse.footer",
+          "line": 362
+        },
+        {
+          "key": "scale.title",
+          "line": 363
+        },
+        {
+          "key": "scale.zoomTitle",
+          "line": 364
+        },
+        {
+          "key": "scale.fit",
+          "line": 365
+        },
+        {
+          "key": "scale.native",
+          "line": 366
+        },
+        {
+          "key": "scale.zoomPercent",
+          "line": 367
+        },
+        {
+          "key": "scale.zoomScrollbar",
+          "line": 368
+        },
+        {
+          "key": "scale.scrollStyle",
+          "line": 369
+        },
+        {
+          "key": "scroll.auto",
+          "line": 370
+        },
+        {
+          "key": "scroll.bar",
+          "line": 371
+        },
+        {
+          "key": "scroll.edge",
+          "line": 372
+        },
+        {
+          "key": "session.fullscreen",
+          "line": 373
+        },
+        {
+          "key": "session.exitFullscreen",
+          "line": 374
+        },
+        {
+          "key": "session.disconnect",
+          "line": 375
+        },
+        {
+          "key": "session.reconnectFailed",
+          "line": 376
+        },
+        {
+          "key": "session.lost",
+          "line": 377
+        },
+        {
+          "key": "session.ended",
+          "line": 378
+        },
+        {
+          "key": "session.reconnect",
+          "line": 379
+        },
+        {
+          "key": "session.pairAndReconnect",
+          "line": 380
+        },
+        {
+          "key": "session.safety",
+          "line": 381
+        },
+        {
+          "key": "session.safetyHint",
+          "line": 382
+        },
+        {
+          "key": "session.close",
+          "line": 383
+        },
+        {
+          "key": "session.reconnecting",
+          "line": 384
+        },
+        {
+          "key": "session.connecting",
+          "line": 385
+        },
+        {
+          "key": "session.waiting",
+          "line": 386
+        },
+        {
+          "key": "action.back",
+          "line": 387
+        },
+        {
+          "key": "action.home",
+          "line": 388
+        },
+        {
+          "key": "action.recents",
+          "line": 389
+        },
+        {
+          "key": "action.notifications",
+          "line": 390
+        },
+        {
+          "key": "action.quickSettings",
+          "line": 391
+        },
+        {
+          "key": "action.screenshot",
+          "line": 392
+        },
+        {
+          "key": "action.lockScreen",
+          "line": 393
+        },
+        {
+          "key": "action.powerMenu",
+          "line": 394
+        },
+        {
+          "key": "action.volumeUp",
+          "line": 395
+        },
+        {
+          "key": "action.volumeDown",
+          "line": 396
+        },
+        {
+          "key": "session.waitingHint",
+          "line": 397
+        },
+        {
+          "key": "session.attempt",
+          "line": 398
+        },
+        {
+          "key": "session.noClipboard",
+          "line": 399
+        },
+        {
+          "key": "session.typed",
+          "line": 400
+        },
+        {
+          "key": "audio.muted",
+          "line": 401
+        },
+        {
+          "key": "audio.jitter",
+          "line": 403
+        },
+        {
+          "key": "audio.remote",
+          "line": 404
+        },
+        {
+          "key": "sync.needSound",
+          "line": 405
+        },
+        {
+          "key": "sync.waiting",
+          "line": 406
+        },
+        {
+          "key": "sync.audioLate",
+          "line": 407
+        },
+        {
+          "key": "sync.videoLate",
+          "line": 408
+        },
+        {
+          "key": "sync.wasAudioLate",
+          "line": 409
+        },
+        {
+          "key": "sync.wasVideoLate",
+          "line": 410
+        },
+        {
+          "key": "sync.audioDelayed",
+          "line": 411
+        },
+        {
+          "key": "sync.videoDelayed",
+          "line": 412
+        },
+        {
+          "key": "terminal.label",
+          "line": 415
+        },
+        {
+          "key": "terminal.opening",
+          "line": 416
+        },
+        {
+          "key": "terminal.exited",
+          "line": 417
+        },
+        {
+          "key": "terminal.failed",
+          "line": 419
+        },
+        {
+          "key": "terminal.restart",
+          "line": 420
+        },
+        {
+          "key": "terminal.gap",
+          "line": 421
+        },
+        {
+          "key": "terminal.newShell",
+          "line": 422
+        },
+        {
+          "key": "terminal.expired",
+          "line": 423
+        },
+        {
+          "key": "terminal.fontSmaller",
+          "line": 424
+        },
+        {
+          "key": "terminal.fontLarger",
+          "line": 425
+        },
+        {
+          "key": "terminal.help",
+          "line": 426
+        },
+        {
+          "key": "terminal.helpMac",
+          "line": 427
+        },
+        {
+          "key": "terminal.error.unavailable",
+          "line": 428
+        },
+        {
+          "key": "terminal.error.noUser",
+          "line": 429
+        },
+        {
+          "key": "terminal.error.tooMany",
+          "line": 430
+        },
+        {
+          "key": "terminal.error.expired",
+          "line": 431
+        },
+        {
+          "key": "terminal.error.spawnFailed",
+          "line": 432
+        },
+        {
+          "key": "mic.send",
+          "line": 435
+        },
+        {
+          "key": "mic.ready",
+          "line": 436
+        },
+        {
+          "key": "mic.live",
+          "line": 437
+        },
+        {
+          "key": "mic.macPermission",
+          "line": 438
+        },
+        {
+          "key": "mic.noDevice",
+          "line": 439
+        },
+        {
+          "key": "mic.steamMissing",
+          "line": 440
+        },
+        {
+          "key": "mic.preparing",
+          "line": 441
+        },
+        {
+          "key": "mic.preparingSteam",
+          "line": 442
+        },
+        {
+          "key": "mic.setupFailed",
+          "line": 443
+        },
+        {
+          "key": "mic.busy",
+          "line": 444
+        },
+        {
+          "key": "mic.failed",
+          "line": 445
+        },
+        {
+          "key": "mic.local.unsupported",
+          "line": 446
+        },
+        {
+          "key": "mic.local.denied",
+          "line": 447
+        },
+        {
+          "key": "mic.local.noDevice",
+          "line": 448
+        },
+        {
+          "key": "mic.local.failed",
+          "line": 449
+        },
+        {
+          "key": "privacy.toggle",
+          "line": 452
+        },
+        {
+          "key": "privacy.off",
+          "line": 453
+        },
+        {
+          "key": "privacy.starting",
+          "line": 454
+        },
+        {
+          "key": "privacy.on",
+          "line": 455
+        },
+        {
+          "key": "privacy.failed",
+          "line": 456
+        },
+        {
+          "key": "privacy.unavailable",
+          "line": 457
+        },
+        {
+          "key": "privacy.notAllowed",
+          "line": 458
+        },
+        {
+          "key": "privacy.note",
+          "line": 459
+        },
+        {
+          "key": "privacy.offMac",
+          "line": 461
+        },
+        {
+          "key": "privacy.startingMac",
+          "line": 462
+        },
+        {
+          "key": "gamepad.send",
+          "line": 463
+        },
+        {
+          "key": "gamepad.ready",
+          "line": 464
+        },
+        {
+          "key": "gamepad.noDriverWindows",
+          "line": 465
+        },
+        {
+          "key": "gamepad.noDriverLinux",
+          "line": 466
+        },
+        {
+          "key": "gamepad.noPermission",
+          "line": 467
+        },
+        {
+          "key": "gamepad.failed",
+          "line": 468
+        },
+        {
+          "key": "gamepad.unsupported",
+          "line": 469
+        },
+        {
+          "key": "gamepad.unsupportedMac",
+          "line": 470
+        },
+        {
+          "key": "gamepad.pads",
+          "line": 471
+        },
+        {
+          "key": "gamepad.pad",
+          "line": 472
+        },
+        {
+          "key": "gamepad.noRumble",
+          "line": 473
+        },
+        {
+          "key": "gamepad.note",
+          "line": 474
+        },
+        {
+          "key": "privacy.unavailableMac",
+          "line": 475
+        },
+        {
+          "key": "combo.winStart",
+          "line": 476
+        },
+        {
+          "key": "combo.altTab",
+          "line": 478
+        },
+        {
+          "key": "combo.winD",
+          "line": 479
+        },
+        {
+          "key": "combo.winE",
+          "line": 480
+        },
+        {
+          "key": "combo.winV",
+          "line": 481
+        },
+        {
+          "key": "combo.winR",
+          "line": 482
+        },
+        {
+          "key": "combo.taskManager",
+          "line": 483
+        },
+        {
+          "key": "combo.altF4",
+          "line": 484
+        },
+        {
+          "key": "combo.printScreen",
+          "line": 485
+        },
+        {
+          "key": "combo.super",
+          "line": 486
+        },
+        {
+          "key": "combo.superD",
+          "line": 487
+        },
+        {
+          "key": "combo.terminal",
+          "line": 488
+        },
+        {
+          "key": "combo.altF2",
+          "line": 489
+        },
+        {
+          "key": "combo.superL",
+          "line": 490
+        },
+        {
+          "key": "combo.cmdTab",
+          "line": 491
+        },
+        {
+          "key": "combo.spotlight",
+          "line": 492
+        },
+        {
+          "key": "combo.missionControl",
+          "line": 493
+        },
+        {
+          "key": "combo.forceQuit",
+          "line": 494
+        },
+        {
+          "key": "combo.cmdQ",
+          "line": 495
+        },
+        {
+          "key": "combo.lockMac",
+          "line": 496
+        },
+        {
+          "key": "combo.screenshotMac",
+          "line": 497
+        },
+        {
+          "key": "notice.noDisplays",
+          "line": 498
+        },
+        {
+          "key": "notice.wayland",
+          "line": 500
+        },
+        {
+          "key": "notice.captureFailed",
+          "line": 502
+        },
+        {
+          "key": "notice.audioFailed",
+          "line": 503
+        },
+        {
+          "key": "notice.missingPermissions",
+          "line": 504
+        },
+        {
+          "key": "notice.awdl",
+          "line": 510
+        },
+        {
+          "key": "notice.windowsToGo",
+          "line": 512
+        },
+        {
+          "key": "notice.h264Undecodable",
+          "line": 514
+        },
+        {
+          "key": "notice.codecFallback",
+          "line": 515
+        },
+        {
+          "key": "notice.noOpus",
+          "line": 516
+        },
+        {
+          "key": "notice.fileError",
+          "line": 517
+        },
+        {
+          "key": "notice.filesUnsupported",
+          "line": 518
+        },
+        {
+          "key": "notice.gamepadUnavailable",
+          "line": 519
+        },
+        {
+          "key": "fileError.notFound",
+          "line": 520
+        },
+        {
+          "key": "fileError.denied",
+          "line": 521
+        },
+        {
+          "key": "fileError.changed",
+          "line": 522
+        },
+        {
+          "key": "fileError.io",
+          "line": 523
+        },
+        {
+          "key": "fileError.tooLarge",
+          "line": 524
+        },
+        {
+          "key": "fileError.expired",
+          "line": 525
+        },
+        {
+          "key": "fileError.invalid",
+          "line": 526
+        },
+        {
+          "key": "fileError.busy",
+          "line": 527
+        },
+        {
+          "key": "fileError.tooMany",
+          "line": 528
+        },
+        {
+          "key": "fileError.closed",
+          "line": 529
+        },
+        {
+          "key": "notice.iosViewOnly",
+          "line": 530
+        },
+        {
+          "key": "notice.androidNoInput",
+          "line": 531
+        },
+        {
+          "key": "web.insecure.title",
+          "line": 533
+        },
+        {
+          "key": "web.insecure.body",
+          "line": 535
+        },
+        {
+          "key": "web.insecure.cert",
+          "line": 537
+        },
+        {
+          "key": "web.unsupported.title",
+          "line": 539
+        },
+        {
+          "key": "web.unsupported.body",
+          "line": 540
+        },
+        {
+          "key": "problem.serverUnreachable",
+          "line": 542
+        },
+        {
+          "key": "problem.certMismatch",
+          "line": 544
+        },
+        {
+          "key": "problem.incompatible",
+          "line": 545
+        },
+        {
+          "key": "problem.serverLost",
+          "line": 549
+        },
+        {
+          "key": "problem.notConnected",
+          "line": 550
+        },
+        {
+          "key": "problem.invalidCode",
+          "line": 551
+        },
+        {
+          "key": "problem.codeNotFound",
+          "line": 552
+        },
+        {
+          "key": "problem.rateLimited",
+          "line": 553
+        },
+        {
+          "key": "problem.hostBusy",
+          "line": 554
+        },
+        {
+          "key": "problem.serverTimeout",
+          "line": 555
+        },
+        {
+          "key": "problem.hostOffline",
+          "line": 556
+        },
+        {
+          "key": "problem.hostKeyChanged",
+          "line": 557
+        },
+        {
+          "key": "problem.pairingRequired",
+          "line": 559
+        },
+        {
+          "key": "problem.pairingFailed",
+          "line": 560
+        },
+        {
+          "key": "problem.pairingUnavailable",
+          "line": 561
+        },
+        {
+          "key": "problem.peerIncompatible",
+          "line": 562
+        },
+        {
+          "key": "problem.terminalUnavailable",
+          "line": 566
+        },
+        {
+          "key": "problem.hostEnded",
+          "line": 567
+        },
+        {
+          "key": "problem.hostUnresponsive",
+          "line": 568
+        },
+        {
+          "key": "problem.kicked",
+          "line": 569
+        },
+        {
+          "key": "problem.codeChanged",
+          "line": 570
+        },
+        {
+          "key": "problem.sessionEnded",
+          "line": 571
+        },
+        {
+          "key": "problem.noSession",
+          "line": 572
+        },
+        {
+          "key": "problem.noClipboardText",
+          "line": 573
+        },
+        {
+          "key": "problem.failed",
+          "line": 574
+        },
+        {
+          "key": "problem.consoleLost",
+          "line": 575
+        },
+        {
+          "key": "problem.clipboardBlocked",
+          "line": 576
+        }
+      ]
+    }
+  ],
+  "testIndex": [
+    {
+      "source": "client/tests/ack.test.ts",
+      "cases": [
+        {
+          "name": "二进制确认与 crates/airhand-link/src/console.rs 的 parse_ack 一致",
+          "line": 6
+        },
+        {
+          "name": "麦克风的声音包与 crates/airhand-link/src/console.rs 的 parse_mic 一致",
+          "line": 12
+        },
+        {
+          "name": "确认：隔得够久就马上发，连着到的几帧只确认最后一帧",
+          "line": 43
+        },
+        {
+          "name": "确认：会话结束后不再发",
+          "line": 65
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/audio-volume.test.ts",
+      "cases": [
+        {
+          "name": "remote audio volume is applied after decoding, stays independent and survives mute cycles",
+          "line": 30
+        },
+        {
+          "name": "volume clamps to zero and full scale without changing the audio transport",
+          "line": 44
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/avsync.test.ts",
+      "cases": [
+        {
+          "name": "关闭同步：画面立即显示，统计出声音比画面晚多少",
+          "line": 58
+        },
+        {
+          "name": "打开同步：画面推迟到与声音对齐，与两台电脑的时钟差无关",
+          "line": 67
+        },
+        {
+          "name": "网络抖动：画面到达时间忽快忽慢，同步后残差仍很小",
+          "line": 75
+        },
+        {
+          "name": "画面比声音还慢：声音额外等画面，而且不来回抖动",
+          "line": 84
+        },
+        {
+          "name": "画面变慢后又恢复：声音的额外延迟跟着撤掉",
+          "line": 92
+        },
+        {
+          "name": "偶尔一帧特别慢（例如大关键帧）不会让声音跟着等",
+          "line": 101
+        },
+        {
+          "name": "声音缓冲异常大时，画面最多推迟 MAX_VIDEO_DELAY_MS",
+          "line": 106
+        },
+        {
+          "name": "关闭同步：声音的额外延迟立即归零",
+          "line": 111
+        },
+        {
+          "name": "还没有声音时不推迟画面",
+          "line": 120
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/codec.test.ts",
+      "cases": [
+        {
+          "name": "拆分 3 字节和 4 字节起始码，NAL 内部的 00 00 03 不受影响",
+          "line": 11
+        },
+        {
+          "name": "关键帧：参数集单独拿出来，其余改为 4 字节长度前缀，去掉访问单元分隔符",
+          "line": 18
+        },
+        {
+          "name": "非关键帧：多个 slice 都保留",
+          "line": 26
+        },
+        {
+          "name": "avcC：profile/level 来自 SPS，NAL 长度字段 4 字节",
+          "line": 34
+        },
+        {
+          "name": "编码格式优先级：AV1 > HEVC > H.264，取双方都支持的里最好的",
+          "line": 39
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/confirmation.test.ts",
+      "cases": [
+        {
+          "name": "confirmation requests are queued and cancellation never executes an action",
+          "line": 5
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/connection-policy-backend.test.ts",
+      "cases": [
+        {
+          "name": "saved force-relay config is restored before connecting from a fresh WebView",
+          "line": 38
+        },
+        {
+          "name": "native save failures preserve the active policy; successful saves apply live",
+          "line": 50
+        },
+        {
+          "name": "a failed policy load cannot silently start a direct connection",
+          "line": 63
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/connection-policy.test.ts",
+      "cases": [
+        {
+          "name": "direct is the default; force relay persists, notifies live sessions and unsubscribes",
+          "line": 5
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/connection-share.test.ts",
+      "cases": [
+        {
+          "name": "shared text preserves both codes including leading zeroes",
+          "line": 5
+        },
+        {
+          "name": "a code-only import has no pairing or saved trust",
+          "line": 13
+        },
+        {
+          "name": "malformed, ambiguous, oversized and unsupported invitations are rejected",
+          "line": 18
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/console.test.ts",
+      "cases": [
+        {
+          "name": "连接：先把 ch 绑到画面上再发 connect，回复之后告诉 Worker sid；事件按 ch 交给会话，结束时解绑",
+          "line": 48
+        },
+        {
+          "name": "断开会话时解绑；与控制端服务的连接断了：等着的命令失败，会话收到可以重试的 closed，然后重连",
+          "line": 107
+        },
+        {
+          "name": "Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不知道时等知道了再补），光标交给主线程",
+          "line": 209
+        },
+        {
+          "name": "Worker：关键帧不管是解码出错要的还是主线程要的，都在这里一起限流；还不知道 sid 时不要",
+          "line": 278
+        },
+        {
+          "name": "Worker：显示方式交给画面；报给主线程的是画面的大小；画面不要了连最后一帧也放掉",
+          "line": 303
+        },
+        {
+          "name": "Worker：多屏时每一路画面一个解码器，按包头里的第几路交给它，各路分别确认、分别要关键帧",
+          "line": 319
+        },
+        {
+          "name": "Worker：本机麦克风编好的声音包按会话的 sid 发给控制端服务（还不知道 sid 时丢掉），端口交给编码器",
+          "line": 364
+        },
+        {
+          "name": "Worker：发不出去的积压太多就断开",
+          "line": 392
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/custom-quality.test.ts",
+      "cases": [
+        {
+          "name": "custom quality preserves valid values and clamps to protocol limits",
+          "line": 8
+        },
+        {
+          "name": "corrupt persisted quality falls back to usable defaults",
+          "line": 17
+        },
+        {
+          "name": "custom connection settings deliver the saved values and selected codec",
+          "line": 23
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/device-state.test.ts",
+      "cases": [
+        {
+          "name": "only a confirmed online paired device can connect",
+          "line": 5
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/devices.test.ts",
+      "cases": [
+        {
+          "name": "连上就记下，最近的在前面，再连一次只是更新",
+          "line": 20
+        },
+        {
+          "name": "鼠标模式按设备记住：连上时记下、换了就更新，这次没说就沿用上次的",
+          "line": 38
+        },
+        {
+          "name": "Ctrl / Command 互换只记在选中的设备，重连保留，也能关掉",
+          "line": 51
+        },
+        {
+          "name": "自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字",
+          "line": 60
+        },
+        {
+          "name": "移除后撤销：回到原来的位置",
+          "line": 74
+        },
+        {
+          "name": "最多 ${MAX_DEVICES} 台，最久没用的先去掉",
+          "line": 90
+        },
+        {
+          "name": "搜索名字或控制码",
+          "line": 98
+        },
+        {
+          "name": "多久以前",
+          "line": 108
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/enhance.test.ts",
+      "cases": [
+        {
+          "name": "关着：canvas 和画面一样大，由浏览器缩放",
+          "line": 7
+        },
+        {
+          "name": "要放大：canvas 就是显示的大小，与主线程的 fitSize 一致",
+          "line": 12
+        },
+        {
+          "name": "1:1（原始大小显示、或者和显示区域差不多大）：只锐化",
+          "line": 21
+        },
+        {
+          "name": "要缩小（窗口刚变小、新尺寸的画面还没到）：交给浏览器，不增强",
+          "line": 26
+        },
+        {
+          "name": "没有 OffscreenCanvas / WebGL2：返回 null，照原来的方法画",
+          "line": 31
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/files.test.ts",
+      "cases": [
+        {
+          "name": "粘贴键：Ctrl+V、⌘V、Shift+Insert，别的组合不算",
+          "line": 6
+        },
+        {
+          "name": "CRC-32 和标准的一样",
+          "line": 20
+        },
+        {
+          "name": "ZIP：本地头、中央目录、结尾的偏移和个数对得上，名字是 UTF-8",
+          "line": 28
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/fit.test.ts",
+      "cases": [
+        {
+          "name": "targetSize 与被控端 encoder::target_size 一致",
+          "line": 5
+        },
+        {
+          "name": "按显示区域请求的分辨率：编出来的画面不超出显示区域，并且有一边贴满",
+          "line": 17
+        },
+        {
+          "name": "显示区域比屏幕大时不限；缩略图有下限",
+          "line": 42
+        },
+        {
+          "name": "短边上限取较严的",
+          "line": 51
+        },
+        {
+          "name": "显示：差不多大时 1:1，否则等比缩放",
+          "line": 59
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/gamepad.test.ts",
+      "cases": [
+        {
+          "name": "标准布局按 XInput 读：按钮的位、扳机 0-255、Y 轴反过来",
+          "line": 29
+        },
+        {
+          "name": "变了才发：摇杆的小抖动不算，回到正中间算；是 0 的字段不写",
+          "line": 53
+        },
+        {
+          "name": "交给正在操作的会话：编号按接上的先后，变了才发，按钮马上发；拔掉了告诉对方；换了会话重新发完整的",
+          "line": 65
+        },
+        {
+          "name": "震动：只认正在操作的会话的；震着时定时重新放；换了会话、拔掉时停下",
+          "line": 114
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/i18n.test.ts",
+      "cases": [
+        {
+          "name": "语言标签：中文用中文，其它一律英文",
+          "line": 7
+        },
+        {
+          "name": "中英文词条的参数一致",
+          "line": 17
+        },
+        {
+          "name": "参数替换与单复数",
+          "line": 46
+        },
+        {
+          "name": "Rust 的 Problem / NoticeView 在两种语言里都有词条",
+          "line": 72
+        },
+        {
+          "name": "Rust 的 UpdateProblem 在两种语言里都有词条",
+          "line": 107
+        },
+        {
+          "name": "Rust 的 SystemAction 在两种语言里都有词条",
+          "line": 137
+        },
+        {
+          "name": "问题文字：版本不兼容按版本号提示更新哪一方，技术信息原样附在后面",
+          "line": 154
+        },
+        {
+          "name": "对方 Mac 缺少权限：按缺少的是哪一项说明",
+          "line": 170
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/independent-console.test.ts",
+      "cases": [
+        {
+          "name": "opening several independent sessions retains the console and a ready connection form",
+          "line": 40
+        },
+        {
+          "name": "opening an active device focuses its existing window and keeps the next connection draft",
+          "line": 52
+        },
+        {
+          "name": "disconnecting one window leaves the console and other device sessions available",
+          "line": 64
+        },
+        {
+          "name": "embedded sessions on other platforms still activate their original session view",
+          "line": 74
+        },
+        {
+          "name": "terminal tabs remain accessible alongside independent desktop windows",
+          "line": 81
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/input.test.ts",
+      "cases": [
+        {
+          "name": "Win+V 保留 Win 键的左右位置，按原顺序发送组合键",
+          "line": 37
+        },
+        {
+          "name": "Ctrl / Command 按左右互换，开关不改变按住的组合或菜单发出的按键",
+          "line": 57
+        },
+        {
+          "name": "Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映射",
+          "line": 87
+        },
+        {
+          "name": "pending input cannot leak into a replacement session",
+          "line": 113
+        },
+        {
+          "name": "mouse moves coalesce, ordered key edges stay in bounded batches",
+          "line": 124
+        },
+        {
+          "name": "鼠标移动前沿节流：闲着之后的第一下马上发，紧跟着的合并到间隔到了再发",
+          "line": 138
+        },
+        {
+          "name": "相对移动加起来，不越过点击",
+          "line": 159
+        },
+        {
+          "name": "被控端光标隐藏时：按着右键就锁定、发相对移动，松开时不带绝对坐标",
+          "line": 174
+        },
+        {
+          "name": "按着键时被控端光标来回跳（防御性，见 input.ts 开头）：一直锁定、发相对移动，松开所有键才解除",
+          "line": 224
+        },
+        {
+          "name": "锁定时单纯移动的 buttons 是 0（Windows 的 Raw Input）：不当成松开，按键状态只跟着按下 / 松开",
+          "line": 279
+        },
+        {
+          "name": "按着键时失去焦点（全部松开）：按着键期间出现的光标也就算数了",
+          "line": 326
+        },
+        {
+          "name": "右 Shift 没有 code（Windows 11 + 微软输入法下的 Chromium）：当成 ShiftRight 发，按下、松开都是",
+          "line": 341
+        },
+        {
+          "name": "Ctrl+Alt+Shift+M 进入 / 退出游戏模式（退出时回到之前的模式），快捷键不发给被控端",
+          "line": 368
+        },
+        {
+          "name": "游戏模式：一直锁定、只发移动量，不管对方的光标；放开之后鼠标什么也不发，点一下画面重新锁定（这一下不发）",
+          "line": 395
+        },
+        {
+          "name": "桌面模式：对方隐藏了光标也发绝对坐标、不锁定；换回自动模式就按对方的光标来",
+          "line": 447
+        },
+        {
+          "name": "全屏时 Esc 交给了网页：锁定时短按照常发给对方，长按在本地解除，按住时不发自动重复",
+          "line": 466
+        },
+        {
+          "name": "长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一下又锁定",
+          "line": 506
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/jitter.test.ts",
+      "cases": [
+        {
+          "name": "稳定网络：不断粮、不跳跃、波形连续，延迟回落到下限",
+          "line": 95
+        },
+        {
+          "name": "随机抖动：初始缓冲足以吸收 0~40 ms 的抖动",
+          "line": 106
+        },
+        {
+          "name": "延迟尖峰（例如大关键帧堵住流）：目标延迟自动加大，之后不再断粮",
+          "line": 117
+        },
+        {
+          "name": "偶尔整批晚到（WebKit 里页面主线程忙一下、Wi-Fi 卡一下）：只有第一次断粮，不会一回落又断",
+          "line": 138
+        },
+        {
+          "name": "晚到但还没断粮：目标延迟提前加大，晚到量慢慢变大也不断",
+          "line": 148
+        },
+        {
+          "name": "卡顿停了一分多钟之后目标延迟才回落；网络稳定时保持在下限",
+          "line": 161
+        },
+        {
+          "name": "断线一秒：缓冲盖不住，不按它把目标延迟加到很大",
+          "line": 170
+        },
+        {
+          "name": "时钟偏差不当成晚到",
+          "line": 175
+        },
+        {
+          "name": "对方静音：不算网络抖动，目标延迟不变",
+          "line": 184
+        },
+        {
+          "name": "时钟偏差：两端声卡快慢不同时缓冲保持稳定",
+          "line": 192
+        },
+        {
+          "name": "卡顿后数据涌来：跳过积压，不让声音越来越滞后",
+          "line": 205
+        },
+        {
+          "name": "输出采样率不同（44.1 kHz）时按比例重采样",
+          "line": 219
+        },
+        {
+          "name": "播放时钟：报告的采集时间 = 输出时刻 − 端到端延迟",
+          "line": 250
+        },
+        {
+          "name": "额外延迟：小幅增加靠减速追上，大幅增加停顿一次补齐，减少时加速/跳过",
+          "line": 273
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/mobile-terminal.test.ts",
+      "cases": [
+        {
+          "name": "方向键跟着应用光标键模式，带修饰键时是 CSI 1;m",
+          "line": 23
+        },
+        {
+          "name": "编辑键、翻页键、功能键",
+          "line": 32
+        },
+        {
+          "name": "Esc、Tab、回车、退格",
+          "line": 42
+        },
+        {
+          "name": "打的字：换行变成回车，Ctrl 换成控制字符，Alt 前面加 ESC",
+          "line": 54
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/native-viewport.test.ts",
+      "cases": [
+        {
+          "name": "native viewport keeps pixel positions, popup holes and zoom crop aligned at fractional DPI",
+          "line": 4
+        },
+        {
+          "name": "native viewport hides offscreen surfaces and bounds each HWND to visible pixels",
+          "line": 10
+        },
+        {
+          "name": "popup holes match the DOM bounds without an extra black shadow gutter",
+          "line": 18
+        },
+        {
+          "name": "toolbar recall keeps its square top corners and rounded bottom corners",
+          "line": 30
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/protocol.test.ts",
+      "cases": [
+        {
+          "name": "媒体包：头和数据按 media.ts 解析，负载从头里写的长度处开始",
+          "line": 17
+        },
+        {
+          "name": "输入事件、命令和连接选项的 JSON 形状与 Rust 一致",
+          "line": 60
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/screens.test.ts",
+      "cases": [
+        {
+          "name": "显示器按对方桌面上的位置摆，原点挪到左上角；位置对不上（重叠）时排成一排",
+          "line": 7
+        },
+        {
+          "name": "摆好的几块整体等比缩放进显示区域，边对齐到整数设备像素、相邻的正好接上",
+          "line": 25
+        },
+        {
+          "name": "本地放大：整体按倍数放大，每一块的边按放大后的位置取整、相邻的仍然正好接上；有显示区域时不看倍数",
+          "line": 43
+        },
+        {
+          "name": "指针落在哪一路画面上：里面就是它，缝里、外面时找最近的一块，坐标夹在 0..1",
+          "line": 59
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/scroll-style.test.ts",
+      "cases": [
+        {
+          "name": "跟随指针：窗口两头对着画面两头，指针出了窗口也不越界，画面放得下时不滚",
+          "line": 6
+        },
+        {
+          "name": "边缘深度：只在边上一圈里有，越靠外越深，窗口太小时两圈不重叠",
+          "line": 18
+        },
+        {
+          "name": "滚轮停在横向滚动条上：左右滚；纵向滚动条、交汇角、画面上、Ctrl + 滚轮不管",
+          "line": 69
+        },
+        {
+          "name": "边缘滚动（桌面版）：推进去多深画面移多深，系统指针退回那一圈外面，按退回的位置发给对方",
+          "line": 117
+        },
+        {
+          "name": "边缘滚动：移不了系统指针（Linux 的 Wayland）时这一下按原处重发，马上改为持续移动",
+          "line": 157
+        },
+        {
+          "name": "边缘滚动：触摸、手写笔推不回去，持续移动",
+          "line": 181
+        },
+        {
+          "name": "边缘滚动：从外面进来先不移；离开画面里面的元素不算离开",
+          "line": 192
+        },
+        {
+          "name": "自动滚动：跟着移动走；按下时不移，点到的就是看到的地方",
+          "line": 210
+        },
+        {
+          "name": "画面在指针下面移动了：按给的位置重发，以后没给位置时也按它",
+          "line": 220
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/server-config.test.ts",
+      "cases": [
+        {
+          "name": "服务器地址：和 Rust 的 config::check_server 相同的规则",
+          "line": 5
+        },
+        {
+          "name": "证书指纹：整理成 64 位小写十六进制，空的是不固定",
+          "line": 27
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/session.test.ts",
+      "cases": [
+        {
+          "name": "force relay is included in new connections and synchronized if changed during the handshake",
+          "line": 107
+        },
+        {
+          "name": "文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8",
+          "line": 123
+        },
+        {
+          "name": "display selection highlights the requested screen immediately, sends without delay and settles on acknowledgement",
+          "line": 136
+        },
+        {
+          "name": "Closed before connect reply cannot resurrect SID, erase reason or remember a device",
+          "line": 158
+        },
+        {
+          "name": "按显示区域请求分辨率：空闲时马上发，连续变化时停下来再发，原始大小时不限",
+          "line": 170
+        },
+        {
+          "name": "多屏：同时看所有显示器时每一路按它在拼好的画面里的大小要分辨率，选了的那个在第 0 路；切换马上发",
+          "line": 206
+        },
+        {
+          "name": "弹出窗口：一个显示器放到单独的窗口里，主窗口拼剩下的；每一路按各自的窗口要分辨率；关掉窗口就放回来",
+          "line": 251
+        },
+        {
+          "name": "画面增强：只给正在操作的会话，关着时不发显示区域；增强时和 1:1 一样对齐到设备像素",
+          "line": 316
+        },
+        {
+          "name": "720p 本地放大保留可见区域中心，不要求被控端改传 4K",
+          "line": 357
+        },
+        {
+          "name": "多屏本地放大：每一路按放大后的位置摆、相邻的正好接上；放大时不按窗口限制每一路的分辨率",
+          "line": 399
+        },
+        {
+          "name": "本地放大的倍率夹在 1 和最大一档之间，不是数的当 1，适应窗口时不放大",
+          "line": 430
+        },
+        {
+          "name": "开始时的画质和要不要声音在连接选项里（对方在握手里就知道），连上之后不再另外发",
+          "line": 448
+        },
+        {
+          "name": "游戏模式：连接选项里就让对方把光标画进画面；换了模式马上发新的画质；保存的画质里不带它",
+          "line": 496
+        },
+        {
+          "name": "对方是手机：没有鼠标模式，记着的游戏模式也改回自动（不让对方画光标）",
+          "line": 530
+        },
+        {
+          "name": "端到端：记下对方的公钥、之后只认它；要配对码时不自动重连，输入之后带着它连一次",
+          "line": 546
+        },
+        {
+          "name": "从我的设备打开不在线的设备：带着凭证等它上线，不再拿控制码试一次（那样会算一次猜错）",
+          "line": 583
+        },
+        {
+          "name": "凭证作废了（kicked）：还没连上过就用控制码直接连，连上过就不再自动重连",
+          "line": 595
+        },
+        {
+          "name": "光标形状按槽位缓存：只带槽位的包换成缓存里的形状，新的会话清空",
+          "line": 618
+        },
+        {
+          "name": "光标画在画面里（对方拖动、缩放窗口）：默认照样显示本地光标，设置里关了就不显示；鼠标照常用绝对坐标",
+          "line": 655
+        },
+        {
+          "name": "手柄：对方说了能不能接、正在查看并可以操作时才交给这个会话；能接时发，接不了时按下按钮说一声为什么；震动交给手柄",
+          "line": 683
+        },
+        {
+          "name": "麦克风：开关打开且对方能接时启用，ready 才采集；切走保持传输，断开或本机不允许时关掉",
+          "line": 739
+        },
+        {
+          "name": "多个会话同时保持声音和麦克风，焦点和可见性切换不中断；开关和断开只影响对应会话",
+          "line": 811
+        },
+        {
+          "name": "防窥模式：对方说了状态才能开；打开时先显示正在打开；开着时重连在连接选项里带上；对方说没能打开就关掉",
+          "line": 870
+        },
+        {
+          "name": "stale completion cannot finish a newer attempt",
+          "line": 908
+        },
+        {
+          "name": "对方 Mac 走 Wi-Fi 的提示：不盖住别的提示，撤下时只撤自己，关掉过就不再提示",
+          "line": 921
+        },
+        {
+          "name": "对方电脑被标记成 Windows To Go 的提示：不盖住别的提示，关掉过就不再提示，和 Wi-Fi 的提示各管各的",
+          "line": 950
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/terminal.test.ts",
+      "cases": [
+        {
+          "name": "切开的位置不在代理对中间",
+          "line": 6
+        },
+        {
+          "name": "长的输入切成几条，拼起来和原来一样，每条都是完整的字符",
+          "line": 16
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/theme.test.ts",
+      "cases": [
+        {
+          "name": "theme preference validates persisted values and defaults to the system",
+          "line": 5
+        },
+        {
+          "name": "explicit light and dark preferences override the system",
+          "line": 10
+        },
+        {
+          "name": "theme persists and updates all registered documents; closing a popout unsubscribes",
+          "line": 18
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/video.test.ts",
+      "cases": [
+        {
+          "name": "decoder configure errors recover; late output is closed without drawing",
+          "line": 5
+        },
+        {
+          "name": "画面增强：canvas 变成显示的大小、用最后一帧马上重画；增强不了时用浏览器缩放；报的是画面的大小",
+          "line": 47
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    },
+    {
+      "source": "client/tests/web.test.ts",
+      "cases": [
+        {
+          "name": "new clipboard content replaces a failed retry",
+          "line": 41
+        },
+        {
+          "name": "clipboard writes are serial and keep only the latest pending content",
+          "line": 55
+        },
+        {
+          "name": "a failed latest write is retried when clipboard polling resumes",
+          "line": 75
+        },
+        {
+          "name": "a local read started before a remote update cannot echo stale content",
+          "line": 88
+        },
+        {
+          "name": "the remote clipboard goes to the browser, local changes go to sessions that sync",
+          "line": 103
+        }
+      ],
+      "executionStatus": "not-run-for-this-documentation-task"
+    }
+  ],
+  "sources": [
+    {
+      "path": ".github/workflows/release.yml",
+      "sha256": "7cccedae6ab3ef2cd3b6265768bb57c1f66136bbf36f37dc4984f75bfbc5bb75",
+      "bytes": 29687,
+      "lines": 720
+    },
+    {
+      "path": "build-windows.ps1",
+      "sha256": "86332b84501f09b18f75750ad7af548172a11d9fc814e80c5524a1d8c48b1a6b",
+      "bytes": 7442,
+      "lines": 138
+    },
+    {
+      "path": "client/package-lock.json",
+      "sha256": "a4e0b7e7f1d3b0c89d0ce48b6b1939f1efc1ad9cdd6679496fdd173a131c3f2c",
+      "bytes": 96860,
+      "lines": 2708
+    },
+    {
+      "path": "client/package.json",
+      "sha256": "5ab01fad3051f44a75cfb88487b703c9d416dd209327a3947f2b5504d61e8851",
+      "bytes": 918,
+      "lines": 35
+    },
+    {
+      "path": "client/src-tauri/Cargo.lock",
+      "sha256": "ad3ee928a1fe42e535f087f985eafc18f5965601b3eec17173073c78dc6b89ae",
+      "bytes": 152347,
+      "lines": 6305
+    },
+    {
+      "path": "client/src-tauri/Cargo.toml",
+      "sha256": "323700c9785ad2c9a1419c301ef00f4dc92c25c42e36ba6042dd90e89f03e660",
+      "bytes": 10367,
+      "lines": 214
+    },
+    {
+      "path": "client/src-tauri/src/clipboard.rs",
+      "sha256": "68646781ec824ec7dc6f27bfe74224cb129a788eed864a0a57859edd85dd5795",
+      "bytes": 38860,
+      "lines": 1026
+    },
+    {
+      "path": "client/src-tauri/src/clipfiles/windows.rs",
+      "sha256": "32dce4c5a466e00cc5f281bd3fc61ecf945f9c235f7ef89276eb518a8102c115",
+      "bytes": 30002,
+      "lines": 821
+    },
+    {
+      "path": "client/src-tauri/src/config.rs",
+      "sha256": "24ffd4d824cd57dc12dad550b5939a07742fbba70b8acc5662b09ceccca10d1f",
+      "bytes": 113490,
+      "lines": 2576
+    },
+    {
+      "path": "client/src-tauri/src/console.rs",
+      "sha256": "a73ab22bfab02f809386ecf7228ab5b9ca86f4cd92ff783d06cd1850b1d86355",
+      "bytes": 9860,
+      "lines": 243
+    },
+    {
+      "path": "client/src-tauri/src/devices.rs",
+      "sha256": "39dbeb25a6450747789c62b369112103276a416af596d180a3bf4e60f279c88d",
+      "bytes": 18593,
+      "lines": 490
+    },
+    {
+      "path": "client/src-tauri/src/fullscreen.rs",
+      "sha256": "a3edf8fcc7ade4619d917e865e2ebbff6d225f3da2ef0e153e55c069d93c3a21",
+      "bytes": 16764,
+      "lines": 380
+    },
+    {
+      "path": "client/src-tauri/src/lib.rs",
+      "sha256": "14c454b31d60445a809b92dba403aac47931809f36517ca3ccde59405518c8fa",
+      "bytes": 64854,
+      "lines": 1620
+    },
+    {
+      "path": "client/src-tauri/src/main.rs",
+      "sha256": "b623f7abcf03d87b1aa73ff80900f335e906d5ea22a1c4bd3be56e1364b4cb28",
+      "bytes": 149,
+      "lines": 7
+    },
+    {
+      "path": "client/src-tauri/src/native/mod.rs",
+      "sha256": "4745b49e135f0753a9b62d3f2eaf33dca19bfd6420b7fc7d21d673b93755bd11",
+      "bytes": 54860,
+      "lines": 1460
+    },
+    {
+      "path": "client/src-tauri/src/native/viewer.cpp",
+      "sha256": "cc6cf43f7f3f9bf78bbb1cf1d4c0fe33056e3a9c2e97d109fc556fa0a46adbdc",
+      "bytes": 77352,
+      "lines": 1292
+    },
+    {
+      "path": "client/src-tauri/src/popout.rs",
+      "sha256": "e1cd81bb6d0429440eba9bddb0bbc438fc725197d4aafa98695b82252ef22b60",
+      "bytes": 7521,
+      "lines": 166
+    },
+    {
+      "path": "client/src-tauri/src/single_instance.rs",
+      "sha256": "0c32d0f435e2d9c3303573611ba7897295f8ad004596ed35d9d0d6f0080b2e5d",
+      "bytes": 4559,
+      "lines": 121
+    },
+    {
+      "path": "client/src-tauri/src/status.rs",
+      "sha256": "98737af9e30e5dadacf34900e79e9539b6796c0232c0cbd389ecd7da1e523e1e",
+      "bytes": 4914,
+      "lines": 109
+    },
+    {
+      "path": "client/src-tauri/src/tray.rs",
+      "sha256": "85acf88ef8e7e87d71ce5121b687a01501349603bd701d9cdd4cc3b15021fcf8",
+      "bytes": 18503,
+      "lines": 489
+    },
+    {
+      "path": "client/src-tauri/src/update/install.rs",
+      "sha256": "79ab06ddd5aa4596f2ca9b716eec654cb73e1f14c9b466e39cf97a852919b648",
+      "bytes": 29214,
+      "lines": 719
+    },
+    {
+      "path": "client/src-tauri/src/update/mod.rs",
+      "sha256": "e1c01f15af83a978d09f67d27f59b29ff3e7575f12ddecd86fe1a3561dcc1a88",
+      "bytes": 33381,
+      "lines": 891
+    },
+    {
+      "path": "client/src-tauri/src/winsvc/mod.rs",
+      "sha256": "305021743c49de7eade21efadde0ed6ac55d4e115f688b88484644f21c0ecf04",
+      "bytes": 35875,
+      "lines": 807
+    },
+    {
+      "path": "client/src-tauri/tauri.conf.json",
+      "sha256": "692850de52b61765b65322641cde3e92a73d98f9048e2f6b790d01c3e223943a",
+      "bytes": 1885,
+      "lines": 36
+    },
+    {
+      "path": "client/src-tauri/tauri.windows.conf.json",
+      "sha256": "2f1ee7565eb6b3103ba73eecd8b99c6169d912b745b982c2276d91543ac90cc1",
+      "bytes": 450,
+      "lines": 16
+    },
+    {
+      "path": "client/src-tauri/windows/hooks.nsh",
+      "sha256": "59aae7892eb1e828efac67c896d0e4e13cc5b4fe7361efddfad1fa013ebb1025",
+      "bytes": 40506,
+      "lines": 689
+    },
+    {
+      "path": "client/src/App.tsx",
+      "sha256": "d1bac0a1d5fb1cd94572dd9c8c42fe30a7a91d20716acf31703ae60503c93488",
+      "bytes": 6289,
+      "lines": 153
+    },
+    {
+      "path": "client/src/components/AppMenu.tsx",
+      "sha256": "85f89a4fc91aeb644cd9da8cd379fd9375f1b83161e08e9b9cec1a43ad1dafaa",
+      "bytes": 19932,
+      "lines": 513
+    },
+    {
+      "path": "client/src/components/ConfirmDialog.tsx",
+      "sha256": "1321cbd6af2809c8d8bbe0693d5c6c93da9f76a9ae79412045714c875b5256bb",
+      "bytes": 1976,
+      "lines": 39
+    },
+    {
+      "path": "client/src/components/ConnectView.tsx",
+      "sha256": "3d59a43433610389559c9162b02ee741bf27b3742bcf8f364782eb2ca8b7caa0",
+      "bytes": 42791,
+      "lines": 768
+    },
+    {
+      "path": "client/src/components/CustomQuality.tsx",
+      "sha256": "8c6c61376e546e5e60a3c33c95e0091c300893f2b0d09b64946403e1a9f9f3d2",
+      "bytes": 2780,
+      "lines": 43
+    },
+    {
+      "path": "client/src/components/GridView.tsx",
+      "sha256": "5652473a979593860d651ad511ab2eb0ab988947c68af6678a9824f8b4b216ee",
+      "bytes": 2739,
+      "lines": 74
+    },
+    {
+      "path": "client/src/components/Icons.tsx",
+      "sha256": "6818dd1cdcea2800d003cd6375291dd5b330645cede90f20fa8f86f04cf4c3cc",
+      "bytes": 9344,
+      "lines": 264
+    },
+    {
+      "path": "client/src/components/Logo.tsx",
+      "sha256": "f03b6466469c6b7d0ac0cb5326b378a90a727229d2068a2b25d8ec8725c62ebc",
+      "bytes": 969,
+      "lines": 27
+    },
+    {
+      "path": "client/src/components/PopoutView.tsx",
+      "sha256": "ce6d146edba017782053bda702cebf3f899283ccfd41d6fd74d46674915f5784",
+      "bytes": 4496,
+      "lines": 107
+    },
+    {
+      "path": "client/src/components/Popover.tsx",
+      "sha256": "5292a209cfa18b7b401ab08441aff56e705d75cb5e94b629e57acff20f5d9e56",
+      "bytes": 3381,
+      "lines": 68
+    },
+    {
+      "path": "client/src/components/QualityPanel.tsx",
+      "sha256": "4158611305894ad8467e0566a1bfd9ef7401a142e86d7c381f537f946a9cc2a4",
+      "bytes": 6583,
+      "lines": 122
+    },
+    {
+      "path": "client/src/components/SessionView.tsx",
+      "sha256": "3447dd39bf83dcdef1a8db6b987a38409337840fa37412b6474fee0553bca311",
+      "bytes": 47053,
+      "lines": 1027
+    },
+    {
+      "path": "client/src/components/TerminalView.tsx",
+      "sha256": "ec41bdc179e5d3ac06b08973b8dfa43eb3ee7d37fc706d0c6fa0c88f0b8c343f",
+      "bytes": 9436,
+      "lines": 216
+    },
+    {
+      "path": "client/src/components/TitleBar.tsx",
+      "sha256": "45b826b00554eafbad825a83263c699bc43d3c25dbac0490c255a8a45c2a2c28",
+      "bytes": 11276,
+      "lines": 294
+    },
+    {
+      "path": "client/src/components/WebUnsupported.tsx",
+      "sha256": "5e2ab67506828c1a24d54deffbb2a4afd4cccc75111d624d9268b30b001ef406",
+      "bytes": 2342,
+      "lines": 65
+    },
+    {
+      "path": "client/src/components/ui.tsx",
+      "sha256": "1f920c9e841a9790b61613e89a4a2f0ff4eca787357d6386a97f11b75a136ae9",
+      "bytes": 5000,
+      "lines": 97
+    },
+    {
+      "path": "client/src/framework.css",
+      "sha256": "32c649e8f4fff296c14edbfa405edbc0480887204cdff5e871d4c0f36387e82f",
+      "bytes": 144,
+      "lines": 5
+    },
+    {
+      "path": "client/src/lib/ack.ts",
+      "sha256": "eb440156b4bb94bf701cda9706bd86444fef2915f00b21651b33354dbb31be17",
+      "bytes": 2542,
+      "lines": 75
+    },
+    {
+      "path": "client/src/lib/actions.ts",
+      "sha256": "0e62febc7dd0d968da65c23f618dc74c45f6710e25b1ea047f0684f62afa080b",
+      "bytes": 11254,
+      "lines": 300
+    },
+    {
+      "path": "client/src/lib/api.ts",
+      "sha256": "bc194ea3a704d9c06477be31ec4b393c04c640bc6197135a655458673538c39e",
+      "bytes": 33001,
+      "lines": 687
+    },
+    {
+      "path": "client/src/lib/audio-decoder.ts",
+      "sha256": "9e0639e1df2ed46574f064f331ef63380cab7f4aa6a779bd873c98091ea06550",
+      "bytes": 3764,
+      "lines": 104
+    },
+    {
+      "path": "client/src/lib/audio-worklet.ts",
+      "sha256": "2923170613bbf1a9185ac2a83d7de4f115b1a644c833c2d6eb1df02fba5268c8",
+      "bytes": 3438,
+      "lines": 91
+    },
+    {
+      "path": "client/src/lib/audio.ts",
+      "sha256": "49b940da47b5e877da1bfd68baed33d54f5a789f0fed6b014231359d54d5d1ef",
+      "bytes": 5263,
+      "lines": 141
+    },
+    {
+      "path": "client/src/lib/avsync.ts",
+      "sha256": "91ae614076dab44460db09d2789958fd0d4243ceb1e7313e271137d2d596862d",
+      "bytes": 5447,
+      "lines": 128
+    },
+    {
+      "path": "client/src/lib/backend/tauri.ts",
+      "sha256": "e533bc17797dd2099c1a924f7df08d3dab0e6e72a02f8a2cc257adff7f884415",
+      "bytes": 7753,
+      "lines": 173
+    },
+    {
+      "path": "client/src/lib/backend/web.ts",
+      "sha256": "7a0621a9cce5ca1279edc0560ca46fe2628005846d42b4da49b8211c37de6882",
+      "bytes": 8393,
+      "lines": 221
+    },
+    {
+      "path": "client/src/lib/codec.ts",
+      "sha256": "7a41b29520847062a8c1bb040be89417b1e2f22ba0a3ed8fe4f7dea81ac7d223",
+      "bytes": 6621,
+      "lines": 164
+    },
+    {
+      "path": "client/src/lib/confirmation.ts",
+      "sha256": "c21418ad49625f86a2c31616cc66587317c87eda18f482954aa6809abc8ad0aa",
+      "bytes": 818,
+      "lines": 30
+    },
+    {
+      "path": "client/src/lib/connection-attempt.ts",
+      "sha256": "9e0a185af819f383566df8a22ee4099344a234662ee2ef91f76431d984d16cdb",
+      "bytes": 681,
+      "lines": 21
+    },
+    {
+      "path": "client/src/lib/connection-policy.ts",
+      "sha256": "e7bab39cdefd640e534bee81462a7f0e94e2f4122878f1b0366769d50414e640",
+      "bytes": 1127,
+      "lines": 34
+    },
+    {
+      "path": "client/src/lib/connection-share.ts",
+      "sha256": "bce5464b48ec9baebf9bfdf3afd9dbb494efc26b0d881170f383bd1078453fc8",
+      "bytes": 1920,
+      "lines": 37
+    },
+    {
+      "path": "client/src/lib/console-worker.ts",
+      "sha256": "0e5b6fa64ee611a22df384fb36c08f3ccf5c04de31d8d2a21e03deb8d52bf053",
+      "bytes": 14963,
+      "lines": 388
+    },
+    {
+      "path": "client/src/lib/console.ts",
+      "sha256": "fd933b255c0b2b18f6d416be4edf01971527f189c24e737b0e8a0afa32e4ad07",
+      "bytes": 19904,
+      "lines": 519
+    },
+    {
+      "path": "client/src/lib/custom-quality.ts",
+      "sha256": "a5fce2f87d9f4d4875846b8a26570230d89946ce42b05886cbb7a4d293631941",
+      "bytes": 971,
+      "lines": 19
+    },
+    {
+      "path": "client/src/lib/device-presence.ts",
+      "sha256": "a13b29f55790cf4682db482a4e082dc0fa185e0fbd6254f71af6691a3f3681f6",
+      "bytes": 1116,
+      "lines": 25
+    },
+    {
+      "path": "client/src/lib/device-state.ts",
+      "sha256": "8b3c1cacf941cb2dec0db0b50b0431bfb6b1e086be71d168091576dcd1e1af2d",
+      "bytes": 477,
+      "lines": 8
+    },
+    {
+      "path": "client/src/lib/devices.ts",
+      "sha256": "ceb55f94b18843908954302060b16a7a4037f1c04f1c9a2a0cddd2beb1830632",
+      "bytes": 4169,
+      "lines": 96
+    },
+    {
+      "path": "client/src/lib/enhance.ts",
+      "sha256": "945c0c887f52f102c5404d3636bdcc83213a42171abee630092e8ac183ec2355",
+      "bytes": 12104,
+      "lines": 268
+    },
+    {
+      "path": "client/src/lib/files.ts",
+      "sha256": "06b139a21ed6cab9894d8484d246838a6486f4fbade1a6471ed00fdd6271ffab",
+      "bytes": 15113,
+      "lines": 390
+    },
+    {
+      "path": "client/src/lib/fit.ts",
+      "sha256": "912888e6472e4291b3cd7a6833db2c73e791b2c8efb9c7a080f7aad07d265cd1",
+      "bytes": 3187,
+      "lines": 62
+    },
+    {
+      "path": "client/src/lib/gamepad.ts",
+      "sha256": "57c52bcbbaa4b4929ab055538d6885354222b9821251a99736e8ef047b63bb00",
+      "bytes": 15285,
+      "lines": 368
+    },
+    {
+      "path": "client/src/lib/i18n.ts",
+      "sha256": "f9b6b5f8036bc22572815e2544547e555273b45112da256415d34adb3d3b2e4a",
+      "bytes": 2877,
+      "lines": 74
+    },
+    {
+      "path": "client/src/lib/input.ts",
+      "sha256": "cc9c1511d42c7358905238e29f159f48627f797c28139aef2eff9d8043fdf2fe",
+      "bytes": 31785,
+      "lines": 614
+    },
+    {
+      "path": "client/src/lib/jitter.ts",
+      "sha256": "aabe9bfed059cb4c318cd2d9492d4271cf5de6b1f8872613fa21bb7d5dc8c6c2",
+      "bytes": 13168,
+      "lines": 328
+    },
+    {
+      "path": "client/src/lib/media.ts",
+      "sha256": "d7903cf6e9daaa55c4e4cc8a96309f1741b5496dddfcc3f2ead392c65a43845b",
+      "bytes": 6282,
+      "lines": 147
+    },
+    {
+      "path": "client/src/lib/messages.ts",
+      "sha256": "28d48a4d327a588ef6fa51b694b5f218157b236f95b2f77ee781d1b7f2ef511e",
+      "bytes": 4757,
+      "lines": 108
+    },
+    {
+      "path": "client/src/lib/mic-encoder.ts",
+      "sha256": "528b74ab975cb73d019fdcca4eb7964bdc04401c3c2b2e04d88c2c228accfada",
+      "bytes": 4023,
+      "lines": 110
+    },
+    {
+      "path": "client/src/lib/mic-worklet.ts",
+      "sha256": "682a41223d81fe590f1dbea5217e619e4f00b4f362ab230ada0590554f7771a7",
+      "bytes": 2237,
+      "lines": 66
+    },
+    {
+      "path": "client/src/lib/mic.ts",
+      "sha256": "7659553b15c7475125fab43271adfe7014aa103e5f4dc2c49a89b4190a2b236a",
+      "bytes": 4897,
+      "lines": 121
+    },
+    {
+      "path": "client/src/lib/native-geometry.ts",
+      "sha256": "3b78fc7ae7c0985cb7af4230ac02352cbccd6d63a1d85b696386bf96f27179f0",
+      "bytes": 1977,
+      "lines": 34
+    },
+    {
+      "path": "client/src/lib/native-viewport.ts",
+      "sha256": "d2f2f34bc46a9056616343337dac99cb9803f937c80fc2f853a89f4fa67199b6",
+      "bytes": 6513,
+      "lines": 107
+    },
+    {
+      "path": "client/src/lib/platform.ts",
+      "sha256": "9ece8566aef7d6bd0b4bfbbc7d3035dbc4665d0f4652ccec346048426c5d5f70",
+      "bytes": 889,
+      "lines": 20
+    },
+    {
+      "path": "client/src/lib/popout.ts",
+      "sha256": "ce72559880a1b6ab0d6e2a5e89c6a101b1a5a25e514efca218b953d896580a4a",
+      "bytes": 14727,
+      "lines": 325
+    },
+    {
+      "path": "client/src/lib/presets.ts",
+      "sha256": "ee45e859215f5c108eddd659c5a6a30cd4baa769111c52461ac3757e69e84424",
+      "bytes": 2104,
+      "lines": 50
+    },
+    {
+      "path": "client/src/lib/screens.ts",
+      "sha256": "79d0724c3bde26509b591c415d3f0119354c6057b1dd638b0d541003ffc5b60c",
+      "bytes": 4105,
+      "lines": 91
+    },
+    {
+      "path": "client/src/lib/scroll-style.ts",
+      "sha256": "87225dff54844d800b006ffdd1c1c3bb8191eedb54a5763e90c9d55e946c57e1",
+      "bytes": 12155,
+      "lines": 235
+    },
+    {
+      "path": "client/src/lib/server-config.ts",
+      "sha256": "bb0781c70e6d294ea532cd2953388c43794e7d8fe4f39941688191f541a234c6",
+      "bytes": 1511,
+      "lines": 31
+    },
+    {
+      "path": "client/src/lib/session.ts",
+      "sha256": "9ff372cd6c03347499dc8d0120f8aaa7c89cfc26ee6d4ecadd75b31fc3ad5e71",
+      "bytes": 85499,
+      "lines": 1881
+    },
+    {
+      "path": "client/src/lib/store.ts",
+      "sha256": "947de5da9525af31df7ddc85cd4a4ac3555c0603a490c77589de0acd2619727b",
+      "bytes": 17463,
+      "lines": 415
+    },
+    {
+      "path": "client/src/lib/term-text.ts",
+      "sha256": "ce0dbcdc32e6bc56c5efec17123da96af9d88ed201f9c8ce27c6a16a04544a54",
+      "bytes": 983,
+      "lines": 26
+    },
+    {
+      "path": "client/src/lib/terminal.ts",
+      "sha256": "6ddf8ec1bd016c8f12d06466c39cd841f602987751374586adfc937b3335aa45",
+      "bytes": 23793,
+      "lines": 650
+    },
+    {
+      "path": "client/src/lib/theme.ts",
+      "sha256": "a6a507c2862cbe92d882a2b795b10fc95343b1355177e395abecd71570c301b2",
+      "bytes": 3064,
+      "lines": 81
+    },
+    {
+      "path": "client/src/lib/video.ts",
+      "sha256": "2cf0c276dba15f8ef373e55a40ef41a1decb37034537672e62773b0279e4e377",
+      "bytes": 10473,
+      "lines": 276
+    },
+    {
+      "path": "client/src/locales/en.ts",
+      "sha256": "3afa3a0fdac3e93ab0552679ce538fefa0bcdfc74a0a374fe986be4c5a24d499",
+      "bytes": 38888,
+      "lines": 582
+    },
+    {
+      "path": "client/src/locales/zh.ts",
+      "sha256": "b4ca879314575397f2954377f44a494845ed25c952c22beb569aac1751fa1ccf",
+      "bytes": 37451,
+      "lines": 594
+    },
+    {
+      "path": "client/src/main.tsx",
+      "sha256": "97c0bcf54fb26f3ab33244c24f93dce0f1cfa715a4b9b9d7f7cbacb851b4335f",
+      "bytes": 538,
+      "lines": 18
+    },
+    {
+      "path": "client/src/styles.css",
+      "sha256": "e01f989c458ff74f01322366aeeded40653ec30813be095250f8fdd5c59816c8",
+      "bytes": 56663,
+      "lines": 2663
+    },
+    {
+      "path": "client/src/ui.css",
+      "sha256": "6307e76a692275651886511b5592078d4dcecaac8003111dd86ca26ddd5e596c",
+      "bytes": 33212,
+      "lines": 362
+    },
+    {
+      "path": "client/tests/ack.test.ts",
+      "sha256": "602eb40ef516f80515f8073785b209c0710e28208ccfe7f2eeb87f888e95f447",
+      "bytes": 2469,
+      "lines": 75
+    },
+    {
+      "path": "client/tests/audio-volume.test.ts",
+      "sha256": "7babe6310487fae9627a5bbda05d45408dff2b0d7490920f6b7096df99cd6a92",
+      "bytes": 2944,
+      "lines": 52
+    },
+    {
+      "path": "client/tests/avsync.test.ts",
+      "sha256": "677c496917c9c547c3d61ca1a04cdbdde7881580fbd8c8df604a798d2e09fbc2",
+      "bytes": 5530,
+      "lines": 126
+    },
+    {
+      "path": "client/tests/clipboard-pattern.cpp",
+      "sha256": "6784cad3d0c0b9a05ec4234ba6ff6b8325193a51be6df9cc1cb1e36b346ab046",
+      "bytes": 1731,
+      "lines": 24
+    },
+    {
+      "path": "client/tests/clipboard-windows.md",
+      "sha256": "997e5c54dbf050a24e4036d688fdff957c966965faecb60068d15b7ec2b2b150",
+      "bytes": 5853,
+      "lines": 63
+    },
+    {
+      "path": "client/tests/codec.test.ts",
+      "sha256": "81f2a5457596ed7212bde8a19d9f5fa2a4dbbe8f773abc531955198360bd5436",
+      "bytes": 2757,
+      "lines": 54
+    },
+    {
+      "path": "client/tests/confirmation.test.ts",
+      "sha256": "65f62265fda301167ec0af61b4affddacfc385f7d009ad96056d4a1c4afddf68",
+      "bytes": 980,
+      "lines": 22
+    },
+    {
+      "path": "client/tests/connection-policy-backend.test.ts",
+      "sha256": "52990d555c5e2fc2527f05e36c815aa77887ec27039a11fbc71c470dce8b39a5",
+      "bytes": 3014,
+      "lines": 69
+    },
+    {
+      "path": "client/tests/connection-policy.test.ts",
+      "sha256": "8b7c25c67f147934be4b12e9b32ed52337275966cda59651085f805ed9f2e496",
+      "bytes": 1605,
+      "lines": 37
+    },
+    {
+      "path": "client/tests/connection-share.test.ts",
+      "sha256": "1f27fa0dd1ecf82153bb3e115352c8a659d629b953c1a71b353f6a31641bd54a",
+      "bytes": 1437,
+      "lines": 27
+    },
+    {
+      "path": "client/tests/console.test.ts",
+      "sha256": "decf44e565ab97037af01596ee334713279d98c36602dd5cb3a3a88e40d4f3c2",
+      "bytes": 19048,
+      "lines": 402
+    },
+    {
+      "path": "client/tests/custom-quality.test.ts",
+      "sha256": "134a4409bc93896b35921c19bc656c55e1ab1cb031e15b679de6133b1a4d59aa",
+      "bytes": 1995,
+      "lines": 33
+    },
+    {
+      "path": "client/tests/device-state.test.ts",
+      "sha256": "a44cfaa882fe38b0dfd8804b0019edf21242f5eb48e54c8a1503da85214b3523",
+      "bytes": 874,
+      "lines": 17
+    },
+    {
+      "path": "client/tests/devices.test.ts",
+      "sha256": "418d7a188f9bbc976e0bc874dd403967c8882f1ba83c6f25d8bc6a98641483dd",
+      "bytes": 4791,
+      "lines": 116
+    },
+    {
+      "path": "client/tests/enhance.test.ts",
+      "sha256": "76d40ca4a766db3ae2c59a285509a6fd73c32e3567485f5b99879879cbea011b",
+      "bytes": 1965,
+      "lines": 34
+    },
+    {
+      "path": "client/tests/files.test.ts",
+      "sha256": "447360f5071dc69d81745407bfc66d49a3fc205e23adc7ea9270caf2c6fa60ca",
+      "bytes": 2895,
+      "lines": 54
+    },
+    {
+      "path": "client/tests/fit.test.ts",
+      "sha256": "348090847d0ebc888408cb7890423b477c00a7723a99af7a15184a2eca0ccdc7",
+      "bytes": 3431,
+      "lines": 67
+    },
+    {
+      "path": "client/tests/gamepad.test.ts",
+      "sha256": "7f2ac4aa49fb68fe9e0f84756cdcfb848c327ac43d83cb55ef3c87fbdef0df03",
+      "bytes": 6046,
+      "lines": 131
+    },
+    {
+      "path": "client/tests/hybrid-driver.ts",
+      "sha256": "c9176a03a55481f24de6d673d809a9f1ed6461498be89a9b65ca26aa8001969e",
+      "bytes": 10745,
+      "lines": 132
+    },
+    {
+      "path": "client/tests/i18n.test.ts",
+      "sha256": "4c11cf6a786c87defe54a43c5e6999023fc2f98181406b349bc8fcd2ea0093fc",
+      "bytes": 8917,
+      "lines": 189
+    },
+    {
+      "path": "client/tests/independent-console.test.ts",
+      "sha256": "48d187457d066ad572ed1319543e1d6c0ed7c4c21da986a854c33fd01c089941",
+      "bytes": 4868,
+      "lines": 96
+    },
+    {
+      "path": "client/tests/independent-hybrid-driver.ts",
+      "sha256": "5450c51daff6f773ce0e252e0e11d248c5ba7ff15dbe765168f15bfb7593c21a",
+      "bytes": 14093,
+      "lines": 186
+    },
+    {
+      "path": "client/tests/input.test.ts",
+      "sha256": "008869199287071105257db695064ae157a3fb897b78c84ed97b867a2fadfe38",
+      "bytes": 25900,
+      "lines": 530
+    },
+    {
+      "path": "client/tests/jitter.test.ts",
+      "sha256": "c6621cb172ea7cda5087ad79d68a5868430462f52460a0e58fd3a9684c7acb8d",
+      "bytes": 13023,
+      "lines": 310
+    },
+    {
+      "path": "client/tests/mobile-terminal.test.ts",
+      "sha256": "cd425c1ad5578613cada9e4482353292636c0cb6cc5286991e1d41fc8f33d7f4",
+      "bytes": 3062,
+      "lines": 68
+    },
+    {
+      "path": "client/tests/native-buttons.cpp",
+      "sha256": "b55db4a97f43d01790c1fb2471fb43ce3e522aef4e2fac6d4d89a96cbd86157c",
+      "bytes": 6721,
+      "lines": 72
+    },
+    {
+      "path": "client/tests/native-color.cpp",
+      "sha256": "566ce6a03c0ba366c219ce366b3ac4451ff36ad7648b1ebe3f924ba3aba454ec",
+      "bytes": 6011,
+      "lines": 98
+    },
+    {
+      "path": "client/tests/native-cursor.cpp",
+      "sha256": "59dadd2f481b18ce28812bb9c81d01ad691d150460de0efb776f982e197855cf",
+      "bytes": 8089,
+      "lines": 151
+    },
+    {
+      "path": "client/tests/native-overlays.cpp",
+      "sha256": "98a75729138b68be0d98555b548fc57e0ca6d3f2ef019854ba3376c68c0c826b",
+      "bytes": 1820,
+      "lines": 30
+    },
+    {
+      "path": "client/tests/native-viewport.test.ts",
+      "sha256": "adf5604c5a4bf70a31207c42ca3a38ae8f61245ab70a2953bdbba48db737d910",
+      "bytes": 2293,
+      "lines": 38
+    },
+    {
+      "path": "client/tests/native-windows.md",
+      "sha256": "c150bc386ddbdd32a3871d4d2042b4c8f6334cac45c736269e24bc9a0d1ee93b",
+      "bytes": 9979,
+      "lines": 94
+    },
+    {
+      "path": "client/tests/protocol-contract.ts",
+      "sha256": "57511555a57f32fe80d0fbc8410167accba257c8d508620c6476c39d76acb2ba",
+      "bytes": 3894,
+      "lines": 223
+    },
+    {
+      "path": "client/tests/protocol.test.ts",
+      "sha256": "68e8eb4df1389ec1d9d6943ea141ac1c2fdc4612f8503ec2bf36c976b0aaf281",
+      "bytes": 6021,
+      "lines": 116
+    },
+    {
+      "path": "client/tests/screens.test.ts",
+      "sha256": "55fafc6cd9db85a66c6f1e9c4003932cd88561e1eb1554cc753f4b6c8df09841",
+      "bytes": 3762,
+      "lines": 72
+    },
+    {
+      "path": "client/tests/scroll-style.test.ts",
+      "sha256": "a8d087e148af07a5713555f3c17c6644fed0010344b257c558dbfaa9dee1fd67",
+      "bytes": 10773,
+      "lines": 236
+    },
+    {
+      "path": "client/tests/server-config.test.ts",
+      "sha256": "4173817ca47db31f2c420c04ddc709241712342328645a3793381bc7f91cc590",
+      "bytes": 1388,
+      "lines": 38
+    },
+    {
+      "path": "client/tests/session.test.ts",
+      "sha256": "7268b3b8d72dcafa24f260afbba4095304e39308e69784f464be723df23af8bf",
+      "bytes": 44543,
+      "lines": 970
+    },
+    {
+      "path": "client/tests/terminal.test.ts",
+      "sha256": "8ef070a30804355f15b5b56c3f85ac71c1dd187f7d184e1c8bdee724976ca91b",
+      "bytes": 1078,
+      "lines": 29
+    },
+    {
+      "path": "client/tests/theme.test.ts",
+      "sha256": "f307113ecdaf01f35a0d46ddf04c9a5cd69c3d6933f042edc1b2092bbf36ee03",
+      "bytes": 2455,
+      "lines": 44
+    },
+    {
+      "path": "client/tests/video.test.ts",
+      "sha256": "63c8bbea8b952ec4e3064dc5880813e86d91a3b5fec6cf7d217b004431bf2f74",
+      "bytes": 6514,
+      "lines": 152
+    },
+    {
+      "path": "client/tests/web.test.ts",
+      "sha256": "67b9e276b69a393db55b3f7669dd1d92abb4ecdc68c28f4f3c2824b4f1a6744b",
+      "bytes": 5554,
+      "lines": 133
+    },
+    {
+      "path": "crates/airhand-link/src/controller/mod.rs",
+      "sha256": "3c94694b8c7feb8ba4da09ba7322cb0cb58c22692223bb6070efa23ea57c0bbf",
+      "bytes": 46630,
+      "lines": 1071
+    },
+    {
+      "path": "crates/airhand-link/src/controller/session.rs",
+      "sha256": "f5167f066559376a3115f745096d1a12a94f28d6da542f7b6f8021bc3f88373c",
+      "bytes": 62332,
+      "lines": 1531
+    },
+    {
+      "path": "client/node_modules/@heroui/styles/dist/themes/default/variables.css",
+      "sha256": "80efc8752b6e15c2acf285756bfeb26290749005335092fee643ed9ba9084f4c",
+      "bytes": 12980,
+      "lines": 332,
+      "optionalDependency": true
+    }
+  ]
+}

@@ -333,7 +333,12 @@ impl Broker {
             mut name,
             mut os,
         } = framing::decode_known(&buf).context("the first message must be Hello")?;
-        write_msg(&mut send, &ServerHello::new(self.cfg.file_limit)).await?;
+        let remote = conn.remote_address();
+        let hello = ServerHello {
+            observed: Some(SocketAddr::new(remote.ip().to_canonical(), remote.port())),
+            ..ServerHello::new(self.cfg.file_limit)
+        };
+        write_msg(&mut send, &hello).await?;
         if version != SIGNAL_VERSION {
             info!(%peer, version, "rejected client: signal version mismatch");
             send.finish()?;

@@ -20,6 +20,9 @@ object Native {
     /** 校验证书指纹：合法返回 null，否则返回原因（英文） */
     @JvmStatic external fun checkFingerprint(fp: String): String?
 
+    /** 同步本机活动网卡地址（JSON 数组），供 Android 11+ 直连打洞补全 Wi-Fi / 以太网 / 热点候选 */
+    @JvmStatic external fun setNetworkInterfaces(json: String)
+
     // ── 控制端 ──
     @JvmStatic external fun ctlStart(configJson: String): Long
     @JvmStatic external fun ctlStop(handle: Long)

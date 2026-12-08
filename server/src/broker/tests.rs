@@ -28,6 +28,7 @@ use super::*;
 
 mod relay_bench;
 mod presence_tests;
+mod shared_ports;
 
 /// 认得所有控制端的被控端（测试用：省掉配对）
 struct KnownGate(Identity);
@@ -313,6 +314,7 @@ async fn the_client_reports_the_servers_signal_version() {
             &mut send,
             &ServerHello {
                 capabilities: None,
+                observed: None,
                 version,
                 file_limit: None,
             },
@@ -2313,11 +2315,44 @@ async fn direct_path_starts_on_forced_relay_and_resumes_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_path_works_when_only_the_host_can_initiate() {
-    exercise_direct_path_policy(false, true).await;
+async fn direct_path_works_when_only_the_host_can_initiate_through_a_filtered_nat() {
+    use airhand_link::direct::diagnostics::{self, Event, Record};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Record>();
+    assert!(diagnostics::install(move |record| { let _ = tx.send(record); }));
+    let session = format!("{:016x}", exercise_direct_path_policy(false, true).await);
+    let mut milestones = std::collections::BTreeSet::new();
+    let mut local_counts = std::collections::BTreeMap::new();
+    let mut peer_counts = Vec::new();
+    while let Ok(record) = rx.try_recv() {
+        if record.session != session { continue; }
+        match (record.role, record.event) {
+            (role, Event::InboundPunch { received: Some(received), .. }) => {
+                local_counts.insert((role, record.round), received);
+            }
+            (role, Event::PeerPunch { reported: true, received: Some(received), .. }) => {
+                peer_counts.push((role, record.round, received));
+            }
+            ("host", Event::Dial { outcome: "handshake-ok", .. }) => { milestones.insert("reverse-handshake"); }
+            ("controller", Event::Stage { outcome: "reverse-binding-verified" }) => { milestones.insert("binding"); }
+            ("controller", Event::Punch { submitted, .. }) if submitted > 0 => { milestones.insert("punch"); }
+            ("controller", Event::Path { direct: true, .. }) => { milestones.insert("direct-video"); }
+            ("host", Event::Path { direct: false, .. }) => { milestones.insert("fallback"); }
+            _ => {}
+        }
+    }
+    assert_eq!(milestones, ["reverse-handshake", "binding", "punch", "direct-video", "fallback"].into());
+    // Each reported round has to match the other endpoint's local observation
+    // from this exact encrypted session. Neither receiver guesses from its sends.
+    for role in ["host", "controller"] {
+        assert!(peer_counts.iter().any(|(source, _, _)| *source == role), "{role} received no peer report");
+    }
+    for (role, round, received) in peer_counts {
+        let peer = if role == "host" { "controller" } else { "host" };
+        assert_eq!(local_counts.get(&(peer, round)), Some(&received));
+    }
 }
 
-async fn exercise_direct_path_policy(force_relay: bool, reverse_only: bool) {
+async fn exercise_direct_path_policy(force_relay: bool, reverse_only: bool) -> u64 {
     use airhand_link::controller::Command;
     use airhand_link::host::{Acks, DirectHub, HostLink};
     use airhand_proto::media::{self, VideoHeader};
@@ -2413,10 +2448,7 @@ async fn exercise_direct_path_policy(force_relay: bool, reverse_only: bool) {
         // 服务器告诉被控端它自己的公网地址（在这里就是 127.0.0.1 上连服务器的那个端口）
         assert_eq!(observed.port(), host_endpoint.port());
         let (mut inc, kick) = incoming(&host, &router, id.code, msg);
-        inc.direct = Some(HostLink {
-            hub: hub.clone(),
-            observed,
-        });
+        inc.direct = Some(HostLink::dedicated(hub.clone(), observed));
         let (io, _) = HostStreams::open(&inc, 4, 16, &gate).await.unwrap();
         (inc.session_id, io, kick)
     };
@@ -2568,4 +2600,5 @@ async fn exercise_direct_path_policy(force_relay: bool, reverse_only: bool) {
     let frames = frames.load(Ordering::Relaxed);
     assert!(frames > 100, "{frames}");
     drop(svc);
+    session_id
 }

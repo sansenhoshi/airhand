@@ -153,6 +153,7 @@ fn fallback_display() -> DisplayInfo {
         width: 1,
         height: 1,
         primary: true,
+        ..Default::default()
     }
 }
 
@@ -237,6 +238,9 @@ struct Desktop {
     cursor: Arc<Mutex<SharedCursor>>,
     /// 每一路画面的编码管线（第 `i` 项是第 `i` 路，一共 [`MAX_STREAMS`] 项）
     pipelines: Vec<Option<Pipeline>>,
+    /// At most one retiring Windows encoder per stream; active + retiring <= 2.
+    #[cfg(windows)]
+    retiring: Vec<Option<tokio::task::JoinHandle<()>>>,
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
     injector: InjectorThread,
     sound: Option<AudioSubscription>,
@@ -362,6 +366,8 @@ impl Desktop {
             flows: Arc::default(),
             cursor: Arc::default(),
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
+            #[cfg(windows)]
+            retiring: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: InjectorThread::new(),
             sound: None,
             clip: ClipSync::new(),
@@ -503,6 +509,8 @@ impl Desktop {
                             f.stopped();
                         }
                     }
+                    #[cfg(windows)]
+                    if let Some(join) = self.retiring[stream].take() { let _ = join.await; }
                 }
                 (Some(w), Some(n)) if running && w.display == n.display => {
                     if w.max_short != n.max_short
@@ -513,7 +521,20 @@ impl Desktop {
                 }
                 (_, Some(n)) => {
                     if let Some(p) = self.pipelines[stream].take() {
+                        #[cfg(not(windows))]
                         p.stop().await;
+                        #[cfg(windows)]
+                        {
+                            let started = std::time::Instant::now();
+                            let (fenced, joined) = p.retire();
+                            let _ = fenced.await;
+                            // A burst can coalesce at the caller; never create
+                            // an unbounded collection of live GPU encoders.
+                            if let Some(previous) = self.retiring[stream].take() { let _ = previous.await; }
+                            self.retiring[stream] = Some(joined);
+                            if let Some(flow) = self.flows.get(stream as u8) { flow.stopped(); }
+                            info!(stream, next_display = n.display, fence_ms = started.elapsed().as_millis() as u64, "old display output fenced; cleanup continues independently");
+                        }
                     }
                     self.pipelines[stream] = Some(Pipeline::start(pipeline::Config {
                         stream: stream as u8,
@@ -748,6 +769,22 @@ impl Platform for Desktop {
                 self.presence.confirmed(self.session_id);
                 self.screens.set_privacy(on);
             }
+            Request::ConfigureDisplay {
+                index,
+                width,
+                height,
+                scale_percent,
+            } => {
+                self.presence.confirmed(self.session_id);
+                let session_id = self.session_id;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) =
+                        super::display_config::configure(index, width, height, scale_percent)
+                    {
+                        warn!(session_id, index, "failed to configure host display: {e:#}");
+                    }
+                });
+            }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
             Request::Terminal(_) => {}
             Request::Mic(enabled) => {
@@ -911,6 +948,8 @@ impl Platform for Desktop {
         for p in self.pipelines.iter_mut().filter_map(Option::take) {
             p.stop().await;
         }
+        #[cfg(windows)]
+        for joined in self.retiring.iter_mut().filter_map(Option::take) { let _ = joined.await; }
         self.sound = None;
         self.mic.lease = None;
     }
@@ -929,6 +968,7 @@ mod tests {
             width: w,
             height: h,
             primary: index == 0,
+            ..Default::default()
         }
     }
 

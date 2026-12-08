@@ -16,9 +16,10 @@
 //! 连中转的 UDP socket 也是打洞、直连用的那一个（服务器看到的就是它在 NAT 上的映射，见 [`crate::direct`]）：
 //! [`Signal`] 带着它的 [`Endpoint`] 和 [`Punch`]。被控端在它上面接受控制端连过来的直连（[`crate::direct::DirectHub`]）。
 
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::wire::read_frame;
@@ -46,6 +47,8 @@ use crate::problem::Problem;
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
 pub struct LinkConfig {
+    // Opt-in per application identity, never global across profiles or servers.
+    pub shared_ports: Option<SharedPorts>,
     /// 中转服务器地址 `host:port`（UDP）
     pub server: String,
     /// 怎样校验服务器的证书（见模块说明）
@@ -122,6 +125,7 @@ impl LinkConfig {
             None => Trust::FirstUse(Arc::new(MemoryTrust::default())),
         };
         Ok(Self {
+            shared_ports: None,
             server: server.into(),
             trust,
             name: name.into(),
@@ -197,6 +201,8 @@ pub enum ServerState {
 pub type Report = Arc<dyn Fn(ServerState) + Send + Sync>;
 
 pub struct Signal {
+    cfg: Arc<LinkConfig>,
+    shared: Option<RoleRegistration>,
     pub capabilities: u32,
     pub conn: Connection,
     pub send: SendStream,
@@ -207,6 +213,311 @@ pub struct Signal {
     pub endpoint: Endpoint,
     /// 从这个 socket 发打洞包
     pub punch: Punch,
+}
+
+impl Signal {
+    pub(crate) fn link_config(&self) -> &Arc<LinkConfig> {
+        &self.cfg
+    }
+
+    pub(crate) fn shared_endpoint(&self) -> Option<Arc<SharedEndpoint>> {
+        self.shared.as_ref().map(|r| r.0.clone())
+    }
+
+    pub fn shared_direct_hub(&self) -> Option<Arc<crate::direct::DirectHub>> {
+        self.shared.as_ref().map(|r| r.0.hub.clone())
+    }
+}
+
+type RoleMap = Mutex<HashMap<(SocketAddr, Role), Weak<SharedEndpoint>>>;
+
+const MAX_PREFERRED_PEERS: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct PeerOrderCache(Mutex<VecDeque<(IpAddr, bool)>>);
+
+impl PeerOrderCache {
+    pub(crate) fn prefers_host_first(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(ip, _)| *ip == peer)
+            .is_some_and(|(_, hf)| *hf)
+    }
+
+    pub(crate) fn record(&self, peer: IpAddr, host_first: bool) {
+        let peer = peer.to_canonical();
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|(ip, _)| *ip != peer);
+        if entries.len() >= MAX_PREFERRED_PEERS {
+            entries.pop_front();
+        }
+        entries.push_back((peer, host_first));
+    }
+
+    pub(crate) fn record_if_absent(&self, peer: IpAddr, host_first: bool) {
+        let peer = peer.to_canonical();
+        let mut entries = self.0.lock().unwrap();
+        if entries.iter().any(|(ip, _)| *ip == peer) {
+            return;
+        }
+        if entries.len() >= MAX_PREFERRED_PEERS {
+            entries.pop_front();
+        }
+        entries.push_back((peer, host_first));
+    }
+}
+
+#[derive(Default)]
+struct SharedDirectory {
+    roles: RoleMap,
+    peers: PeerOrderCache,
+}
+
+/// One directory per profile, with separate sockets for host and controller.
+/// Only a successfully authenticated signal connection is published.
+#[derive(Default, Clone)]
+pub struct SharedPorts(Arc<SharedDirectory>);
+
+impl SharedPorts {
+    pub fn same_directory(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub(crate) struct SharedEndpoint {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) punch: Punch,
+    pub(crate) hub: Arc<crate::direct::DirectHub>,
+    directory: Weak<SharedDirectory>,
+    key: (SocketAddr, Role),
+    // Cleared by the signal owner's guard even while direct sessions still
+    // hold this endpoint. Never re-advertise an old registration's mapping.
+    signal: Mutex<Option<RoleSignal>>,
+    _listener: crate::tasks::OwnedTask<()>,
+}
+
+struct RoleSignal {
+    relay: Connection,
+    observed: Option<SocketAddr>,
+}
+
+struct RoleRegistration(Arc<SharedEndpoint>);
+
+impl Drop for RoleRegistration {
+    fn drop(&mut self) {
+        self.0.signal.lock().unwrap().take();
+        if let Some(dir) = self.0.directory.upgrade() {
+            let mut entries = dir.roles.lock().unwrap();
+            if entries.get(&self.0.key).is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.0))) {
+                entries.remove(&self.0.key);
+            }
+        }
+    }
+}
+
+impl SharedEndpoint {
+    pub(crate) fn opposite(&self) -> Option<Arc<Self>> {
+        self.relay()?;
+        let role = match self.key.1 {
+            Role::Controller => Role::Host,
+            Role::Host => Role::Controller,
+            _ => return None,
+        };
+        let directory = self.directory.upgrade()?;
+        let entries = directory.roles.lock().unwrap();
+        if !std::ptr::eq(entries.get(&self.key)?.as_ptr(), self) {
+            return None;
+        }
+        let other = entries.get(&(self.key.0, role))?.upgrade()?;
+        drop(entries);
+        other.relay()?;
+        Some(other)
+    }
+
+    pub(crate) fn relay(&self) -> Option<Connection> {
+        let signal = self.signal.lock().unwrap();
+        let relay = &signal.as_ref()?.relay;
+        relay.close_reason().is_none().then(|| relay.clone())
+    }
+
+    pub(crate) fn observed(&self) -> Option<SocketAddr> {
+        let signal = self.signal.lock().unwrap();
+        let s = signal.as_ref()?;
+        if s.relay.close_reason().is_some() {
+            return None;
+        }
+        s.observed
+    }
+
+    /// Only call with the authenticated broker's observation of this socket,
+    /// never with an address off a peer offer or another role's signal.
+    pub(crate) fn observe(&self, addr: SocketAddr) {
+        if let Some(s) = self.signal.lock().unwrap().as_mut() {
+            s.observed = crate::direct::usable(&[addr], &self.endpoint).into_iter().next();
+        }
+    }
+}
+
+impl SharedPorts {
+    pub(crate) fn prefers_host_first(&self, peer: IpAddr) -> bool {
+        self.0.peers.prefers_host_first(peer)
+    }
+
+    pub(crate) fn record_host_first(&self, peer: IpAddr, host_first: bool) {
+        self.0.peers.record(peer, host_first);
+    }
+
+    pub(crate) fn record_host_first_if_absent(&self, peer: IpAddr, host_first: bool) {
+        self.0.peers.record_if_absent(peer, host_first);
+    }
+
+    fn register(
+        &self,
+        role: Role,
+        endpoint: &Endpoint,
+        punch: &Punch,
+        relay: &Connection,
+        observed: Option<SocketAddr>,
+    ) -> Result<RoleRegistration> {
+        let key = (crate::direct::canonical(relay.remote_address()), role);
+        let (hub, listener) = crate::direct::DirectHub::listen(endpoint, punch)?;
+        let shared = Arc::new(SharedEndpoint {
+            endpoint: endpoint.clone(),
+            punch: punch.clone(),
+            hub,
+            directory: Arc::downgrade(&self.0),
+            key,
+            signal: Mutex::new(Some(RoleSignal {
+                relay: relay.clone(),
+                observed: None,
+            })),
+            _listener: listener,
+        });
+        if let Some(addr) = observed {
+            shared.observe(addr);
+        }
+        let previous = self.0.roles.lock().unwrap().insert(key, Arc::downgrade(&shared));
+        if let Some(old) = previous.and_then(|entry| entry.upgrade()) {
+            old.signal.lock().unwrap().take();
+        }
+        Ok(RoleRegistration(shared))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type TestSocketHook = Arc<dyn Fn(&Punch, SocketAddr) + Send + Sync>;
+
+#[cfg(feature = "test-hooks")]
+fn test_socket_hooks() -> &'static Mutex<HashMap<String, TestSocketHook>> {
+    static HOOKS: std::sync::OnceLock<Mutex<HashMap<String, TestSocketHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(Mutex::default)
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn set_test_socket_hook(
+    profile_name: impl Into<String>,
+    hook: Option<Arc<dyn Fn(&Punch, SocketAddr) + Send + Sync>>,
+) {
+    let mut hooks = test_socket_hooks().lock().unwrap();
+    let name = profile_name.into();
+    match hook {
+        Some(h) => {
+            hooks.insert(name, h);
+        }
+        None => {
+            hooks.remove(&name);
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn apply_test_socket_hook(profile_name: &str, punch: &Punch, relay: SocketAddr) {
+    let hook = test_socket_hooks().lock().unwrap().get(profile_name).cloned();
+    if let Some(hook) = hook {
+        hook(punch, relay);
+    }
+}
+
+/// Fresh ephemeral UDP socket authenticated against the relay solely to obtain an
+/// unpoisoned NAT mapping (`ServerHello::observed`), without touching `SharedPorts`.
+pub(crate) struct DirectProbe {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) punch: Punch,
+    pub(crate) relay: Connection,
+    pub(crate) observed: SocketAddr,
+    streams: Option<(SendStream, RecvStream)>,
+}
+
+impl DirectProbe {
+    pub(crate) fn close_relay(&mut self) {
+        if self.streams.take().is_some() {
+            self.relay.close(0u32.into(), b"direct");
+        }
+    }
+}
+
+impl Drop for DirectProbe {
+    fn drop(&mut self) {
+        self.close_relay();
+    }
+}
+
+pub(crate) async fn connect_direct_probe(cfg: &LinkConfig) -> Option<DirectProbe> {
+    let mismatch = Arc::new(AtomicBool::new(false));
+    let (addrs, sni) = resolve(&cfg.server).await.ok()?;
+    let expected = cfg.expected();
+    let (endpoint, punch, conn, fp) =
+        connect_any(&cfg.server, addrs, sni, expected, mismatch).await.ok()?;
+    #[cfg(feature = "test-hooks")]
+    apply_test_socket_hook(&cfg.name, &punch, conn.remote_address());
+    let (mut send, mut recv) = conn.open_bi().await.ok()?;
+    let hello = ClientHello::new(Role::Controller, cfg.name.clone(), cfg.os.clone());
+    let out = framing::encode(&hello);
+    if send.write_all(&out).await.is_err() {
+        conn.close(0u32.into(), b"probe");
+        return None;
+    }
+    let mut buf = Vec::new();
+    let got = tokio::time::timeout(
+        Duration::from_secs(4),
+        read_frame(&mut recv, MAX_SIGNAL_MSG, &mut buf),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)?;
+    if !got {
+        conn.close(0u32.into(), b"probe");
+        return None;
+    }
+    let Ok(resp) = framing::decode_known::<ServerHello>(&buf) else {
+        conn.close(0u32.into(), b"probe");
+        return None;
+    };
+    if let (Trust::FirstUse(store), None) = (&cfg.trust, expected) {
+        store.save(&cfg.server, fp);
+    }
+    if resp.version != SIGNAL_VERSION {
+        conn.close(0u32.into(), b"incompatible");
+        return None;
+    }
+    let Some(observed) = resp
+        .observed
+        .and_then(|addr| crate::direct::usable(&[addr], &endpoint).into_iter().next())
+    else {
+        conn.close(0u32.into(), b"no-observed");
+        return None;
+    };
+    Some(DirectProbe {
+        endpoint,
+        punch,
+        relay: conn,
+        observed,
+        streams: Some((send, recv)),
+    })
 }
 
 /// 数据报的发送缓冲（见 [`transport_config`]），直连也一样
@@ -306,6 +617,14 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
 type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
 
+fn new_endpoint(addr: SocketAddr) -> Result<(Endpoint, Punch)> {
+    let (socket, punch, runtime) =
+        crate::direct::bind(addr).context("can't create a UDP socket")?;
+    let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+        .context("can't create a QUIC endpoint")?;
+    Ok((endpoint, punch))
+}
+
 /// 连上服务器的一个地址（QUIC + TLS）
 async fn attempt(
     addr: SocketAddr,
@@ -314,13 +633,8 @@ async fn attempt(
     mismatch: Arc<AtomicBool>,
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
-    let (socket, punch, runtime) =
-        crate::direct::bind(addr).context("can't create a UDP socket")?;
-    let mut endpoint =
-        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
-            .context("can't create a QUIC endpoint")?;
-    endpoint.set_default_client_config(client_config(expected, seen.clone())?);
-    let result = endpoint.connect(addr, &sni)?.await;
+    let (endpoint, punch) = new_endpoint(addr)?;
+    let result = endpoint.connect_with(client_config(expected, seen.clone())?, addr, &sni)?.await;
     if seen.mismatch.load(Ordering::Relaxed) {
         mismatch.store(true, Ordering::Relaxed);
     }
@@ -421,6 +735,8 @@ async fn handshake(
     let expected = cfg.expected();
     let (endpoint, punch, conn, fp) =
         connect_any(&cfg.server, addrs, sni, expected, mismatch).await?;
+    #[cfg(feature = "test-hooks")]
+    apply_test_socket_hook(&cfg.name, &punch, conn.remote_address());
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);
@@ -452,7 +768,15 @@ async fn handshake(
         }
         .into());
     }
+    let shared = cfg.shared_ports.as_ref().and_then(|ports| {
+        ports
+            .register(role, &endpoint, &punch, &conn, resp.observed)
+            .inspect_err(|e| warn!("alternate-role endpoint unavailable: {e:#}"))
+            .ok()
+    });
     Ok(Signal {
+        cfg: Arc::new(cfg.clone()),
+        shared,
         capabilities: resp.capabilities.unwrap_or(0),
         conn,
         send,
@@ -604,6 +928,35 @@ impl Reconnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn role_mapping_expires_with_its_signal_not_its_last_direct_session() {
+        let (relay, _peer) = crate::tests::quic_pair().await;
+        let ports = SharedPorts::default();
+        let register = |role, observed| {
+            let (endpoint, punch) = new_endpoint(relay.remote_address()).unwrap();
+            ports.register(role, &endpoint, &punch, &relay, observed).unwrap()
+        };
+        let host = register(Role::Host, None);
+        let initial = register(Role::Controller, None);
+        let held = host.0.opposite().unwrap();
+        assert_ne!(host.0.endpoint.local_addr().unwrap(), held.endpoint.local_addr().unwrap());
+        assert_eq!(held.observed(), None, "an old relay must not produce a guessed mapping");
+        let old = "192.0.2.1:41001".parse().unwrap();
+        initial.0.observe(old);
+        assert_eq!(held.observed(), Some(old));
+
+        let new = "192.0.2.1:41002".parse().unwrap();
+        let current = register(Role::Controller, Some(new));
+        assert_eq!(held.observed(), None);
+        assert!(held.opposite().is_none());
+        drop(initial);
+        assert_eq!(host.0.opposite().unwrap().observed(), Some(new));
+        let retained = current.0.clone();
+        drop(current);
+        assert!(host.0.opposite().is_none());
+        assert!(retained.observed().is_none() && retained.relay().is_none());
+    }
 
     #[test]
     fn fingerprint() {

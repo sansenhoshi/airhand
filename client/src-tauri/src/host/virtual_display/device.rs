@@ -132,6 +132,8 @@ fn open() -> Result<(Owned<HDEVINFO>, SP_DEVINFO_DATA)> {
 
 /// 启用 / 停用设备（持久的：重启之后还这样）。启用之后驱动读设置文件、报告虚拟显示器，Windows 要一两秒才认出它
 pub(super) fn set_enabled(on: bool) -> Result<()> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not install or change display devices");
     let (set, data) = open()?;
     let params = SP_PROPCHANGE_PARAMS {
         ClassInstallHeader: SP_CLASSINSTALL_HEADER {
@@ -274,6 +276,8 @@ fn make_settings_dir() -> Result<PathBuf> {
 
 /// 重写设置文件（启用之前，见模块说明）
 pub(super) fn write_settings(mode: Mode) -> Result<()> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not change driver settings");
     let dir = make_settings_dir()?;
     let path = dir.join("vdd_settings.xml");
     std::fs::write(&path, settings_xml(mode)).with_context(|| format!("writing {}", path.display()))
@@ -361,6 +365,8 @@ fn foreign_device() -> Result<bool> {
 
 /// 建设备节点（已经有了的话什么也不做）。返回是不是新建的
 fn create_device() -> Result<bool> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not install or change display devices");
     unsafe {
         let set = Owned::new(SetupDiCreateDeviceInfoList(
             Some(&GUID_DEVCLASS_DISPLAY),
@@ -397,6 +403,8 @@ fn create_device() -> Result<bool> {
 }
 
 fn remove_device() -> Result<()> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not install or change display devices");
     let (set, data) = open()?;
     unsafe { SetupDiCallClassInstaller(DIF_REMOVE, *set, Some(&data)) }
         .context("removing the virtual display device")
@@ -427,6 +435,8 @@ fn declined(e: &windows::core::Error) -> bool {
 /// `--install-vdd`：装上（升级）驱动，建好设备并停用它（见模块说明）。`inf`：安装目录里的 `vdd\MttVDD.inf`。
 /// 要管理员权限；Windows 可能会弹出确认框，所以由安装程序在前台调用
 pub fn install(inf: &Path) -> Result<Installed> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not install or change display devices");
     ensure!(elevated(), "administrator rights are needed");
     ensure!(inf.is_file(), "{} is missing", inf.display());
     if foreign_device()? {
@@ -486,6 +496,8 @@ pub fn install(inf: &Path) -> Result<Installed> {
 
 /// `--uninstall-vdd`：删掉 Airhand 装的设备、驱动和设置（卸载时用户勾选了的话）。不是 Airhand 装的什么也不动
 pub fn uninstall() -> Result<()> {
+    #[cfg(all(windows, feature="winui-host"))]
+    anyhow::ensure!(!crate::windows_client::development_mode(),"source mode does not install or change display devices");
     ensure!(elevated(), "administrator rights are needed");
     if !recorded() {
         info!("Airhand didn't install a virtual display driver, nothing to remove");

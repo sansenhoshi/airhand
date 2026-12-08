@@ -269,6 +269,8 @@ pub fn display_infos() -> Vec<DisplayInfo> {
             width: d.width,
             height: d.height,
             primary: d.primary,
+            scale_percent: (d.scale() * 100.0).round() as u16,
+            ..Default::default()
         })
         .collect()
 }

@@ -29,7 +29,12 @@ int main(){
         screen=CreateWindowW(video.lpszClassName,L"",WS_CHILD|WS_VISIBLE,0,0,400,200,parent,nullptr,module,&viewer);
         expect(screen!=nullptr,"actual video WndProc attached");viewer.screen=screen;viewer.graphics.embedded=true;viewer.graphics.width=400;viewer.graphics.height=200;
         HWND toolbar=CreateWindowW(L"BUTTON",L"Local control",WS_CHILD|WS_VISIBLE|WS_TABSTOP,10,220,180,28,parent,nullptr,module,nullptr);
-        ShowWindow(parent,SW_SHOW);SetForegroundWindow(parent);SetFocus(screen);
+        // A terminal-launched test does not own the foreground queue. Attach
+        // briefly to acquire real focus; never fake captures() or inject keys.
+        HWND foreground=GetForegroundWindow();DWORD foregroundThread=GetWindowThreadProcessId(foreground,nullptr);
+        DWORD ownThread=GetCurrentThreadId();bool attached=foregroundThread&&foregroundThread!=ownThread&&AttachThreadInput(ownThread,foregroundThread,TRUE);
+        ShowWindow(parent,SW_SHOW);BringWindowToTop(parent);SetForegroundWindow(parent);SetActiveWindow(parent);SetFocus(screen);
+        if(attached)AttachThreadInput(ownThread,foregroundThread,FALSE);
         MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
         expect(viewer.captures(),"real native focus acquired");events.clear();
         auto x=[&](UINT message,WORD key,WORD held){return SendMessageW(screen,message,MAKEWPARAM(held,key),MAKELPARAM(64,48));};

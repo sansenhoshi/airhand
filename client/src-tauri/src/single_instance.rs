@@ -24,6 +24,7 @@ pub fn acquire() -> Option<Guard> {
     unsafe {
         let handle = CreateMutexW(None, true, w!("Local\\Airhand.SingleInstance")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
             return None;
         }
         Some(Guard {

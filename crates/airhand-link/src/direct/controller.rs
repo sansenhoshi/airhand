@@ -19,16 +19,31 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::reverse::ReverseHub;
-use super::tls::{Cert, SERVER_NAME, client_config};
-use super::{Paths, candidates, usable};
+use super::diagnostics::{self, Event, Trace};
+use super::tls::{Cert, client_config};
+use super::{Paths, Punch, candidates, usable};
 use crate::lanes::{Feed, accept_direct, open_lane};
 
 /// 最多花这么久连被控端的直连（被控端那边也在等这么久）
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// 被控端首发轮（`host_first`）等待 `host_ready` 因果通知的兜底上限
+const HOST_FIRST_RELEASE_TIMEOUT: Duration = Duration::from_millis(800);
+
+async fn next_round_offer(offers: &mut mpsc::Receiver<DirectOffer>) -> Option<DirectOffer> {
+    loop {
+        match offers.recv().await {
+            Some(o) if o.host_ready => continue,
+            other => return other,
+        }
+    }
+}
 
 /// 控制端会话的直连任务要的东西
 pub(crate) struct Session {
+    pub cfg: Option<Arc<crate::net::LinkConfig>>,
+    pub role_endpoint: Option<Arc<crate::net::SharedEndpoint>>,
     pub endpoint: Endpoint,
+    pub punch: Punch,
     pub session_id: u64,
     /// 服务器看到的本机地址（`SessionGrant::observed`）
     pub observed: SocketAddr,
@@ -50,7 +65,10 @@ pub(crate) struct Session {
 /// 会话的直连任务（见模块说明）。被控端不再发候选地址（会话结束）时返回
 pub(crate) async fn run(s: Session) {
     let Session {
+        cfg,
+        role_endpoint,
         endpoint,
+        punch,
         session_id,
         observed,
         paths,
@@ -62,27 +80,33 @@ pub(crate) async fn run(s: Session) {
         disable_outbound,
         answer,
     } = s;
+    let startup = Trace::new("controller", session_id, 0);
+    startup.emit(|| Event::Waiting);
     let cert = match Cert::generate() {
         Ok(c) => c,
         Err(e) => {
+            startup.stage("certificate-unavailable");
             warn!(session_id, "direct paths are unavailable: {e:#}");
             return;
         }
     };
     let mut next: Option<DirectOffer> = None;
     let mut last_answer: Option<DirectOffer> = None;
+    let mut reports = diagnostics::RoundReports::default();
+    let mut cycle_swapped = false;
     loop {
         let forced = *force_relay.borrow_and_update();
         if let Some(last) = &mut last_answer {
             if last.force_relay != forced {
                 last.force_relay = forced;
+                last.punch_reports = None; // Policy-only update, not a new round.
                 answer(last.clone());
             }
         }
         let offer = match next.take() {
-            Some(o) => o,
-            None => tokio::select! {
-                o = offers.recv() => match o {
+            Some(o) if !o.host_ready => o,
+            _ => tokio::select! {
+                o = next_round_offer(&mut offers) => match o {
                     Some(o) => o,
                     None => return,
                 },
@@ -92,69 +116,199 @@ pub(crate) async fn run(s: Session) {
                 }
             },
         };
-        let ours = candidates(&endpoint, paths.relay(), observed, offer.round).await;
+        let forced = *force_relay.borrow_and_update();
+        let slot_socket =
+            super::controller_socket_for_round(offer.round, offer.host_first, &mut cycle_swapped);
+        let (alternate, mut ephemeral) = if forced {
+            (None, None)
+        } else {
+            match slot_socket {
+                super::SlotSocket::Primary => (None, None),
+                super::SlotSocket::AlternateOrEphemeral => {
+                    if let Some(alt) = super::available_alternate(role_endpoint.as_deref()) {
+                        (Some(alt), None)
+                    } else if let Some(cfg) = cfg.as_deref() {
+                        (None, super::ControllerEphemeral::open(cfg).await)
+                    } else {
+                        (None, None)
+                    }
+                }
+                super::SlotSocket::FreshEphemeral => {
+                    let eph = match cfg.as_deref() {
+                        Some(cfg) => super::ControllerEphemeral::open(cfg).await,
+                        None => None,
+                    };
+                    if eph.is_some() {
+                        (None, eph)
+                    } else {
+                        (super::available_alternate(role_endpoint.as_deref()), None)
+                    }
+                }
+            }
+        };
+        let (round_endpoint, round_punch, round_reverse, ours, endpoint_stage) =
+            if let Some(eph) = &ephemeral {
+                let addrs =
+                    candidates(&eph.probe.endpoint, &eph.probe.relay, eph.probe.observed, offer.round).await;
+                (
+                    eph.probe.endpoint.clone(),
+                    eph.probe.punch.clone(),
+                    Some(eph.reverse.clone()),
+                    addrs,
+                    "endpoint-ephemeral",
+                )
+            } else if let Some(alt) = &alternate {
+                let addrs = candidates(&alt.socket.endpoint, &alt.relay, alt.observed, offer.round).await;
+                (
+                    alt.socket.endpoint.clone(),
+                    alt.socket.punch.clone(),
+                    Some(alt.socket.hub.reverse.clone()),
+                    addrs,
+                    "endpoint-alternate",
+                )
+            } else {
+                let addrs = candidates(&endpoint, paths.relay(), observed, offer.round).await;
+                (
+                    endpoint.clone(),
+                    punch.clone(),
+                    reverse.clone(),
+                    addrs,
+                    "endpoint-primary",
+                )
+            };
+        let trace = Trace::new("controller", session_id, offer.round);
+        trace.stage(endpoint_stage);
+        let addrs = usable(&offer.addrs, &round_endpoint);
         let forced = *force_relay.borrow_and_update();
         // 先登记再回答，避免被控端的反向连接比信令处理更快。
+        let (punch_reports, expected) = reports.begin(offer.round, !forced);
+        trace.peer_punch(expected, offer.punch_reports);
         let mut incoming = if !forced && offer.reverse_cert.as_ref().is_some_and(|c| c.len() == 32)
         {
-            reverse
-                .as_ref()
-                .map(|hub| hub.expect(offer.cert, session_id))
+            round_reverse.as_ref().map(|hub| hub.expect(offer.cert, session_id))
         } else {
             None
         };
-        debug!(session_id, round = offer.round, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
+        debug!(session_id, round = offer.round, host_first = offer.host_first, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
+        trace.emit(|| Event::Answer { local: diagnostics::candidates(&ours), usable_remote: diagnostics::candidates(&addrs), reverse: incoming.is_some(), forced });
+        let mut observation = (!forced).then(|| round_punch.observe(trace));
         let response = DirectOffer {
             round: offer.round,
             addrs: ours,
             cert: cert.fingerprint,
             force_relay: forced,
+            punch_reports,
+            punch_cookie: observation.as_ref().and_then(|o| offer.punch_cookie.map(|_| o.cookie())),
             reverse_cert: incoming
                 .as_ref()
-                .and(reverse.as_ref())
+                .and(round_reverse.as_ref())
                 .map(|hub| hub.cert.to_vec()),
+            host_first: offer.host_first && !forced,
+            host_ready: false,
         };
         answer(response.clone());
         last_answer = Some(response);
         if forced {
             continue;
         }
-        let addrs = usable(&offer.addrs, &endpoint);
-        let (conn, from_host) = tokio::select! {
-            c = async {
-                #[cfg(feature = "test-hooks")]
-                if disable_outbound { return std::future::pending::<Connection>().await; }
-                match connect(&endpoint, &cert, offer.cert, &addrs).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        debug!(session_id, "forward direct attempts failed: {e:#}");
-                        // 一边失败不能取消另一边正在进行的连接。
+        let mut observation = observation.take().expect("registered before answering");
+        observation.share_counts(offer.round, reports.slot_for(offer.punch_reports));
+        if offer.punch_cookie.is_some() { observation.negotiated(&addrs); }
+        let mut observed_sources = observation.take_sources();
+        let accepting_reverse = incoming.is_some();
+
+        let mut early_selected: Option<(Connection, bool)> = None;
+        if offer.host_first {
+            trace.stage("waiting-host-first");
+            let release_deadline = tokio::time::sleep(HOST_FIRST_RELEASE_TIMEOUT);
+            tokio::pin!(release_deadline);
+            let mut released = false;
+            let mut abort_round = false;
+            while !released {
+                tokio::select! {
+                    c = async {
+                        if let Some((rx, _)) = &mut incoming {
+                            if let Some(conn) = rx.recv().await { return conn; }
+                        }
                         std::future::pending::<Connection>().await
+                    } => {
+                        early_selected = Some((c, true));
+                        break;
                     }
+                    () = &mut release_deadline => {
+                        trace.stage("host-first-timeout-release");
+                        released = true;
+                    }
+                    r = force_relay.changed() => {
+                        if r.is_err() { return; }
+                        abort_round = true;
+                        break;
+                    }
+                    o = offers.recv() => match o {
+                        Some(o) if o.round == offer.round && o.host_ready => {
+                            trace.stage("host-first-released");
+                            released = true;
+                        }
+                        Some(o) if o.host_ready => {}
+                        other => {
+                            next = other;
+                            if next.is_none() { return; }
+                            abort_round = true;
+                            break;
+                        }
+                    },
                 }
-            } => (c, false),
-            c = async {
-                if let Some((rx, _)) = &mut incoming {
-                    if let Some(conn) = rx.recv().await { return conn; }
+            }
+            if abort_round {
+                continue;
+            }
+        }
+
+        let (conn, from_host) = match early_selected {
+            Some(selected) => selected,
+            None => tokio::select! {
+                () = observation.burst(&addrs, offer.punch_cookie), if accepting_reverse => unreachable!(),
+                c = async {
+                    #[cfg(feature = "test-hooks")]
+                    if disable_outbound { return std::future::pending::<Connection>().await; }
+                    match connect(&round_endpoint, &cert, offer.cert, &addrs, &mut observed_sources, trace).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            debug!(session_id, "forward direct attempts failed: {e:#}");
+                            // 一边失败不能取消另一边正在进行的连接。
+                            std::future::pending::<Connection>().await
+                        }
+                    }
+                } => (c, false),
+                c = async {
+                    if let Some((rx, _)) = &mut incoming {
+                        if let Some(conn) = rx.recv().await { return conn; }
+                    }
+                    std::future::pending::<Connection>().await
+                } => (c, true),
+                () = tokio::time::sleep(CONNECT_TIMEOUT) => {
+                    trace.stage("round-timeout");
+                    debug!(session_id, "no direct path this round");
+                    continue;
                 }
-                std::future::pending::<Connection>().await
-            } => (c, true),
-            () = tokio::time::sleep(CONNECT_TIMEOUT) => {
-                debug!(session_id, "no direct path this round");
-                continue;
-            }
-            r = force_relay.changed() => {
-                if r.is_err() { return; }
-                continue;
-            }
-            // 被控端已经开始下一轮了
-            o = offers.recv() => {
-                next = o;
-                if next.is_none() { return; }
-                continue;
-            }
+                r = force_relay.changed() => {
+                    if r.is_err() { return; }
+                    continue;
+                }
+                // 被控端已经开始下一轮了
+                o = next_round_offer(&mut offers) => {
+                    next = o;
+                    if next.is_none() { return; }
+                    continue;
+                }
+            },
         };
+        drop(observation);
         drop(incoming);
+        if let Some(eph) = &mut ephemeral {
+            eph.probe.close_relay();
+        }
+        trace.stage(if from_host { "reverse-selected" } else { "forward-selected" });
         if *force_relay.borrow() {
             conn.close(0u32.into(), b"relay only");
             continue;
@@ -164,6 +318,7 @@ pub(crate) async fn run(s: Session) {
             Ok(s) => s,
             Err(e) => {
                 debug!(session_id, "can't open the direct lanes: {e:#}");
+                trace.stage("control-lane-failed");
                 conn.close(0u32.into(), b"lanes");
                 continue;
             }
@@ -173,17 +328,29 @@ pub(crate) async fn run(s: Session) {
             continue;
         }
         info!(session_id, peer = %conn.remote_address(), initiated_by = if from_host { "host" } else { "controller" }, "direct path established");
+        if endpoint_stage == "endpoint-primary"
+            && !offer.host_first
+            && let Some(ports) = cfg.as_ref().and_then(|c| c.shared_ports.as_ref())
+        {
+            ports.record_host_first_if_absent(conn.remote_address().ip(), true);
+            if let Some(relay_observed) = offer.addrs.first() {
+                ports.record_host_first_if_absent(relay_observed.ip(), true);
+            }
+        }
         let mut tasks = JoinSet::new();
+        trace.stage("direct-attached");
         tasks.spawn(accept_direct(conn.clone(), session_id, feed.clone(), None));
         tasks.spawn(paths.attach(conn.clone(), send));
         tokio::select! {
             e = conn.closed() => info!(session_id, "direct path closed: {e}"),
-            o = offers.recv() => next = o,
+            o = next_round_offer(&mut offers) => next = o,
             _ = force_relay.changed() => {},
         }
+        trace.stage("direct-detached");
         paths.detach();
         drop(tasks);
         conn.close(0u32.into(), b"closed");
+        drop(ephemeral);
         if next.is_none() && offers.is_closed() {
             return;
         }
@@ -197,23 +364,11 @@ async fn connect(
     cert: &Cert,
     host: [u8; 32],
     addrs: &[SocketAddr],
+    observed: &mut mpsc::Receiver<SocketAddr>,
+    trace: Trace,
 ) -> Result<Connection> {
     let config = client_config(cert, host)?;
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut attempts = JoinSet::new();
-        for &addr in addrs {
-            attempts.spawn(endpoint.connect_with(config.clone(), addr, SERVER_NAME)?);
-        }
-        let mut last = anyhow::anyhow!("the host has no usable address");
-        while let Some(done) = attempts.join_next().await {
-            match done {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(e)) => last = e.into(),
-                Err(e) => last = e.into(),
-            }
-        }
-        Err(last)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out connecting the direct path"))?
+    super::dial::race(endpoint, config, addrs, observed, trace, |_, _, conn| async move {
+        Ok(conn)
+    }).await
 }

@@ -18,6 +18,8 @@
 //! 画面由被控端改回中转、编一个关键帧。之后被控端再发一轮候选地址，通了就接着用。
 
 pub mod controller;
+mod dial;
+pub mod diagnostics;
 pub mod host;
 mod interfaces;
 pub(crate) mod reverse;
@@ -33,8 +35,141 @@ use quinn::{Connection, Endpoint};
 pub use crate::lanes::Via;
 pub use crate::paths::Paths;
 pub use host::{DirectHub, HostLink};
+pub use interfaces::{PlatformInterface, set_platform_interfaces};
 pub use socket::Punch;
 pub(crate) use socket::bind;
+
+pub(crate) const EXPLORATION_ROUNDS: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotSocket {
+    Primary,
+    AlternateOrEphemeral,
+    FreshEphemeral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundPlan {
+    pub host_socket: SlotSocket,
+    pub controller_socket: SlotSocket,
+    pub host_first: bool,
+}
+
+const SLOTS: [RoundPlan; EXPLORATION_ROUNDS as usize] = [
+    RoundPlan {
+        host_socket: SlotSocket::Primary,
+        controller_socket: SlotSocket::Primary,
+        host_first: false,
+    },
+    RoundPlan {
+        host_socket: SlotSocket::AlternateOrEphemeral,
+        controller_socket: SlotSocket::AlternateOrEphemeral,
+        host_first: true,
+    },
+    RoundPlan {
+        host_socket: SlotSocket::AlternateOrEphemeral,
+        controller_socket: SlotSocket::Primary,
+        host_first: false,
+    },
+    RoundPlan {
+        host_socket: SlotSocket::Primary,
+        controller_socket: SlotSocket::AlternateOrEphemeral,
+        host_first: true,
+    },
+    RoundPlan {
+        host_socket: SlotSocket::FreshEphemeral,
+        controller_socket: SlotSocket::FreshEphemeral,
+        host_first: true,
+    },
+    RoundPlan {
+        host_socket: SlotSocket::FreshEphemeral,
+        controller_socket: SlotSocket::FreshEphemeral,
+        host_first: false,
+    },
+];
+
+pub(crate) fn host_plan(round: u32, prefer_host_first: bool) -> RoundPlan {
+    let base = (round.saturating_sub(1) % EXPLORATION_ROUNDS) as usize;
+    let idx = if prefer_host_first {
+        match base {
+            0 => 1,
+            1 => 0,
+            other => other,
+        }
+    } else {
+        base
+    };
+    SLOTS[idx]
+}
+
+pub(crate) fn controller_socket_for_round(
+    round: u32,
+    offer_host_first: bool,
+    cycle_swapped: &mut bool,
+) -> SlotSocket {
+    let base = (round.saturating_sub(1) % EXPLORATION_ROUNDS) as usize;
+    if base == 0 {
+        *cycle_swapped = offer_host_first;
+    }
+    let idx = match base {
+        0 if *cycle_swapped => 1,
+        1 if *cycle_swapped && !offer_host_first => 0,
+        other => other,
+    };
+    SLOTS[idx].controller_socket
+}
+
+/// A verified, still-live alternate socket belonging to this same device.
+pub(crate) struct Alternate {
+    pub socket: std::sync::Arc<crate::net::SharedEndpoint>,
+    pub relay: Connection,
+    pub observed: SocketAddr,
+}
+
+pub(crate) fn available_alternate(primary: Option<&crate::net::SharedEndpoint>) -> Option<Alternate> {
+    let primary = primary?;
+    primary.relay()?;
+    let socket = primary.opposite()?;
+    let relay = socket.relay()?;
+    let observed = socket.observed()?;
+    Some(Alternate { socket, relay, observed })
+}
+
+pub(crate) struct HostEphemeral {
+    pub hub: std::sync::Arc<DirectHub>,
+    pub probe: crate::net::DirectProbe,
+    _listener: crate::tasks::OwnedTask<()>,
+}
+
+impl HostEphemeral {
+    pub(crate) async fn open(cfg: &crate::net::LinkConfig) -> Option<Self> {
+        let probe = crate::net::connect_direct_probe(cfg).await?;
+        let (hub, _listener) = DirectHub::listen(&probe.endpoint, &probe.punch).ok()?;
+        Some(Self {
+            hub,
+            probe,
+            _listener,
+        })
+    }
+}
+
+pub(crate) struct ControllerEphemeral {
+    pub reverse: std::sync::Arc<reverse::ReverseHub>,
+    pub probe: crate::net::DirectProbe,
+    _listener: crate::tasks::OwnedTask<()>,
+}
+
+impl ControllerEphemeral {
+    pub(crate) async fn open(cfg: &crate::net::LinkConfig) -> Option<Self> {
+        let probe = crate::net::connect_direct_probe(cfg).await?;
+        let (reverse, _listener) = reverse::ReverseHub::start(&probe.endpoint).ok()?;
+        Some(Self {
+            reverse,
+            probe,
+            _listener,
+        })
+    }
+}
 
 /// 问路由用的公网地址（[`route_ip`]：UDP 的 connect 不发包，哪个公网地址都行）
 const PUBLIC_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
@@ -124,5 +259,23 @@ mod tests {
         assert_eq!(canonical(mapped), "203.0.113.9:5000".parse().unwrap());
         let v6: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();
         assert_eq!(canonical(v6), v6);
+    }
+
+    #[test]
+    fn round_plans_synchronize_both_ends_and_preserve_legacy_hosts() {
+        for prefer in [false, true] {
+            let mut swapped = false;
+            for round in 1..=12 {
+                let plan = host_plan(round, prefer);
+                let ctrl = controller_socket_for_round(round, plan.host_first, &mut swapped);
+                assert_eq!(ctrl, plan.controller_socket, "mismatch at round {round} (prefer={prefer})");
+            }
+        }
+        // Legacy hosts never set host_first, yet still expect AA on round 2.
+        let mut swapped = false;
+        assert_eq!(controller_socket_for_round(1, false, &mut swapped), SlotSocket::Primary);
+        assert_eq!(controller_socket_for_round(2, false, &mut swapped), SlotSocket::AlternateOrEphemeral);
+        assert_eq!(controller_socket_for_round(3, false, &mut swapped), SlotSocket::Primary);
+        assert_eq!(controller_socket_for_round(4, false, &mut swapped), SlotSocket::AlternateOrEphemeral);
     }
 }

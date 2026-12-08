@@ -26,6 +26,12 @@ pub fn clipboard_diagnostic_snapshot(read: bool) -> serde_json::Value {
 }
 mod clipfiles;
 mod config;
+#[cfg(all(windows, feature = "winui-host"))]
+pub mod windows_client;
+#[cfg(all(windows, feature = "winui-host"))]
+pub fn windows_client_runtime(handle: tokio::runtime::Handle) {
+    tauri::async_runtime::set(handle);
+}
 mod console;
 #[cfg(windows)]
 mod native;

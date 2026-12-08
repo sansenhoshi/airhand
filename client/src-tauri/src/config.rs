@@ -234,6 +234,8 @@ impl Settings {
 ///
 /// 找不到用户目录时（极少见）返回 `None`：这次运行不保存任何东西
 pub fn path() -> Option<PathBuf> {
+    #[cfg(all(windows, feature = "winui-host", not(test)))]
+    if let Some(path) = WINDOWS_UI_CONFIG.get() { return Some(path.clone()); }
     #[cfg(all(windows, not(test)))]
     {
         let exe = std::env::current_exe().ok()?;
@@ -251,6 +253,23 @@ pub fn path() -> Option<PathBuf> {
     // 测试默认不读写配置文件（每次都是新的控制码）；测试配置文件本身时在那个测试的线程里指定一个临时路径
     #[cfg(test)]
     TEST_PATH.with(|p| p.borrow().clone())
+}
+
+// A side-by-side WinUI host must explicitly select the original config before
+// any Settings/LINK lazy value is accessed. Never invent a second identity path.
+#[cfg(all(windows, feature = "winui-host"))]
+static WINDOWS_UI_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(all(windows, feature = "winui-host"))]
+pub(crate) fn select_windows_ui_config(path: &Path) -> Result<()> {
+    let path = std::fs::canonicalize(path)?;
+    anyhow::ensure!(path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("config.toml")), "select the existing config.toml");
+    let metadata = std::fs::metadata(&path)?;
+    anyhow::ensure!(metadata.is_file() && metadata.len() <= 4*1024*1024, "invalid configuration file");
+    let _: DocumentMut = std::fs::read_to_string(&path)?.parse()?;
+    if let Some(selected) = WINDOWS_UI_CONFIG.get() {
+        anyhow::ensure!(*selected == path, "restart the WinUI host before selecting another installation");
+    } else { WINDOWS_UI_CONFIG.set(path).map_err(|_| anyhow::anyhow!("configuration selection raced"))?; }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -375,20 +394,21 @@ static LINK: LazyLock<watch::Sender<Arc<LinkConfig>>> = LazyLock::new(|| {
 
 fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
     let (name, os) = crate::sysinfo::host_identity();
-    Arc::new(
-        LinkConfig::new(server, fp, name.clone(), os.clone())
+    let base = LinkConfig::new(server, fp, name.clone(), os.clone())
             .map(|l| l.with_store(Arc::new(FileTrust::default())))
             .unwrap_or_else(|e| {
                 // 指纹写错了：不能因此就不校验证书。用一个不可能对得上的指纹，连接时报"证书指纹不匹配"
                 error!("config.toml: invalid server_fp ({e:#}), refusing to connect");
                 LinkConfig {
+                    shared_ports: None,
                     server: server.to_string(),
                     trust: Trust::Pinned([0; 32]),
                     name,
                     os,
                 }
-            }),
-    )
+            });
+    let base = LinkConfig { shared_ports: Some(Default::default()), ..base };
+    Arc::new(base)
 }
 
 /// 连接中转服务器用的配置：服务器地址与指纹，加上本机名称（被控端和控制端共用）。
@@ -1590,6 +1610,67 @@ pub fn controller_identity() -> (Identity, Option<String>) {
         }
     };
     (id, sealed)
+}
+
+#[cfg(all(windows, feature = "winui-host"))]
+pub(crate) fn verify_windows_ui_profile(path: &std::path::Path) -> Result<()> {
+    verify_windows_ui_profile_mode(path, "preserve")
+}
+
+#[cfg(all(windows, feature = "winui-host"))]
+pub(crate) fn verify_windows_ui_profile_mode(path: &Path, mode: &str) -> Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let doc = text.parse::<DocumentMut>()?;
+    if mode == "preserve" {
+        anyhow::ensure!(host_security_in(&doc).key.is_some(), "the original host identity is missing or cannot be decrypted; source mode will not replace it");
+    } else {
+        anyhow::ensure!(matches!(mode, "controllerOnly" | "testHost"), "select a source runtime mode in Settings");
+        anyhow::ensure!(doc.get("winui_source").and_then(|t|t.get("host_mode")).and_then(Item::as_str)==Some(mode), "source runtime mode does not match its private profile");
+        if mode == "testHost" && doc.get("host").is_some() {
+            anyhow::ensure!(host_security_in(&doc).key.is_some(), "the test host identity cannot be decrypted; it was not replaced");
+        }
+    }
+    verify_windows_ui_controller(&doc)
+}
+
+#[cfg(all(windows, feature = "winui-host"))]
+fn verify_windows_ui_controller(doc: &DocumentMut) -> Result<()> {
+    let controller = doc.get("controller").and_then(|v| v.get("keys")).and_then(Item::as_array)
+        .is_some_and(|keys| keys.iter().filter_map(|v| v.as_str()).any(|value| secret::open_bytes(value, secret::Kind::ControllerKey).is_ok_and(|key| key.len() == 32)));
+    anyhow::ensure!(controller, "the original controller identity cannot be reused by this account; no replacement identity was written");
+    Ok(())
+}
+
+// Only a newly created, explicitly selected test profile loses host-side state.
+// The imported snapshot, controller identity, devices and server trust survive.
+#[cfg(all(windows, feature = "winui-host"))]
+pub(crate) fn source_profile_document(text: &str, mode: &str) -> Result<String> {
+    anyhow::ensure!(matches!(mode, "controllerOnly" | "testHost"), "invalid source runtime mode");
+    let mut doc = text.parse::<DocumentMut>()?;
+    verify_windows_ui_controller(&doc)?;
+    if mode == "testHost" { for name in ["host", "paired", "code"] { doc.remove(name); } }
+    doc["winui_source"]["host_mode"] = toml_edit::value(mode);
+    Ok(doc.to_string())
+}
+
+#[cfg(all(test, windows, feature = "winui-host"))]
+#[test]
+fn winui_source_profile_preserves_imported_identity_and_requires_explicit_mode() {
+    let sealed=secret::seal_bytes(&[53u8;32],secret::Kind::ControllerKey).unwrap();
+    let before=format!("force_relay = true\n[code]\ncode = '123456'\nsecret = 'old-host-reclaim'\n[host]\nkey = 'unreadable-old-host'\npairing = 'old-pairing'\n[[paired]]\nkey = 'old-peer'\n[controller]\nkeys = ['{sealed}']\n[[device]]\nalias = 'kept-device'\n[server_trust]\nserver = 'test.invalid:4433'\nfp = 'kept-trust'\n");
+    let imported=before.parse::<DocumentMut>().unwrap();
+    let controller=source_profile_document(&before,"controllerOnly").unwrap().parse::<DocumentMut>().unwrap();
+    for name in ["code","host","paired","controller","device","server_trust","force_relay"] {
+        assert!(controller.get(name).unwrap().to_string()==imported.get(name).unwrap().to_string(),"controller mode changed an imported field");
+    }
+    let host=source_profile_document(&before,"testHost").unwrap().parse::<DocumentMut>().unwrap();
+    for name in ["code","host","paired"] {assert!(host.get(name).is_none(),"new test host retained an old host credential");}
+    for name in ["controller","device","server_trust","force_relay"] {assert!(host.get(name).unwrap().to_string()==imported.get(name).unwrap().to_string(),"test host changed controller-side data");}
+    assert!(host["winui_source"]["host_mode"].as_str()==Some("testHost"));
+    assert!(source_profile_document(&before,"").is_err());
+    assert!(source_profile_document(&before,"preserve").is_err());
+    assert!(source_profile_document("[controller]\nkeys = ['unreadable']","testHost").is_err());
+    assert!(before.parse::<DocumentMut>().unwrap().get("host").is_some(),"source snapshot was mutated");
 }
 
 /// `[controller]` 里最多这么多把（Windows 上每个账户一把）

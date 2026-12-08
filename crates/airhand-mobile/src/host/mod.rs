@@ -242,8 +242,8 @@ pub struct Host {
 impl Host {
     pub fn start(cfg: HostConfig) -> Result<Arc<Host>> {
         let events = Arc::new(Queue::new(1024));
-        let link = Arc::new(cfg.link.link(events.clone())?);
         let identity = cfg.link.identity(&events);
+        let link = Arc::new(cfg.link.link_for(&identity, events.clone())?);
         let pairing = Pairing::new(cfg.pairing, KotlinStore(events.clone()));
         // 现在的配对状态给"共享本机"页显示（新生成的配对码上面已经发过一次，再发一次也没关系）
         KotlinStore(events.clone()).changed(&pairing.state());

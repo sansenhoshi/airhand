@@ -29,6 +29,10 @@ use airhand_link::ServerState;
 use crate::host::{HostCode, HostService};
 use crate::status;
 
+#[cfg(windows)]
+#[path = "../../../client-windows/tests/authenticated.rs"]
+mod winui_composition;
+
 /// 控制通道（或者大块通道）的发送端：加密之后写进去
 struct Ctl {
     send: quinn::SendStream,

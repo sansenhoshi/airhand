@@ -69,9 +69,13 @@ struct Graphics {
     HWND target = nullptr;
     UINT width = 0, height = 0;
     bool embedded = false;
+    // Composition hosts submit physical pixels on the renderer thread. The
+    // legacy HWND path continues to query its client rectangle below.
+    bool composition = false;
+    UINT surfaceWidth = 1280, surfaceHeight = 720;
     std::array<float, 4> crop{0, 0, 1, 1};
 
-    void initialize(HWND window = nullptr) {
+    void initialize(HWND window = nullptr, bool forComposition = false) {
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "D3D11CreateDevice");
@@ -83,7 +87,8 @@ struct Graphics {
         check(MFCreateDXGIDeviceManager(&token, &manager), "MFCreateDXGIDeviceManager");
         check(manager->ResetDevice(device.Get(), token), "ResetDevice");
         target = window;
-        if (!window) return;
+        composition = forComposition;
+        if (!window && !composition) return;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
@@ -101,13 +106,21 @@ struct Graphics {
         description.BufferCount = 2;
         description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        check(factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &swap), "CreateSwapChainForHwnd");
-        factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+        if (composition) {
+            description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            description.Scaling = DXGI_SCALING_STRETCH;
+            check(factory->CreateSwapChainForComposition(device.Get(), &description, nullptr, &swap), "CreateSwapChainForComposition");
+        } else {
+            check(factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &swap), "CreateSwapChainForHwnd");
+            factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+        }
         width = 1280; height = 720;
     }
     bool resize() {
-        RECT client{}; GetClientRect(target, &client);
-        UINT w = std::max<LONG>(1, client.right), h = std::max<LONG>(1, client.bottom);
+        RECT client{};
+        if (!composition) GetClientRect(target, &client);
+        UINT w = composition ? surfaceWidth : std::max<LONG>(1, client.right);
+        UINT h = composition ? surfaceHeight : std::max<LONG>(1, client.bottom);
         if (w == width && h == height) return false;
         processor.Reset(); enumeration.Reset();
         context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -266,8 +279,9 @@ struct Decoder {
         }
         throw Failure(last, "Media Foundation decoder initialization");
     }
-    template<class Output> void drain(Output output) {
-        for (unsigned n = 0; n < 16; ++n) {
+    template<class Output> void drain(Output output, bool single = false) {
+        const unsigned limit = single ? 1u : 16u;
+        for (unsigned n = 0; n < limit; ++n) {
             MFT_OUTPUT_STREAM_INFO info{};
             check(transform->GetOutputStreamInfo(0, &info), "GetOutputStreamInfo");
             MFT_OUTPUT_DATA_BUFFER result{};
@@ -285,7 +299,11 @@ struct Decoder {
             if (result.pSample && result.pSample != allocated.Get()) sample.Attach(result.pSample);
             else sample = allocated;
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { check(outputType() ? S_OK : MF_E_INVALIDMEDIATYPE, "decoder output format"); continue; }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                check(outputType() ? S_OK : MF_E_INVALIDMEDIATYPE, "decoder output format");
+                if (asynchronous) return;
+                continue;
+            }
             check(hr, "ProcessOutput");
             if (!sample) return;
             ComPtr<IMFMediaBuffer> buffer;
@@ -332,7 +350,7 @@ struct Decoder {
             MediaEventType type{}; event->GetType(&type);
             HRESULT status = S_OK; event->GetStatus(&status); check(status, "decoder event");
             if (type == METransformNeedInput) ++requestedInput;
-            if (type == METransformHaveOutput) drain(output);
+            if (type == METransformHaveOutput) drain(output, true);
         }
     }
     template<class Output> bool push(const std::vector<BYTE>& data, bool key, uint64_t timestamp, Output output) {
@@ -413,6 +431,71 @@ static HRGN overlayRegion(const NativeHole& hole, const RECT& bounds) {
     }
     return cut;
 }
+// Input is straight RGBA; the caller owns the returned non-shared cursor.
+static HCURSOR makeDesktopCursor(const BYTE* pixels, UINT width, UINT height, UINT hotX, UINT hotY, double cursorScale) {
+    if (!pixels || !width || !height || width > 512 || height > 512 || hotX >= width || hotY >= height || !std::isfinite(cursorScale)) return nullptr;
+    const double scale = std::min({std::max(double(cursorScale), 0.1), 16.0, 256.0 / std::max(width, height)});
+    const UINT w = std::max(1u, UINT(width * scale + 0.5)), h = std::max(1u, UINT(height * scale + 0.5));
+    BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w; info.bmiHeader.biHeight = -LONG(h);
+    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+    const UINT maskStride = ((w + 15) / 16) * 2;
+    std::vector<BYTE> maskBits(maskStride * h, 0xff);
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color || !bits) { if (color) DeleteObject(color); return nullptr; }
+    auto target = static_cast<BYTE*>(bits);
+    // Integrate each destination pixel's source footprint. Point sampling can
+    // remove entire one-pixel strokes and omit the last row/column after rounding.
+    const double sx = double(width) / w, sy = double(height) / h;
+    const double area = sx * sy;
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        const double x0 = x*sx, x1 = (x+1)*sx, y0 = y*sy, y1 = (y+1)*sy;
+        double rgba[4]{};
+        for (UINT iy = UINT(std::floor(y0)); iy < std::min(height, UINT(std::ceil(y1))); ++iy) {
+            double wy = std::min(y1, double(iy+1)) - std::max(y0, double(iy));
+            for (UINT ix = UINT(std::floor(x0)); ix < std::min(width, UINT(std::ceil(x1))); ++ix) {
+                double weight = wy * (std::min(x1, double(ix+1)) - std::max(x0, double(ix)));
+                const BYTE* source = &pixels[(iy*width+ix)*4];
+                double alpha = source[3] * weight;
+                // Filter premultiplied channels so hidden RGB cannot bleed into edges.
+                for (UINT c = 0; c < 3; ++c) rgba[c] += source[c] * alpha / 255.0;
+                rgba[3] += alpha;
+            }
+        }
+        auto byte = [&](UINT c) { return BYTE(std::clamp(std::lround(rgba[c] / area), 0l, 255l)); };
+        // HCURSOR bitmaps take straight color. Windows applies alpha while
+        // drawing; storing the filtered premultiplied color applies it twice.
+        auto straight = [&](UINT c) { return BYTE(std::clamp(std::lround(rgba[c] * 255.0 / rgba[3]), 0l, 255l)); };
+        BYTE* pixel = target + (y*w+x)*4;
+        pixel[3] = byte(3);
+        if (pixel[3]) {
+            pixel[0] = straight(2); pixel[1] = straight(1); pixel[2] = straight(0);
+            maskBits[y*maskStride+x/8] &= BYTE(~(0x80u >> (x%8)));
+        }
+        else pixel[0] = pixel[1] = pixel[2] = 0;
+    }
+    // Windows falls back to the AND mask when the whole bitmap has zero alpha.
+    HBITMAP mask = CreateBitmap(w, h, 1, 1, maskBits.data());
+    if (!mask) { DeleteObject(color); return nullptr; }
+    ICONINFO icon{};
+    icon.xHotspot = std::min(w-1, UINT(double(hotX)*w/width + 0.5));
+    icon.yHotspot = std::min(h-1, UINT(double(hotY)*h/height + 0.5));
+    icon.hbmColor = color; icon.hbmMask = mask;
+    // The DIB is already resampled to exact physical pixels for the target
+    // viewport; prevent Windows 11 DWM from applying a second DPI scale factor.
+    using SetCursorCreationScaling = UINT(WINAPI*)(UINT);
+    static const auto setCursorCreationScaling = []() -> SetCursorCreationScaling {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        return user32 ? reinterpret_cast<SetCursorCreationScaling>(GetProcAddress(user32, "SetThreadCursorCreationScaling")) : nullptr;
+    }();
+    const UINT previousScaling = setCursorCreationScaling ? setCursorCreationScaling(1 /* CURSOR_CREATION_SCALING_NONE */) : 0;
+    HCURSOR made = CreateIconIndirect(&icon);
+    if (setCursorCreationScaling && previousScaling) setCursorCreationScaling(previousScaling);
+    DeleteObject(color); DeleteObject(mask);
+    return made;
+}
+
 struct Viewer;
 static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK videoProc(HWND, UINT, WPARAM, LPARAM);
@@ -487,56 +570,7 @@ struct Viewer {
     }
     void makeCursor(CursorImage& image) {
         if (image.rgba.empty()) return;
-        const double scale = std::min({std::max(double(cursorScale), 0.35), 2.0, 256.0 / std::max(image.width, image.height)});
-        const UINT w = std::max(1u, UINT(image.width * scale + 0.5)), h = std::max(1u, UINT(image.height * scale + 0.5));
-        BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = w; info.bmiHeader.biHeight = -LONG(h);
-        info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
-        void* bits = nullptr;
-        HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!color || !bits) { if (color) DeleteObject(color); return; }
-        const UINT maskStride = ((w + 15) / 16) * 2;
-        std::vector<BYTE> maskBits(maskStride * h, 0xff);
-        auto target = static_cast<BYTE*>(bits);
-        // Integrate each destination pixel's source footprint. Point sampling can
-        // remove entire one-pixel strokes and omit the last row/column after rounding.
-        const double sx = double(image.width) / w, sy = double(image.height) / h;
-        const double area = sx * sy;
-        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
-            const double x0 = x*sx, x1 = (x+1)*sx, y0 = y*sy, y1 = (y+1)*sy;
-            double rgba[4]{};
-            for (UINT iy = UINT(std::floor(y0)); iy < std::min(image.height, UINT(std::ceil(y1))); ++iy) {
-                double wy = std::min(y1, double(iy+1)) - std::max(y0, double(iy));
-                for (UINT ix = UINT(std::floor(x0)); ix < std::min(image.width, UINT(std::ceil(x1))); ++ix) {
-                    double weight = wy * (std::min(x1, double(ix+1)) - std::max(x0, double(ix)));
-                    const BYTE* source = &image.rgba[(iy*image.width+ix)*4];
-                    double alpha = source[3] * weight;
-                    // Filter premultiplied channels so hidden RGB cannot bleed into edges.
-                    for (UINT c = 0; c < 3; ++c) rgba[c] += source[c] * alpha / 255.0;
-                    rgba[3] += alpha;
-                }
-            }
-            auto byte = [&](UINT c) { return BYTE(std::clamp(std::lround(rgba[c] / area), 0l, 255l)); };
-            // HCURSOR bitmaps take straight color. Windows applies alpha while
-            // drawing; storing the filtered premultiplied color applies it twice.
-            auto straight = [&](UINT c) { return BYTE(std::clamp(std::lround(rgba[c] * 255.0 / rgba[3]), 0l, 255l)); };
-            BYTE* pixel = target + (y*w+x)*4;
-            pixel[3] = byte(3);
-            if (pixel[3]) {
-                pixel[0] = straight(2); pixel[1] = straight(1); pixel[2] = straight(0);
-                maskBits[y*maskStride+x/8] &= BYTE(~(0x80u >> (x%8)));
-            }
-            else pixel[0] = pixel[1] = pixel[2] = 0;
-        }
-        // Windows falls back to the AND mask when the whole bitmap has zero alpha.
-        HBITMAP mask = CreateBitmap(w, h, 1, 1, maskBits.data());
-        if (!mask) { DeleteObject(color); return; }
-        ICONINFO icon{};
-        icon.xHotspot = std::min(w-1, UINT(double(image.hotX)*w/image.width + 0.5));
-        icon.yHotspot = std::min(h-1, UINT(double(image.hotY)*h/image.height + 0.5));
-        icon.hbmColor = color; icon.hbmMask = mask;
-        HCURSOR made = CreateIconIndirect(&icon);
-        DeleteObject(color); DeleteObject(mask);
+        HCURSOR made = makeDesktopCursor(image.rgba.data(), image.width, image.height, image.hotX, image.hotY, cursorScale);
         if (made) {
             HCURSOR old = image.handle; image.handle = made;
             refreshCursor(); if (old) DestroyCursor(old);
