@@ -28,6 +28,12 @@ const MIN_SAMPLES: usize = 3;
 pub const SWITCH_AFTER: Duration = Duration::from_secs(2);
 /// 直连出过问题之后这么久不换回去
 pub const HOLD_AFTER_LOSS: Duration = Duration::from_secs(5);
+/// 直连因高丢包或严重绕路退避后这么久内不换回去
+pub const HOLD_AFTER_DEGRADED: Duration = Duration::from_secs(20);
+/// 连续几次探测周期满足劣质直连条件才回退中转，避免单次抖动误切
+const DEGRADED_TICKS: u8 = 2;
+/// 滑动窗口内最多统计多少次探测的丢包率
+const LOSS_WINDOW: usize = 20;
 
 /// 一条路这么久没有回声就算断了：至少 1 秒，往返时延长的路按 4 个往返算
 pub fn dead_after(rtt_ms: Option<f64>) -> Duration {
@@ -46,16 +52,40 @@ pub struct Switch {
 #[derive(Default)]
 struct Path {
     rtts: VecDeque<f64>,
+    acks: VecDeque<bool>,
     last: Option<Instant>,
 }
 
 impl Path {
+    fn probed(&mut self) {
+        if self.acks.len() == LOSS_WINDOW {
+            self.acks.pop_front();
+        }
+        self.acks.push_back(false);
+    }
+
     fn sample(&mut self, rtt_ms: f64, now: Instant) {
         if self.rtts.len() == SAMPLES {
             self.rtts.pop_front();
         }
         self.rtts.push_back(rtt_ms);
+        if let Some(slot) = self.acks.iter_mut().rev().find(|ok| !**ok) {
+            *slot = true;
+        }
         self.last = Some(now);
+    }
+
+    fn loss_rate(&self) -> Option<f64> {
+        let len = if self.acks.back() == Some(&false) {
+            self.acks.len().saturating_sub(1)
+        } else {
+            self.acks.len()
+        };
+        if len < 8 {
+            return None;
+        }
+        let lost = self.acks.iter().take(len).filter(|&&ok| !ok).count();
+        Some(lost as f64 / len as f64)
     }
 
     /// 最近这些次里最小的（毫秒，路本身的时延）；次数还不够时为 `None`
@@ -84,6 +114,8 @@ pub struct Selector {
     hold_until: Option<Instant>,
     /// 走过直连了（第一次换过去不用等）
     used_direct: bool,
+    /// 连续检测到直连劣质（高丢包或严重绕路）的周期数
+    degraded_ticks: u8,
 }
 
 impl Default for Selector {
@@ -95,6 +127,7 @@ impl Default for Selector {
             better_since: None,
             hold_until: None,
             used_direct: false,
+            degraded_ticks: 0,
         }
     }
 }
@@ -114,6 +147,14 @@ impl Selector {
         match via {
             Via::Relay => &self.relay,
             Via::Direct => &self.direct,
+        }
+    }
+
+    /// 记录一次探测已发出（用于统计滑动窗口丢包率）
+    pub fn probed(&mut self, via: Via) {
+        match via {
+            Via::Relay => self.relay.probed(),
+            Via::Direct => self.direct.probed(),
         }
     }
 
@@ -138,15 +179,61 @@ impl Selector {
         }
     }
 
+    fn direct_degraded(&self, now: Instant) -> bool {
+        if !self.relay.alive(now) {
+            return false;
+        }
+        let Some(relay_rtt) = self.relay.rtt() else {
+            return false;
+        };
+        let relay_loss = self.relay.loss_rate().unwrap_or(0.0);
+        if relay_loss > 0.03 {
+            return false;
+        }
+        if self.direct.loss_rate().is_some_and(|l| l > 0.10) {
+            return true;
+        }
+        if let Some(direct_rtt) = self.direct.rtt()
+            && direct_rtt > relay_rtt + 60.0
+            && direct_rtt > 80.0
+        {
+            return true;
+        }
+        false
+    }
+
     /// 每次探测之后看一看要不要换路
     pub fn decide(&mut self, now: Instant) -> Option<Switch> {
         let direct_alive = self.direct.alive(now);
+        let mut hold_duration = HOLD_AFTER_LOSS;
         let (to, lost) = match self.media {
-            Via::Direct if !direct_alive => (Via::Relay, true),
-            Via::Direct => return None,
+            Via::Direct if !direct_alive => {
+                self.degraded_ticks = 0;
+                (Via::Relay, true)
+            }
+            Via::Direct => {
+                if self.direct_degraded(now) {
+                    self.degraded_ticks = self.degraded_ticks.saturating_add(1);
+                    if self.degraded_ticks >= DEGRADED_TICKS {
+                        self.degraded_ticks = 0;
+                        hold_duration = HOLD_AFTER_DEGRADED;
+                        (Via::Relay, false)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.degraded_ticks = 0;
+                    return None;
+                }
+            }
             Via::Relay => {
+                self.degraded_ticks = 0;
                 let held = self.hold_until.is_some_and(|t| now < t);
-                let Some(_) = self.direct.rtt().filter(|_| direct_alive && !held) else {
+                let Some(_) = self
+                    .direct
+                    .rtt()
+                    .filter(|_| direct_alive && !held && !self.direct_degraded(now))
+                else {
                     self.better_since = None;
                     return None;
                 };
@@ -160,8 +247,8 @@ impl Selector {
         };
         self.media = to;
         self.better_since = None;
-        if lost {
-            self.hold_until = Some(now + HOLD_AFTER_LOSS);
+        if to == Via::Relay {
+            self.hold_until = Some(now + hold_duration);
         }
         Some(Switch { to, lost })
     }
@@ -240,7 +327,7 @@ mod tests {
         }
     }
 
-    /// 中转延迟更低、直连持续变慢，都不能让健康直连切回中转
+    /// 中转延迟更低但直连仍在合理范围内，不切回中转；若直连严重绕路或高丢包，则自动回退中转
     #[test]
     fn a_faster_relay_never_displaces_a_healthy_direct_path() {
         let mut s = Selector::default();
@@ -248,8 +335,50 @@ mod tests {
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
         assert!(run(&mut s, &mut now, 60, Some(50.0), Some(54.0)).is_empty());
-        assert!(run(&mut s, &mut now, 200, Some(10.0), Some(190.0)).is_empty());
+        assert!(run(&mut s, &mut now, 60, Some(30.0), Some(75.0)).is_empty());
         assert_eq!(s.media(), Via::Direct);
+    }
+
+    #[test]
+    fn severe_direct_detour_or_loss_falls_back_to_relay() {
+        let mut s = Selector::default();
+        let mut now = Instant::now();
+        run(&mut s, &mut now, 3, Some(15.0), Some(15.0));
+        assert_eq!(s.media(), Via::Direct);
+        // 严重绕路：直连 190ms vs 中转 10ms -> 回退中转
+        let sw = run(&mut s, &mut now, 45, Some(10.0), Some(190.0));
+        assert_eq!(sw, [to(Via::Relay, false)]);
+        assert_eq!(s.media(), Via::Relay);
+
+        // 高丢包：直连 20% 丢包 vs 健康中转 -> 回退中转
+        let mut s = Selector::default();
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            now += PROBE_EVERY;
+            s.probed(Via::Relay);
+            s.probed(Via::Direct);
+            s.sample(Via::Relay, 20.0, now);
+            s.sample(Via::Direct, 20.0, now);
+            s.decide(now);
+        }
+        assert_eq!(s.media(), Via::Direct);
+        let mut fell_back = false;
+        for i in 0..15 {
+            now += PROBE_EVERY;
+            s.probed(Via::Relay);
+            s.probed(Via::Direct);
+            s.sample(Via::Relay, 20.0, now);
+            if i % 5 != 0 {
+                s.sample(Via::Direct, 20.0, now);
+            }
+            if let Some(sw) = s.decide(now)
+                && sw == to(Via::Relay, false)
+            {
+                fell_back = true;
+                break;
+            }
+        }
+        assert!(fell_back);
     }
 
     /// 直连没有回声了：马上换回中转（在途的帧丢了），之后一阵子不换回去

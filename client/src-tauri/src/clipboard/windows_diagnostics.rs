@@ -255,8 +255,13 @@ async fn live_image_reaches_session_poll_without_history_or_paste() {
         panic!("image was classified as another clipboard kind");
     };
     let decoded = decode_image(&png).unwrap();
+    let expected_rgba = if let Some(exp_png) = &expected.png {
+        decode_image(exp_png).unwrap().bytes.into_owned()
+    } else {
+        expected.rgba
+    };
     assert!(
-        decoded.bytes.as_ref() == expected.rgba.as_slice(),
+        decoded.bytes.as_ref() == expected_rgba.as_slice(),
         "PNG pixels differ from native read"
     );
     assert_eq!(

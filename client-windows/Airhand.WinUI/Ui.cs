@@ -20,6 +20,51 @@ internal static class Ui
         foreach (var reference in roots) if (reference.TryGetTarget(out var root)) root.RequestedTheme = theme;
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern nint SendMessageW(nint hwnd, uint msg, nint wParam, nint lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool DestroyIcon(nint hIcon);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] private static extern nint GetModuleHandleW(string? lpModuleName);
+    [System.Runtime.InteropServices.DllImport("comctl32.dll")] private static extern int LoadIconWithScaleDown(nint hinst, nint pszName, int cx, int cy, out nint phico);
+    internal static void ApplyWindowIcon(Window window)
+    {
+        try
+        {
+            string iconPath = Path.Combine(AppContext.BaseDirectory, "Airhand.ico");
+            if (File.Exists(iconPath))
+            {
+                window.AppWindow.SetIcon(iconPath);
+                return;
+            }
+        }
+        catch { }
+        try
+        {
+            nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            if (hwnd == 0) return;
+            uint dpi = Math.Max(96u, GetDpiForWindow(hwnd));
+            nint module = GetModuleHandleW(null);
+            if (module == 0) return;
+            const nint IdiApplication = 32512;
+            const uint WmSetIcon = 0x0080;
+            const int SmCxIcon = 11, SmCxSmIcon = 49;
+            int bigSize = Math.Max(32, GetSystemMetricsForDpi(SmCxIcon, dpi));
+            int smallSize = Math.Max(16, GetSystemMetricsForDpi(SmCxSmIcon, dpi));
+            nint bigIcon = 0, smallIcon = 0;
+            if (LoadIconWithScaleDown(module, IdiApplication, bigSize, bigSize, out bigIcon) == 0 && bigIcon != 0)
+                SendMessageW(hwnd, WmSetIcon, 1, bigIcon);
+            if (LoadIconWithScaleDown(module, IdiApplication, smallSize, smallSize, out smallIcon) == 0 && smallIcon != 0)
+                SendMessageW(hwnd, WmSetIcon, 0, smallIcon);
+            if (bigIcon != 0 || smallIcon != 0)
+            {
+                window.Closed += (_, _) =>
+                {
+                    if (bigIcon != 0) DestroyIcon(bigIcon);
+                    if (smallIcon != 0) DestroyIcon(smallIcon);
+                };
+            }
+        }
+        catch { }
+    }
     internal static double WindowScale(Window window) => Math.Max(96, GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window))) / 96d;
     internal static void Resize(Window window, int width, int height)
     {

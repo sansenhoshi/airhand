@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -32,7 +33,10 @@ fn tagged_packet(cookie: [u8; 16]) -> [u8; TAGGED_LEN] {
 }
 
 #[derive(Default)]
-struct Observers(Mutex<HashMap<[u8; 16], Arrivals>>);
+struct Observers {
+    table: Mutex<HashMap<[u8; 16], Arrivals>>,
+    active: AtomicUsize,
+}
 
 // Avoid accidentally formatting endpoint addresses or round cookies through PunchSocket.
 impl std::fmt::Debug for Observers {
@@ -48,9 +52,13 @@ struct Arrivals {
 }
 
 impl Observers {
+    fn has_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed) != 0
+    }
+
     fn register(&self) -> ([u8; 16], mpsc::Receiver<SocketAddr>) {
         let (notify, rx) = mpsc::channel(MAX_SOURCES);
-        let mut table = self.0.lock().unwrap();
+        let mut table = self.table.lock().unwrap();
         loop {
             let cookie = rand::random();
             if let std::collections::hash_map::Entry::Vacant(slot) = table.entry(cookie) {
@@ -59,17 +67,25 @@ impl Observers {
                     total: 0,
                     notify,
                 });
+                self.active.store(table.len(), Ordering::Release);
                 return (cookie, rx);
             }
         }
     }
 
+    fn unregister(&self, cookie: &[u8; 16]) -> Option<Arrivals> {
+        let mut table = self.table.lock().unwrap();
+        let removed = table.remove(cookie);
+        self.active.store(table.len(), Ordering::Release);
+        removed
+    }
+
     fn received(&self, data: &[u8], source: SocketAddr) {
-        if data.len() != TAGGED_LEN || !data.starts_with(&PUNCH) {
+        if !self.has_active() || data.len() != TAGGED_LEN || !data.starts_with(&PUNCH) {
             return;
         }
         let cookie: &[u8; 16] = (&data[PUNCH.len()..]).try_into().unwrap();
-        let mut table = self.0.lock().unwrap();
+        let mut table = self.table.lock().unwrap();
         let Some(arrivals) = table.get_mut(cookie) else {
             return;
         };
@@ -171,15 +187,9 @@ impl PunchObservation {
 
 impl Drop for PunchObservation {
     fn drop(&mut self) {
-        let arrivals = self
-            .punch
-            .0
-            .observers
-            .0
-            .lock()
-            .unwrap()
-            .remove(&self.cookie);
-        let Some(arrivals) = arrivals else { return };
+        let Some(arrivals) = self.punch.0.observers.unregister(&self.cookie) else {
+            return;
+        };
         let received = self.advertised.as_ref().map(|_| arrivals.total);
         if let Some((round, slot)) = self.report.take() {
             let sent = *self.sends.lock().unwrap();
@@ -552,11 +562,11 @@ mod marker_tests {
         observers.received(&marker[1..], from);
         observers.received(&PUNCH, from);
         observers.received(&tagged_packet([0; 16]), from);
-        let mut table = observers.0.lock().unwrap();
+        let table = observers.table.lock().unwrap();
         assert_eq!(table[&cookie].total, 2);
         assert_eq!(table[&other].total, 0);
-        table.remove(&cookie);
         drop(table);
+        observers.unregister(&cookie);
         observers.received(&marker, from);
         assert!(sources.try_recv().is_err());
 
@@ -574,7 +584,7 @@ mod marker_tests {
                 SocketAddr::new(from.ip(), from.port() + i as u16),
             );
         }
-        let table = observers.0.lock().unwrap();
+        let table = observers.table.lock().unwrap();
         assert_eq!(table[&other].sources.len(), MAX_SOURCES);
         assert_eq!(table[&other].total as usize, MAX_SOURCES + 5);
     }
@@ -627,9 +637,9 @@ mod marker_tests {
                 .unwrap(),
             Some(a_addr)
         );
-        assert_eq!(b.0.observers.0.lock().unwrap()[&at_b.cookie()].total, 1);
+        assert_eq!(b.0.observers.table.lock().unwrap()[&at_b.cookie()].total, 1);
         drop((at_a, at_b));
-        assert!(a.0.observers.0.lock().unwrap().is_empty());
-        assert!(b.0.observers.0.lock().unwrap().is_empty());
+        assert!(a.0.observers.table.lock().unwrap().is_empty());
+        assert!(b.0.observers.table.lock().unwrap().is_empty());
     }
 }

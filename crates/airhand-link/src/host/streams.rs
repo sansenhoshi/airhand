@@ -44,6 +44,7 @@ use crate::paths::{DatagramSender, Paths};
 use crate::secure::{self, Admission, Gate, Opener, ResponderParams, STEP_TIMEOUT};
 use crate::tasks::OwnedTask;
 use crate::transport::{next_msg, open_datagram};
+use crate::pointer::ReceiveState;
 use airhand_proto::files::FileMsg;
 use airhand_proto::session::HostMsg;
 
@@ -229,7 +230,7 @@ impl Express {
                 }
             }
             // 直连任务的事（读任务转给它）
-            ControllerDatagram::Echo { .. } => {}
+            ControllerDatagram::Echo { .. } | ControllerDatagram::Pointer { .. } => {}
         }
     }
 }
@@ -254,7 +255,7 @@ fn late_input(events: Vec<InputEvent>, released: bool) -> Option<Vec<InputEvent>
 /// 控制端的一条消息交给会话时是什么请求（直连的回答不在这里）。没什么可做的是 `None`
 pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
     Some(match m {
-        ControllerMsg::Input { mut events, .. } => {
+        ControllerMsg::Input { mut events, .. } | ControllerMsg::PointerInput { mut events, .. } => {
             // 对方版本新增的按钮、系统操作……：不执行
             events.retain(InputEvent::understood);
             if events.is_empty() {
@@ -483,6 +484,7 @@ impl HostStreams {
         });
         let reader = OwnedTask(tokio::spawn(read_all(Readers {
             session_id,
+            pointer: secured.capabilities & airhand_proto::handshake::POINTER_DATAGRAM != 0,
             control,
             bulk,
             files: Some(files.clone()),
@@ -570,6 +572,7 @@ const ECHO_QUEUE: usize = 8;
 /// 读任务要的东西
 struct Readers {
     session_id: u64,
+    pointer: bool,
     control: Merge,
     bulk: Merge,
     /// 剪贴板文件处理端。
@@ -595,6 +598,7 @@ struct Readers {
 async fn read_all(r: Readers) -> Result<()> {
     let Readers {
         session_id,
+        pointer,
         mut control,
         mut bulk,
         files,
@@ -609,6 +613,7 @@ async fn read_all(r: Readers) -> Result<()> {
     } = r;
     // Ping 和输入都是"晚到了多久"的样本（见 InputClock）
     let clock = Mutex::new(InputClock::default());
+    let pointer_state = Mutex::new(None::<ReceiveState>);
     let dgrams = async {
         while let Some((via, d)) = datagrams.recv().await {
             let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
@@ -621,6 +626,23 @@ async fn read_all(r: Readers) -> Result<()> {
                 // 没有直连时没人收（也不会有回声），丢掉就是了
                 ControllerDatagram::Echo { t } => {
                     let _ = echoes.try_send((via, t));
+                }
+                ControllerDatagram::Pointer { t, epoch, position } => {
+                    let now = Instant::now();
+                    let mut state = pointer_state.lock().unwrap();
+                    if let Some(state) = state.as_mut()
+                        && !clock.lock().unwrap().stale(t, now)
+                    {
+                        // Never make playback or keepalive wait for a queued movement.
+                        let permit = control_tx.try_reserve().ok();
+                        let mut events = Vec::new();
+                        state.movement(epoch, position, now, permit.as_ref().map(|_| &mut events));
+                        if let Some(permit) = permit
+                            && !events.is_empty()
+                        {
+                            permit.send(Request::Input(events));
+                        }
+                    }
                 }
                 ControllerDatagram::Ack { .. }
                 | ControllerDatagram::Lost { .. }
@@ -693,6 +715,9 @@ async fn read_all(r: Readers) -> Result<()> {
         let _: Confirm = framing::decode_known(&first.data)
             .context("the controller's first frame isn't a handshake confirmation")?;
         express.heard();
+        if pointer {
+            *pointer_state.lock().unwrap() = Some(ReceiveState::default());
+        }
         let _ = confirm.send(());
         // 这一串过时的输入已经换成了一个"释放所有按键"
         let mut released = false;
@@ -719,6 +744,45 @@ async fn read_all(r: Readers) -> Result<()> {
                         ControllerMsg::Input { t, events }
                     }
                 }
+                ControllerMsg::PointerInput { t, epoch, position, events } => {
+                    if !pointer {
+                        continue;
+                    }
+                    let Ok(permit) = control_tx.reserve().await else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    let stale = clock.lock().unwrap().stale(t, now);
+                    if stale && !released {
+                        warn!(session_id, "dropping input that arrived too late");
+                    }
+                    let events = if stale {
+                        late_input(events, released).unwrap_or_default()
+                    } else {
+                        events
+                    };
+                    released = stale;
+                    let events = pointer_state.lock().unwrap().as_mut()
+                        .expect("the negotiated pointer channel starts after confirmation")
+                        .fence(epoch, position.filter(|_| !stale), events, now);
+                    if let Some(request) = request(ControllerMsg::PointerInput {
+                        t,
+                        epoch,
+                        position: None,
+                        events,
+                    }) {
+                        permit.send(request);
+                    }
+                    continue;
+                }
+                m @ (ControllerMsg::SelectDisplay { .. }
+                | ControllerMsg::View { .. }
+                | ControllerMsg::ConfigureDisplay { .. }) => {
+                    if let Some(state) = pointer_state.lock().unwrap().as_mut() {
+                        state.pause();
+                    }
+                    m
+                }
                 m => m,
             };
             let r = match files_msg(&m) {
@@ -743,6 +807,104 @@ async fn read_all(r: Readers) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pointer_moves_during_a_control_stream_gap_under_loss_and_clicks_at_checkpoint() {
+        use crate::clock::now_us;
+        use crate::pointer::SendState;
+        use crate::secure::test_lane;
+        use airhand_proto::session::MouseButton;
+        use tokio::time::{sleep, timeout};
+
+        const SID: u64 = 51;
+        const WAIT: Duration = Duration::from_secs(2);
+        let (client, server, _loss_relay) =
+            crate::tests::lossy_quic_pair(0.05, Duration::from_millis(40)).await;
+        let (router, _router_task) = crate::lanes::Router::start(&server);
+        let (inbox, _registration) = router.register(SID);
+        let (mut sealer, opener) = test_lane(true);
+        let (dg_sealer, dg_opener) = test_lane(false);
+        let datagrams = DatagramSender::new(SID, Paths::new(client.clone()), dg_sealer);
+        let mut send = open_lane(&client, SID, SessionLane::Control).await.unwrap();
+        let mut first = framing::encode(&Confirm::default());
+        sealer.seal_frame(&mut first).unwrap();
+        send.write_all(&first).await.unwrap();
+        let (confirm, confirmed) = oneshot::channel();
+        let (control_tx, mut control_rx) = mpsc::channel(128);
+        let _reader = OwnedTask(tokio::spawn(read_all(Readers {
+            session_id: SID,
+            pointer: true,
+            control: Merge::new(SessionLane::Control, opener, inbox.control),
+            bulk: Merge::new(SessionLane::Bulk, test_lane(true).1, inbox.bulk),
+            files: None,
+            datagrams: (inbox.datagrams, dg_opener),
+            mic: (inbox.audio, test_lane(false).1),
+            express: Express::new(|_| {}),
+            confirm,
+            control_tx,
+            bulk_tx: mpsc::channel(1).0,
+            answers: watch::channel(None).0,
+            echoes: mpsc::channel(1).0,
+        })));
+        timeout(WAIT, confirmed).await.unwrap().unwrap();
+
+        let mut earlier = framing::encode(&ControllerMsg::RequestKeyframe {
+            after: 0, stream: 0,
+        });
+        sealer.seal_frame(&mut earlier).unwrap();
+        let middle = earlier.len() / 2;
+        // Keep the earlier control frame incomplete throughout the circle.
+        send.write_all(&earlier[..middle]).await.unwrap();
+        let mut tx = SendState::default();
+        for i in 0..24 {
+            let angle = i as f32 * std::f32::consts::TAU / 24.0;
+            let movement = InputEvent::MouseMove {
+                x: 0.5 + 0.25 * angle.cos(),
+                y: 0.5 + 0.25 * angle.sin(),
+                stream: 0,
+            };
+            datagrams.send(&tx.movement(now_us(), &[movement]).unwrap());
+            sleep(Duration::from_millis(12)).await;
+        }
+        timeout(WAIT, async {
+            for _ in 0..12 {
+                assert!(matches!(
+                    control_rx.recv().await,
+                    Some(Request::Input(events))
+                        if matches!(events.as_slice(), [InputEvent::MouseMove { .. }])
+                ));
+            }
+        })
+        .await
+        .expect("movement progresses while the preceding reliable frame is incomplete");
+
+        send.write_all(&earlier[middle..]).await.unwrap();
+        let final_location = InputEvent::MouseMove {
+            x: 0.9,
+            y: 0.4,
+            stream: 0,
+        };
+        let down = InputEvent::MouseButton { button: MouseButton::Left, down: true };
+        // Simulate the final movement datagram being lost.
+        let _lost = tx.movement(now_us(), std::slice::from_ref(&final_location));
+        let mut edge = framing::encode(&tx.fence(now_us(), vec![down.clone()], true));
+        sealer.seal_frame(&mut edge).unwrap();
+        send.write_all(&edge).await.unwrap();
+
+        timeout(WAIT, async {
+            while let Some(request) = control_rx.recv().await {
+                if let Request::Input(events) = request
+                    && events.contains(&down)
+                {
+                    assert_eq!(events, [final_location, down]);
+                    return;
+                }
+            }
+            panic!("no click arrived");
+        })
+        .await
+        .expect("the reliable click restores the final location");
+    }
 
     #[tokio::test]
     async fn bulk_backpressure_cannot_delay_control_or_keep_a_closed_session_alive() {
@@ -1093,6 +1255,7 @@ mod tests {
         let express = Express::new(|_| {});
         let reader = tokio::spawn(read_all(Readers {
             session_id: 1,
+            pointer: false,
             control,
             bulk,
             files: None,
@@ -1184,6 +1347,7 @@ mod tests {
             let (_mic_tx, mic_rx) = mpsc::channel(1);
             let reader = tokio::spawn(read_all(Readers {
                 session_id: 1,
+                pointer: false,
                 control,
                 bulk,
                 files: None,

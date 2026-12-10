@@ -22,13 +22,13 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
@@ -45,9 +45,10 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
     IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetCursorInfo,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetClientRect, GetClipCursor, GetCursorInfo,
+    GetCursorPos, GetForegroundWindow,
 };
 use windows::core::Interface;
 
@@ -408,7 +409,7 @@ pub struct DxgiCapturer {
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     first: bool,
     shape_buf: Vec<u8>,
-    /// 桌面复制上一次报告的硬件光标是否可见（不可见时每一帧都用 [`software_cursor`] 再看一次）
+    /// 桌面复制上一次报告的硬件光标是否可见。系统光标的实际状态见 [`cursor_visibility`]。
     hw_cursor: bool,
     /// 这块显示器在桌面上的范围（物理像素）
     desktop: RECT,
@@ -423,26 +424,304 @@ pub struct DxgiCapturer {
     cursor_retry_at: Option<Instant>,
     /// 把光标那一块读回来用的 staging 纹理
     pointer_staging: PointerStaging,
+    hidden_cursor: HiddenCursorTracker,
 }
 
-/// 把光标那一块从显卡上读回来用的 staging 纹理（够大就接着用）
+/// 纯 GPU 着色器异步光标合成器（按形状哈希缓存光标纹理，在独立延迟上下文上局部视口绘制，彻底消除 `D3D11_MAP_READ` 回读停顿）
 #[derive(Default)]
-struct PointerStaging(Option<(ID3D11Texture2D, u32, u32)>);
+struct PointerStaging(Option<GpuCursorPainter>);
+
+struct CachedCursorSrv {
+    hash: u64,
+    width: u32,
+    height: u32,
+    mode: i32,
+    srv: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+}
+
+struct GpuCursorPainter {
+    source_id: u64,
+    commands: ID3D11DeviceContext,
+    vertex: windows::Win32::Graphics::Direct3D11::ID3D11VertexShader,
+    pixel: windows::Win32::Graphics::Direct3D11::ID3D11PixelShader,
+    params: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
+    cursor: Option<CachedCursorSrv>,
+}
+
+const CURSOR_HLSL: &[u8] = br#"
+cbuffer Params : register(b0) {
+    int2 cursor_pos;
+    int2 cursor_size;
+    int2 tex_size;
+    int rot;
+    int mode;
+};
+Texture2D<float4> desktop_tex : register(t0);
+Texture2D<uint4> cursor_tex : register(t1);
+
+float4 vertex(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 pixel(float4 sv_pos : SV_Position) : SV_Target {
+    int tx = int(sv_pos.x);
+    int ty = int(sv_pos.y);
+    int ux, uy;
+    if (rot == 1) {
+        ux = tex_size.y - 1 - ty;
+        uy = tx;
+    } else if (rot == 2) {
+        ux = tex_size.x - 1 - tx;
+        uy = tex_size.y - 1 - ty;
+    } else if (rot == 3) {
+        ux = ty;
+        uy = tex_size.x - 1 - tx;
+    } else {
+        ux = tx;
+        uy = ty;
+    }
+    int cx = ux - cursor_pos.x;
+    int cy = uy - cursor_pos.y;
+    float4 base_px = desktop_tex.Load(int3(tx, ty, 0));
+    if (cx < 0 || cy < 0 || cx >= cursor_size.x || cy >= cursor_size.y) {
+        return base_px;
+    }
+    uint3 bg = uint3(base_px.rgb * 255.0 + 0.5);
+    uint4 c = cursor_tex.Load(int3(cx, cy, 0));
+    uint3 out_rgb = bg;
+    if (mode == 0) {
+        if (c.a == 0u) return base_px;
+        if (c.a == 255u) out_rgb = c.rgb;
+        else out_rgb = (c.rgb * c.a + bg * (255u - c.a) + 127u) / 255u;
+    } else if (mode == 1) {
+        if (c.a == 0u) out_rgb = c.rgb;
+        else out_rgb = bg ^ c.rgb;
+    } else {
+        out_rgb = (bg & c.rrr) ^ c.ggg;
+    }
+    return float4(float3(out_rgb) / 255.0, base_px.a);
+}
+"#;
+
+impl GpuCursorPainter {
+    fn compile(entry: windows::core::PCSTR, profile: windows::core::PCSTR) -> Result<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+        let mut code = None;
+        unsafe {
+            D3DCompile(
+                CURSOR_HLSL.as_ptr().cast(),
+                CURSOR_HLSL.len(),
+                windows::core::s!("cursor.hlsl"),
+                None,
+                None,
+                entry,
+                profile,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut code,
+                None,
+            )
+            .context("compile GPU cursor shader")?;
+            let code = code.context("empty cursor shader bytecode")?;
+            Ok(
+                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize())
+                    .to_vec(),
+            )
+        }
+    }
+
+    fn new(source_id: u64, device: &ID3D11Device) -> Result<Self> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
+            D3D11_USAGE_DYNAMIC,
+        };
+        let (mut commands, mut vertex, mut pixel, mut params) = (None, None, None, None);
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            device
+                .CreateDeferredContext(0, Some(&mut commands))
+                .context("cursor deferred context")?;
+            device
+                .CreateVertexShader(
+                    &Self::compile(windows::core::s!("vertex"), windows::core::s!("vs_4_0"))?,
+                    None,
+                    Some(&mut vertex),
+                )
+                .context("cursor vertex shader")?;
+            device
+                .CreatePixelShader(
+                    &Self::compile(windows::core::s!("pixel"), windows::core::s!("ps_4_0"))?,
+                    None,
+                    Some(&mut pixel),
+                )
+                .context("cursor pixel shader")?;
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut params))
+                .context("cursor constant buffer")?;
+        }
+        Ok(Self {
+            source_id,
+            commands: commands.context("null cursor deferred context")?,
+            vertex: vertex.context("null cursor vertex shader")?,
+            pixel: pixel.context("null cursor pixel shader")?,
+            params: params.context("null cursor constant buffer")?,
+            cursor: None,
+        })
+    }
+
+    fn ensure_cursor(
+        &mut self,
+        device: &ID3D11Device,
+        bitmap: &CursorBitmap,
+    ) -> Result<(windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView, u32, u32, i32)> {
+        use std::hash::{Hash, Hasher};
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT;
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let (w, h, mode) = match bitmap {
+            CursorBitmap::Rgba {
+                width,
+                height,
+                rgba,
+            } => {
+                0u8.hash(&mut hasher);
+                width.hash(&mut hasher);
+                height.hash(&mut hasher);
+                rgba.hash(&mut hasher);
+                (*width, *height, 0i32)
+            }
+            CursorBitmap::MaskedColor {
+                width,
+                height,
+                bgrm,
+            } => {
+                1u8.hash(&mut hasher);
+                width.hash(&mut hasher);
+                height.hash(&mut hasher);
+                bgrm.hash(&mut hasher);
+                (*width, *height, 1i32)
+            }
+            CursorBitmap::Monochrome {
+                width,
+                height,
+                pitch,
+                bits,
+            } => {
+                2u8.hash(&mut hasher);
+                width.hash(&mut hasher);
+                height.hash(&mut hasher);
+                pitch.hash(&mut hasher);
+                bits.hash(&mut hasher);
+                (*width, *height, 2i32)
+            }
+        };
+        let hash = hasher.finish();
+        if let Some(cached) = &self.cursor
+            && cached.hash == hash
+            && cached.width == w
+            && cached.height == h
+            && cached.mode == mode
+        {
+            return Ok((cached.srv.clone(), w, h, mode));
+        }
+
+        let mut converted = Vec::new();
+        let sys_mem_ptr = match bitmap {
+            CursorBitmap::Rgba { rgba, .. } => rgba.as_ptr(),
+            CursorBitmap::MaskedColor { bgrm, .. } => {
+                let total = (w as usize) * (h as usize) * 4;
+                converted.resize(total, 0u8);
+                for (s, d) in bgrm[..total].chunks_exact(4).zip(converted.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+                converted.as_ptr()
+            }
+            CursorBitmap::Monochrome {
+                height,
+                pitch,
+                bits,
+                ..
+            } => {
+                converted.resize((w as usize) * (h as usize) * 4, 0u8);
+                for cy in 0..h as usize {
+                    for cx in 0..w as usize {
+                        let bit = |row: usize| {
+                            (bits[row * (*pitch as usize) + cx / 8] >> (7 - cx % 8)) & 1
+                        };
+                        let and_v = if bit(cy) == 1 { 0xFF } else { 0 };
+                        let xor_v = if bit(cy + *height as usize) == 1 {
+                            0xFF
+                        } else {
+                            0
+                        };
+                        let idx = (cy * (w as usize) + cx) * 4;
+                        converted[idx] = and_v;
+                        converted[idx + 1] = xor_v;
+                    }
+                }
+                converted.as_ptr()
+            }
+        };
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: sys_mem_ptr.cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let (mut tex, mut srv) = (None, None);
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .context("create GPU cursor texture")?;
+            let tex = tex.context("null GPU cursor texture")?;
+            device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .context("create GPU cursor SRV")?;
+        }
+        let srv = srv.context("null GPU cursor SRV")?;
+        self.cursor = Some(CachedCursorSrv {
+            hash,
+            width: w,
+            height: h,
+            mode,
+            srv: srv.clone(),
+        });
+        Ok((srv, w, h, mode))
+    }
+}
 
 impl PointerStaging {
-    /// 至少 `w`×`h` 的
-    fn get(&mut self, device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
-        if let Some((t, sw, sh)) = &self.0
-            && *sw >= w
-            && *sh >= h
-        {
-            return Ok(t.clone());
+    fn painter<'a>(&'a mut self, source: &D3dSource) -> Result<&'a mut GpuCursorPainter> {
+        let needs_init = self.0.as_ref().is_none_or(|p| p.source_id != source.id);
+        if needs_init {
+            self.0 = Some(GpuCursorPainter::new(source.id, &source.device)?);
         }
-        // 光标大小差不多：按 64 取整，形状变一点点不用重建
-        let (w, h) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
-        let t = staging_texture(device, w, h)?;
-        self.0 = Some((t.clone(), w, h));
-        Ok(t)
+        Ok(self.0.as_mut().expect("initialized"))
     }
 }
 
@@ -525,6 +804,7 @@ impl DxgiCapturer {
                 drawn_fresh: false,
                 cursor_retry_at: None,
                 pointer_staging: PointerStaging::default(),
+                hidden_cursor: HiddenCursorTracker::default(),
             })
         }
     }
@@ -602,27 +882,25 @@ impl Capturer for DxgiCapturer {
                 .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
         } {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                let mut update = CaptureUpdate::default();
+                self.update_cursor_visibility(&mut update);
                 if draw
                     && self.cursor_retry_at.is_some_and(|at| Instant::now() >= at)
                     && let Some(base) = self.last.clone()
                 {
                     let drawn = self.draw_pointer(&base, Instant::now(), pool);
                     if self.cursor_retry_at.is_none() {
-                        return Ok(CaptureUpdate {
-                            drawn: Some(drawn),
-                            ..Default::default()
-                        });
+                        update.drawn = Some(drawn);
                     }
                 }
-                return Ok(CaptureUpdate::default());
+                return Ok(update);
             }
             return Err(anyhow!("AcquireNextFrame: {e}"));
         }
         let mut update = CaptureUpdate::default();
 
         // 光标：位置由控制端本地光标负责，这里只同步可见性与形状。
-        // 硬件光标不可见时不一定是隐藏了，可能是改成了画进画面里的软件光标（见 software_cursor）：
-        // 这期间每一帧都再看一次，软件光标期间程序隐藏了光标（画面会变）也能发现
+        // 硬件光标不可见时可能是改成了画进画面里的软件光标（见 cursor_visibility）。
         // 带光标的画面要不要重画：光标动了、出现 / 隐藏了、换了形状
         let mut pointer_changed = false;
         if info.LastMouseUpdateTime != 0 {
@@ -636,17 +914,7 @@ impl Capturer for DxgiCapturer {
             self.pointer.visible = self.hw_cursor;
             self.pointer.pos = pos;
         }
-        if info.LastMouseUpdateTime != 0 || !self.hw_cursor {
-            let visibility = if self.hw_cursor {
-                CursorVisibility::Shown
-            } else {
-                software_cursor(&self.desktop)
-            };
-            update.cursor_visibility = Some(visibility);
-            // 硬件光标不在这块显示器上、显示着：它在别的显示器上（见 software_cursor）。同时看好几个显示器时
-            // 这块显示器报的不算数（见 CursorSnapshot::here）
-            update.cursor_here = Some(self.hw_cursor || visibility != CursorVisibility::Shown);
-        }
+        self.update_cursor_visibility(&mut update);
         if info.PointerShapeBufferSize > 0 {
             update.cursor_shape = self.pointer_shape(info.PointerShapeBufferSize);
             pointer_changed = true;
@@ -789,8 +1057,8 @@ fn cursor_frame_or_base(
     }
 }
 
-/// 显卡上的画面画上光标：复制一份（显卡上复制，很快），只把光标那一块（`rect`，见 [`overlay::bounds`]）
-/// 读回来画上光标、写回去。纹理是没有旋转的方向，光标的位置是用户看到的方向：按 [`Rotation::texel`] 换算
+/// 显卡上的画面画上光标：在显卡内部纯异步复制纹理并用局部视口像素着色器合成光标（支持 RGBA Alpha、带掩码反色及黑白 XOR），
+/// 彻底消除 `D3D11_MAP_READ` 同步 PCIe 回读停顿。
 fn draw_on_gpu(
     staging: &mut PointerStaging,
     src: &GpuFrame,
@@ -799,6 +1067,9 @@ fn draw_on_gpu(
     (x0, y0, x1, y1): (u32, u32, u32, u32),
     pool: &mut FramePool,
 ) -> Result<Arc<Frame>> {
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_WRITE_DISCARD, D3D11_VIEWPORT};
+
     let source = src.source.clone();
     let (tw, th) = src.texture_size();
     let rot = src.rotation;
@@ -810,54 +1081,83 @@ fn draw_on_gpu(
     }
     let dst = f.gpu.as_mut().expect("just set");
     dst.rotation = rot;
-    // 光标那一块在纹理上的范围：两个角换算过去
+    // 光标那一块在未旋转纹理上的局部视口范围：两个角换算过去
     let (ax, ay) = rot.texel((x0, y0), size);
     let (bx, by) = rot.texel((x1 - 1, y1 - 1), size);
     let (sx0, sy0) = (ax.min(bx), ay.min(by));
     let (rw, rh) = (ax.max(bx) - sx0 + 1, ay.max(by) - sy0 + 1);
-    let region = D3D11_BOX {
-        left: sx0,
-        top: sy0,
-        front: 0,
-        right: sx0 + rw,
-        bottom: sy0 + rh,
-        back: 1,
+
+    let painter = staging.painter(&source)?;
+    let (cursor_srv, cw, ch, mode) = painter.ensure_cursor(&source.device, bitmap)?;
+    let rot_code = match rot {
+        Rotation::None => 0i32,
+        Rotation::R90 => 1,
+        Rotation::R180 => 2,
+        Rotation::R270 => 3,
     };
-    let staging = staging.get(&source.device, rw, rh)?;
-    let ctx = source.context();
-    let mut buf = vec![0u8; rw as usize * rh as usize * 4];
+    let cb_data: [i32; 8] = [
+        pos.0,
+        pos.1,
+        cw as i32,
+        ch as i32,
+        tw as i32,
+        th as i32,
+        rot_code,
+        mode,
+    ];
+
     unsafe {
-        ctx.CopyResource(&dst.texture, &src.texture);
-        ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src.texture, 0, Some(&region));
+        let mut desktop_srv = None;
+        source
+            .device
+            .CreateShaderResourceView(&src.texture, None, Some(&mut desktop_srv))
+            .context("cursor desktop SRV")?;
+        let mut dst_rtv = None;
+        source
+            .device
+            .CreateRenderTargetView(&dst.texture, None, Some(&mut dst_rtv))
+            .context("cursor destination RTV")?;
+
+        let cmd = &painter.commands;
+        cmd.CopyResource(&dst.texture, &src.texture);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .context("Map")?;
-        let row = rw as usize * 4;
-        for y in 0..rh as usize {
-            std::ptr::copy_nonoverlapping(
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                buf.as_mut_ptr().add(y * row),
-                row,
-            );
-        }
-        ctx.Unmap(&staging, 0);
-    }
-    overlay::draw(bitmap, pos, size, &mut buf, |x, y| {
-        let (tx, ty) = rot.texel((x, y), size);
-        let (rx, ry) = (tx.checked_sub(sx0)?, ty.checked_sub(sy0)?);
-        (rx < rw && ry < rh).then(|| (ry as usize * rw as usize + rx as usize) * 4)
-    });
-    unsafe {
-        ctx.UpdateSubresource(
-            &dst.texture,
+        cmd.Map(
+            &painter.params,
             0,
-            Some(&region),
-            buf.as_ptr().cast(),
-            rw * 4,
+            D3D11_MAP_WRITE_DISCARD,
             0,
+            Some(&mut mapped),
+        )
+        .context("map cursor constant buffer")?;
+        std::ptr::copy_nonoverlapping(
+            cb_data.as_ptr().cast::<u8>(),
+            mapped.pData.cast::<u8>(),
+            std::mem::size_of_val(&cb_data),
         );
-        // 马上交给显卡去做，不等用的一方提交
-        ctx.Flush();
+        cmd.Unmap(&painter.params, 0);
+
+        cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            TopLeftX: sx0 as f32,
+            TopLeftY: sy0 as f32,
+            Width: rw as f32,
+            Height: rh as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]));
+        cmd.VSSetShader(&painter.vertex, None);
+        cmd.PSSetShader(&painter.pixel, None);
+        cmd.PSSetConstantBuffers(0, Some(&[Some(painter.params.clone())]));
+        cmd.PSSetShaderResources(0, Some(&[desktop_srv, Some(cursor_srv)]));
+        cmd.OMSetRenderTargets(Some(&[dst_rtv]), None);
+        cmd.Draw(3, 0);
+
+        let mut list = None;
+        cmd.FinishCommandList(false, Some(&mut list))
+            .context("record GPU cursor composite")?;
+        source
+            .context()
+            .ExecuteCommandList(&list.context("null cursor command list")?, true);
     }
     Ok(frame)
 }
@@ -1012,38 +1312,142 @@ fn pointer_bitmap(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Option<Cu
     (w > 0 && w <= 256 && bitmap.valid()).then_some(bitmap)
 }
 
-/// 硬件光标不可见时，光标到底怎么样了（`desktop`：这块显示器在桌面上的范围）。
+/// 识别隐藏系统光标后将指针拉回中心的程序。
 ///
 /// 桌面复制的 `PointerPosition.Visible` 说的是**硬件光标**：拖动窗口、改变窗口大小时（还有放大镜、
 /// 某些显卡驱动和虚拟显示器）系统改用软件光标，直接画进桌面画面里，这时它也是 FALSE，光标却没有隐藏。
 /// 把它当成隐藏，控制端就会改发相对移动、锁定指针，每拖一次窗口锁一次（浏览器每次都提示"按 Esc 显示光标"）。
 /// 用 `GetCursorInfo` 区分：
 ///
-/// * 游戏等真的隐藏了光标（`ShowCursor(FALSE)`、`SetCursor(NULL)`），它也说不显示：隐藏；
+/// * 隐藏系统光标后，钉住指针或把远控已注入的移动拉回窗口中心：相对输入；
+/// * 系统光标隐藏、指针仍能正常移动：截图等应用可自绘光标，保持绝对输入；
 /// * 显示着、在这块显示器上：画在画面里了，控制端照常发绝对坐标（本地光标显示不显示看控制端的设置）；
 /// * 显示着、在别的显示器上（这块显示器的硬件光标也是不可见）：控制端照常显示本地光标、发绝对坐标，
 ///   一动就回到这块屏幕上。
 ///
 /// 采集线程跟着输入桌面走（见 [`crate::host::desktop`]），看到的是用户正在用的那个桌面的光标；
 /// 线程按每显示器 DPI 感知运行，坐标和 `DesktopCoordinates` 一样是物理像素
-fn software_cursor(desktop: &RECT) -> CursorVisibility {
+#[derive(Default)]
+struct HiddenCursorTracker {
+    foreground: usize,
+    mismatch_since: Option<Instant>,
+    locked: bool,
+}
+
+impl HiddenCursorTracker {
+    fn is_recentering(
+        &mut self,
+        foreground: usize,
+        at_center: bool,
+        target_away: bool,
+        now: Instant,
+    ) -> bool {
+        if self.foreground != foreground {
+            *self = Self {
+                foreground,
+                ..Self::default()
+            };
+        }
+        if !self.locked {
+            if at_center && target_away {
+                // Allow asynchronous SendInput to place the cursor before treating
+                // a sustained mismatch as evidence of recentering.
+                let since = *self.mismatch_since.get_or_insert(now);
+                self.locked = now.saturating_duration_since(since) >= Duration::from_millis(16);
+            } else {
+                self.mismatch_since = None;
+            }
+        }
+        self.locked
+    }
+}
+
+impl DxgiCapturer {
+    fn update_cursor_visibility(&mut self, update: &mut CaptureUpdate) {
+        let (visibility, here) =
+            cursor_visibility(&self.desktop, self.hw_cursor, &mut self.hidden_cursor);
+        update.cursor_visibility = Some(visibility);
+        update.cursor_here = Some(here);
+    }
+}
+
+fn contains_point(desktop: &RECT, x: i32, y: i32) -> bool {
+    (desktop.left..desktop.right).contains(&x) && (desktop.top..desktop.bottom).contains(&y)
+}
+
+fn client_center(hwnd: HWND) -> Option<POINT> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+    let mut center = POINT {
+        x: rect.right / 2,
+        y: rect.bottom / 2,
+    };
+    unsafe { ClientToScreen(hwnd, &mut center) }
+        .as_bool()
+        .then_some(center)
+}
+
+fn cursor_visibility(
+    desktop: &RECT,
+    hardware: bool,
+    tracker: &mut HiddenCursorTracker,
+) -> (CursorVisibility, bool) {
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetCursorInfo(&mut ci) }.is_err()
-        || ci.flags.0 & CURSOR_SHOWING.0 == 0
-        || ci.flags.0 & CURSOR_SUPPRESSED.0 != 0
-        || ci.hCursor.is_invalid()
-    {
-        return CursorVisibility::Hidden;
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+        let visibility = if hardware {
+            CursorVisibility::Shown
+        } else {
+            CursorVisibility::Hidden
+        };
+        return (visibility, true);
     }
+    if ci.flags.0 & CURSOR_SUPPRESSED.0 != 0 {
+        return (
+            CursorVisibility::Hidden,
+            contains_point(desktop, ci.ptScreenPos.x, ci.ptScreenPos.y),
+        );
+    }
+    if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return (CursorVisibility::Hidden, true);
+        }
+        if !contains_point(desktop, point.x, point.y) {
+            *tracker = HiddenCursorTracker::default();
+            return (CursorVisibility::Shown, false);
+        }
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) }.is_ok()
+            && (clip.right - clip.left) <= 2
+            && (clip.bottom - clip.top) <= 2
+        {
+            return (CursorVisibility::Hidden, true);
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        let hwnd = foreground.0 as usize;
+        let now = Instant::now();
+        let at_center = client_center(foreground).is_some_and(|center| {
+            center.x.abs_diff(point.x) <= 2 && center.y.abs_diff(point.y) <= 2
+        });
+        let target_away = crate::host::input::recent_absolute_target(hwnd, now)
+            .is_some_and(|(x, y)| x.abs_diff(point.x) > 8 || y.abs_diff(point.y) > 8);
+        let visibility = if tracker.is_recentering(hwnd, at_center, target_away, now) {
+            CursorVisibility::Hidden
+        } else {
+            CursorVisibility::InFrame
+        };
+        return (visibility, true);
+    }
+    *tracker = HiddenCursorTracker::default();
     let p = ci.ptScreenPos;
-    if (desktop.left..desktop.right).contains(&p.x) && (desktop.top..desktop.bottom).contains(&p.y)
-    {
-        CursorVisibility::InFrame
+    let here = contains_point(desktop, p.x, p.y);
+    if here && !hardware {
+        (CursorVisibility::InFrame, true)
     } else {
-        CursorVisibility::Shown
+        (CursorVisibility::Shown, here)
     }
 }
 
@@ -1086,6 +1490,8 @@ fn convert_pointer(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Option<C
         }
         let masked = ty == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0;
         let mut invert = vec![false; w * h];
+        let mut any_alpha = false;
+        let mut any_rgb = false;
         for y in 0..h {
             for x in 0..w {
                 let i = y * pitch + x * 4;
@@ -1099,12 +1505,24 @@ fn convert_pointer(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Option<C
                         invert[y * w + x] = true;
                     }
                 } else {
+                    if a != 0 {
+                        any_alpha = true;
+                    }
+                    if (r | g | b) != 0 {
+                        any_rgb = true;
+                    }
                     rgba[o..o + 4].copy_from_slice(&[r, g, b, a]);
                 }
             }
         }
         if masked {
             outline_inverted(&mut rgba, &invert, w, h);
+        } else if !any_alpha && any_rgb {
+            for px in rgba.chunks_exact_mut(4) {
+                if (px[0] | px[1] | px[2]) != 0 {
+                    px[3] = 255;
+                }
+            }
         }
     }
     Some(CursorShape {
@@ -1142,6 +1560,28 @@ fn outline_inverted(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_recenter_is_detected_even_when_each_capture_sees_the_same_position() {
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.is_recentering(1, true, false, now));
+        assert!(!tracker.is_recentering(1, true, true, now));
+        assert!(tracker.is_recentering(1, true, true, now + Duration::from_millis(17)));
+        assert!(tracker.is_recentering(1, false, false, now + Duration::from_secs(1)));
+        assert!(!tracker.is_recentering(2, true, false, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn software_cursor_can_pause_at_center_and_follow_a_drag() {
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.is_recentering(1, true, false, now));
+        assert!(!tracker.is_recentering(1, true, false, now + Duration::from_secs(1)));
+        assert!(!tracker.is_recentering(1, true, true, now + Duration::from_secs(2)));
+        assert!(!tracker.is_recentering(1, false, true, now + Duration::from_secs(3)));
+        assert!(!tracker.is_recentering(1, true, true, now + Duration::from_secs(4)));
+    }
 
     #[test]
     fn cursor_composition_failure_keeps_video_and_recovers_on_static_desktop() {

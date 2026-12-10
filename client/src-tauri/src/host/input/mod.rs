@@ -23,7 +23,7 @@ use airhand_proto::session::{DisplayInfo, InputEvent};
 pub(crate) use macos::{INJECTED, modifier_mask};
 pub use thread::InjectorThread;
 #[cfg(windows)]
-pub(crate) use windows::INJECTED;
+pub(crate) use windows::{INJECTED, recent_absolute_target, uipi_blocked as windows_uipi_blocked};
 
 pub struct Injector {
     #[cfg(windows)]

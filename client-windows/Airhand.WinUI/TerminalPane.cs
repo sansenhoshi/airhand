@@ -253,7 +253,7 @@ internal sealed class TerminalPane : UserControl, IAsyncDisposable
     {
         bool policyBlocked = reason.Contains("incomingControlActive", StringComparison.OrdinalIgnoreCase) || reason.Contains("selfControl", StringComparison.OrdinalIgnoreCase);
         live = false; sid = 0; openTimer?.Cancel(); ackTimer?.Cancel(); Post(new { kind = "enabled", value = false });
-        state.Text = policyBlocked ? DesktopRetryPolicy.Describe(reason).Message : "连接中断：" + reason;
+        state.Text = DesktopRetryPolicy.Describe(reason).Message;
         string[] stopReasons = ["pairing", "hostkey", "invalidcode", "kicked", "incompatible", "terminalunavailable", "ratelimited", "codenotfound", "codechanged", "nonretryable", "incomingcontrolactive", "selfcontrol"];
         if (!retryable || stopReasons.Any(x => reason.Contains(x, StringComparison.OrdinalIgnoreCase))) retryScheduled = false;
         if (retryable && !retryScheduled && retry < 30 && !stopReasons.Any(x => reason.Contains(x, StringComparison.OrdinalIgnoreCase)))

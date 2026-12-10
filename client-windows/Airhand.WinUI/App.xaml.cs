@@ -37,6 +37,23 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var arguments = Environment.GetCommandLineArgs();
+        if (arguments is [_, "--verify-console-startup"])
+        {
+            try
+            {
+                var client = new ClientShell(this, Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
+                var window = new ConsoleWindow(client, startupProbe: true);
+                window.ShowSettings();
+                window.Close();
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                Environment.ExitCode = 2;
+            }
+            finally { Exit(); }
+            return;
+        }
         if (arguments is [_, "--verify-diagnostics", var root])
         {
             _ = VerifyDiagnosticsAsync(root);

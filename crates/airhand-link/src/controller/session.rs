@@ -289,12 +289,18 @@ pub enum SessionEvent {
         current: u8,
         shown: Vec<u8>,
     },
-    /// 每秒一次。`fps`：最快的那一路的帧率；`kbps`：所有的画面和声音；`width` / `height`：第 0 路画面的大小；
+    /// 每秒一次。`fps`：最快的那一路的帧率；`kbps`：所有的画面和声音（应用层总速率，含音频、不含底层传输开销）；
+    /// `video_kbps`：只算视频包（所有路，含画面包头）的应用层速率，用来和编码器输出对照；
+    /// `width` / `height`：第 0 路画面的大小；
     /// `frames`：一共收到了几帧（所有的路）；`jitter_ms`：往返时延前后两次差多少（毫秒，平滑过，还没量过两次时没有）；
     /// `stall_pct`：最近收到的画面里受丢包影响的占百分之几（等重传卡住过的，或者收到了却解不了、跳过的；平滑过）
     Stats {
         fps: f32,
         kbps: f32,
+        video_kbps: f32, // 保留原有界面的字段
+        video_rx_kbps: f32,
+        audio_kbps: f32,
+        stats_window_ms: f32,
         rtt_ms: Option<f32>,
         jitter_ms: Option<f32>,
         stall_pct: f32,
@@ -426,7 +432,10 @@ impl From<Notice> for NoticeView {
 struct Stats {
     /// 这一秒每一路收到的帧
     frames: [u32; MAX_STREAMS as usize],
-    bytes: usize,
+    /// 这一秒收到的视频包（所有路，含画面包头）字节数
+    video_bytes: usize,
+    /// 同一窗口收到的音频包字节数
+    audio_bytes: usize,
     total: u64,
     /// 第 0 路画面的大小
     w: u16,
@@ -452,7 +461,8 @@ impl Default for Stats {
     fn default() -> Self {
         Self {
             frames: [0; MAX_STREAMS as usize],
-            bytes: 0,
+            video_bytes: 0,
+            audio_bytes: 0,
             total: 0,
             w: 0,
             h: 0,
@@ -620,13 +630,12 @@ pub(super) async fn run(
         anyhow::ensure!(!overflow.failed(), "controller command queue overflow");
         anyhow::Ok(())
     };
-    // 大块通道（剪贴板）：和画面一样的优先级，慢了不挡控制消息
-    let bulk_writer = async move {
+    let mut bulk_writer = crate::tasks::OwnedTask(tokio::spawn(async move {
         write_lane(bulk_send, bulk_rx, bulk_sealer, None).await?;
         // 只有会话结束时才会关闭（发送端在会话手里）
         std::future::pending::<()>().await;
         anyhow::Ok(())
-    };
+    }));
 
     // 统计数据由读循环写入、定时器读取（读循环本身绝不能被 select 取消，否则会破坏帧边界）
     let stats = std::sync::Arc::new(std::sync::Mutex::new(Stats::default()));
@@ -680,7 +689,7 @@ pub(super) async fn run(
                         s.last_msg = Instant::now();
                         s.frames[stream as usize] += 1;
                         s.total += 1;
-                        s.bytes += p.len();
+                        s.video_bytes += p.len();
                         if stream == 0 {
                             s.w = h.width;
                             s.h = h.height;
@@ -721,7 +730,7 @@ pub(super) async fn run(
                     {
                         let mut s = st.lock().unwrap();
                         s.last_msg = Instant::now();
-                        s.bytes += p.len();
+                        s.audio_bytes += p.len();
                     }
                     out.packet(p).map_err(|_| ui_closed())?;
                     continue;
@@ -815,7 +824,11 @@ pub(super) async fn run(
                 }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
-                        *remote.lock().unwrap() = Some(offer.clone());
+                        if offer.image().is_none() {
+                            *remote.lock().unwrap() = Some(offer.clone());
+                        } else {
+                            remote.lock().unwrap().take();
+                        }
                         match &clip_in {
                             Some((clip, enabled)) => {
                                 if enabled.load(Ordering::Relaxed) {
@@ -826,10 +839,12 @@ pub(super) async fn run(
                                 }
                             }
                             None => {
-                                let _ = out.event(SessionEvent::ClipboardFiles {
-                                    clip: offer.clip(),
-                                    items: offer.items().to_vec(),
-                                });
+                                if offer.image().is_none() {
+                                    let _ = out.event(SessionEvent::ClipboardFiles {
+                                        clip: offer.clip(),
+                                        items: offer.items().to_vec(),
+                                    });
+                                }
                                 offer.ready();
                             }
                         }
@@ -967,22 +982,31 @@ pub(super) async fn run(
     let out = ui.clone();
     let pinger = feedback.clone();
     let ticker = async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let period = Duration::from_secs(1);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last = Instant::now();
         loop {
             tick.tick().await;
-            let dt = last.elapsed().as_secs_f32().max(0.001);
-            last = Instant::now();
+
             let event = {
                 let mut s = stats.lock().unwrap();
                 if s.last_msg.elapsed() > HOST_TIMEOUT {
                     return Err(Problem::HostUnresponsive.into());
                 }
                 s.stall_pct = stall_share(s.stall_pct, s.reported, s.stalled + s.skipped);
+                let now = Instant::now();
+                let dt = (now - last).as_secs_f32();
+                last = now;
+                let video_rx_kbps = s.video_bytes as f32 * 8.0 / 1000.0 / dt;
+                let audio_kbps = s.audio_bytes as f32 * 8.0 / 1000.0 / dt;
                 let e = SessionEvent::Stats {
                     fps: s.frames.iter().copied().max().unwrap_or(0) as f32 / dt,
-                    kbps: s.bytes as f32 * 8.0 / 1000.0 / dt,
+                    kbps: video_rx_kbps + audio_kbps,
+                    video_kbps: video_rx_kbps,
+                    video_rx_kbps,
+                    audio_kbps,
+                    stats_window_ms: dt * 1000.0,
                     rtt_ms: s.rtt,
                     jitter_ms: s.jitter,
                     stall_pct: s.stall_pct,
@@ -992,7 +1016,8 @@ pub(super) async fn run(
                     direct: s.direct,
                 };
                 s.frames = [0; MAX_STREAMS as usize];
-                s.bytes = 0;
+                s.video_bytes = 0;
+                s.audio_bytes = 0;
                 s.reported = 0;
                 s.stalled = 0;
                 s.skipped = 0;
@@ -1027,16 +1052,27 @@ pub(super) async fn run(
     // 丢了的确认（见 Feedback）
     let repeater = async move { feedback.run_repeats().await };
 
-    let clipper = async move {
+    let mut clipper = crate::tasks::OwnedTask(tokio::spawn(async move {
         let Some((clip, enabled)) = local_clip else {
             // 网页版：浏览器自己读剪贴板
             return std::future::pending().await;
         };
+        let clip_notify = clip.lock().unwrap().changed();
         let mut tick = tokio::time::interval(CLIPBOARD_POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut was_enabled = false;
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = async {
+                    match &clip_notify {
+                        Some(n) => n.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+            }
             let active = enabled.load(Ordering::Relaxed);
             // poll 只取后台读任务已完成的结果，锁内不执行或等待剪贴板 IO。
             let got = {
@@ -1054,10 +1090,15 @@ pub(super) async fn run(
                     send_clipboard(&bulk_tx, text);
                 }
                 Clip::Image(png) => {
+                    if files_out.offer_image(png.clone()).is_some() {
+                        continue;
+                    }
                     files_out.withdraw();
+                    let cap = png.len() + 32;
                     let message = ControllerMsg::ClipboardImage { png: png.to_vec() };
-                    let data = airhand_proto::framing::encode_with_spare(
+                    let data = airhand_proto::framing::encode_with_capacity(
                         &message,
+                        cap,
                         airhand_proto::handshake::SEAL_OVERHEAD,
                     );
                     if let Err(mpsc::error::TrySendError::Full(_)) =
@@ -1077,7 +1118,7 @@ pub(super) async fn run(
                 }
             }
         }
-    };
+    }));
 
     // 直连任务一直跑到会话结束（它不再试了：一直等着）
     let direct = async move {
@@ -1115,13 +1156,13 @@ pub(super) async fn run(
         r = ticker => r,
         _ = repeater => Ok(()),
         () = reporter => Ok(()),
-        () = clipper => Ok(()),
+        () = async { let _ = (&mut clipper.0).await; } => Ok(()),
         () = direct => Ok(()),
         () = mic => Ok(()),
         () = notices => Ok(()),
         () = pads => Ok(()),
         r = writer => r.and(Err(Problem::SessionEnded.into())),
-        r = bulk_writer => r.and(Err(Problem::SessionEnded.into())),
+        r = async { (&mut bulk_writer.0).await.unwrap_or_else(|e| Err(e.into())) } => r.and(Err(Problem::SessionEnded.into())),
     };
     // 停下给到一半的、取到一半的（本机剪贴板里留着的公告之后再读也只是失败）
     files.close();
@@ -1511,6 +1552,10 @@ mod tests {
         let s = SessionEvent::Stats {
             fps: 30.0,
             kbps: 1.0,
+            video_kbps: 0.5,
+            video_rx_kbps: 0.5,
+            audio_kbps: 0.5,
+            stats_window_ms: 1000.0,
             rtt_ms: None,
             jitter_ms: Some(1.5),
             stall_pct: 0.0,
@@ -1523,6 +1568,11 @@ mod tests {
         assert_eq!(sv["rttMs"], json!(null));
         assert_eq!(sv["jitterMs"], json!(1.5));
         assert_eq!(sv["stallPct"], json!(0.0));
+        assert_eq!(sv["kbps"], json!(1.0));
+        assert_eq!(sv["videoKbps"], sv["videoRxKbps"]);
+        assert_eq!(sv["videoRxKbps"], json!(0.5));
+        assert_eq!(sv["audioKbps"], json!(0.5));
+        assert_eq!(sv["statsWindowMs"], json!(1000.0));
         assert_eq!(sv["direct"], json!(true));
         let c = SessionEvent::Closed {
             reason: Problem::from(airhand_proto::session::ByeReason::CodeChanged),

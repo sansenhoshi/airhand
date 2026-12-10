@@ -61,6 +61,8 @@ enum Msg {
     Place {
         key: u64,
         items: Vec<FileEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<airhand_proto::files::ClipImage>,
     },
     /// 剪贴板里还是它的话拿掉
     Withdraw {
@@ -398,6 +400,7 @@ pub fn place(offer: RemoteOffer) {
         return offer.ready();
     };
     let items = offer.items().to_vec();
+    let image = offer.image().cloned();
     {
         let mut offers = agent().offers.lock().unwrap();
         offers.retain(|(k, _)| *k != key);
@@ -406,7 +409,7 @@ pub fn place(offer: RemoteOffer) {
             offers.remove(0);
         }
     }
-    if !conn.send(Msg::Place { key, items }, Vec::new()) {
+    if !conn.send(Msg::Place { key, items, image }, Vec::new()) {
         offer.ready();
     }
 }
@@ -853,10 +856,11 @@ fn from_agent(conn: &Arc<Conn>, side: &Arc<TraySide>, f: Frame) {
                 crate::clipboard::write_local_clip,
             );
         }
-        Msg::Place { key, items } => clipfiles::apply_source(Arc::new(ProxySource {
+        Msg::Place { key, items, image } => clipfiles::apply_source(Arc::new(ProxySource {
             conn: conn.clone(),
             key,
             items,
+            image,
         })),
         Msg::Withdraw { key } => clipfiles::withdraw_key(key),
         Msg::ReadCopied { req } => {
@@ -985,11 +989,16 @@ struct ProxySource {
     conn: Arc<Conn>,
     key: u64,
     items: Vec<FileEntry>,
+    image: Option<airhand_proto::files::ClipImage>,
 }
 
 impl Source for ProxySource {
     fn items(&self) -> Vec<FileEntry> {
         self.items.clone()
+    }
+
+    fn image(&self) -> Option<&airhand_proto::files::ClipImage> {
+        self.image.as_ref()
     }
 
     fn list(

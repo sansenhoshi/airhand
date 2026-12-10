@@ -203,6 +203,11 @@ open_enum! {
     }
 }
 
+/// Optional session features. Both the offer and the selection are authenticated by the handshake.
+pub const POINTER_DATAGRAM: u32 = 1 << 0;
+pub const DIRECT_PLAINTEXT_MEDIA: u32 = 1 << 1;
+pub const CLIPBOARD_IMAGE_PULL: u32 = 1 << 2;
+
 /// 控制端的介绍，在控制端最后一条 Noise 消息的负载里（加密、认证过）
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub struct ControllerIntro {
@@ -230,6 +235,9 @@ pub struct ControllerIntro {
     /// 被控端不提供终端时拒绝（[`Refusal::TerminalUnavailable`]）。false 时不写进线上的数组
     #[cbor(n(7), skip_if = "crate::session::is_false")]
     pub terminal: bool,
+    /// Absent on earlier peers.
+    #[n(8)]
+    pub capabilities: Option<u32>,
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。
@@ -241,6 +249,8 @@ pub struct HostVerdict {
     /// `None` 表示接受；拒绝时给出原因。
     #[n(1)]
     pub refused: Option<Refusal>,
+    #[n(2)]
+    pub capabilities: Option<u32>,
 }
 
 open_enum! {

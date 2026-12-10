@@ -23,16 +23,15 @@ internal sealed partial class ConsoleWindow
             void Check(bool condition, string name) { if (!condition) throw new InvalidOperationException(name); assertions.Add(name); }
             TryFillInvitation("airhand://connect?code=123456&pairing=654321");
             Check(code.Text == "123456" && pairing.Text == "654321" && pairingArea.Visibility == Visibility.Visible, "invitation fills one draft and expands pairing");
-            importArea.Visibility = importFeedback.Visibility = Visibility.Collapsed;
+            importFeedback.Visibility = Visibility.Collapsed;
             const string invalidInvite = "airhand://connect?code=111111&server=evil";
             TryFillInvitation(invalidInvite);
-            Check(code.Text == "123456" && importText.Text == invalidInvite && importArea.Visibility == Visibility.Visible &&
-                importFeedback.Visibility == Visibility.Visible && importFeedback.Text.Contains("参数"), "first invalid manual invitation remains editable with its rejection reason");
+            Check(code.Text == "123456" &&
+                importFeedback.Visibility == Visibility.Visible && importFeedback.Text.Contains("参数"), "invalid invitation shows inline rejection without overwriting draft");
             code.Text = "012345"; UpdateState(); Check(!connect.IsEnabled, "leading zero cannot connect");
-            code.Text = ""; pairing.Text = ""; importText.Text = ""; pairingArea.Visibility = importArea.Visibility = importFeedback.Visibility = Visibility.Collapsed;
+            code.Text = ""; pairing.Text = ""; pairingArea.Visibility = importFeedback.Visibility = Visibility.Collapsed;
             selectedPage = scenario == "settings" ? "settings" : scenario == "local" ? "local" : "connect";
             if (scenario == "pairing") TryFillInvitation("123456 654321");
-            if (scenario == "import") { importArea.Visibility = Visibility.Visible; importText.Text = "airhand://connect?code=123456&pairing=654321"; }
             if (scenario is "device" or "devices" or "confirm")
             {
                 deviceList = JsonSerializer.SerializeToElement(new[] { new { code = "123456", alias = "设计工作站", name = "DESIGN-PC", os = "Windows 11", lastUsed = 1 }, new { code = "234567", alias = "用于检查长设备名称是否截断的工作电脑 — Windows", name = "LONG-NAME-PC", os = "Windows 11", lastUsed = 0 } });

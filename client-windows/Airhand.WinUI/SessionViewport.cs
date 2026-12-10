@@ -23,7 +23,7 @@ internal sealed partial class VideoWindow
         viewportLayer.Children.Add(videoHost);
         if (remote) viewportLayer.Children.Add(inputLayer);
         viewportExtent.Children.Add(viewportLayer); viewportScroll.Content = viewportExtent;
-        viewportScroll.SizeChanged += (_, _) => { ApplyVideoViewport(); UpdateNativeRelative(); };
+        viewportScroll.SizeChanged += (_, _) => { ApplyVideoViewport(); UpdateNativeRelative(); UpdateNativeViewport(); };
         viewportScroll.ViewChanged += (_, _) => { if (!applyingViewport) ReleaseInput(); if (viewportFit) ApplyVideoViewport(); UpdateNativeRelative(); };
         viewportScroll.Loaded += (_, _) => ApplyVideoViewport();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(viewportScroll, "Session.VideoViewport");
@@ -40,6 +40,7 @@ internal sealed partial class VideoWindow
         if (closed) return;
         ReleaseInput(); viewportFit = fit; viewportZoom = fit ? 1 : Math.Clamp(zoom, 1, 4);
         ApplyVideoViewport(preserveCenter: true);
+        UpdateNativeViewport();
         ControlSettingsChanged?.Invoke();
     }
     private void ApplyVideoViewport(bool preserveCenter = false)
@@ -55,7 +56,7 @@ internal sealed partial class VideoWindow
         {
             viewportLayout = next; videoReady = false;
             viewportLayer.Width = next.BaseWidth; viewportLayer.Height = next.BaseHeight;
-            viewportLayer.RenderTransform = new ScaleTransform { ScaleX = next.Zoom, ScaleY = next.Zoom };
+            viewportLayer.RenderTransform = next.Zoom == 1 ? null : new ScaleTransform { ScaleX = next.Zoom, ScaleY = next.Zoom };
             viewportExtent.Width = next.ExtentWidth; viewportExtent.Height = next.ExtentHeight;
             viewportScroll.HorizontalScrollMode = viewportScroll.VerticalScrollMode = viewportFit ? ScrollMode.Disabled : ScrollMode.Enabled;
             viewportScroll.HorizontalScrollBarVisibility = viewportScroll.VerticalScrollBarVisibility = viewportFit ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;

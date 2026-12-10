@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -29,7 +29,7 @@ pkg-config = "0.3"
 [dependencies]
 airhand-proto = { path = "../../crates/airhand-proto" }
 # 与中转服务器的连接、控制端会话，控制台的 WebSocket 协议（与网页控制台共用）
-airhand-link = { path = "../../crates/airhand-link", features = ["console"] }
+airhand-link = { path = "../../crates/airhand-link", features = ["console", "windows-image-pull"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,7 +40,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # config.toml：修改时保留用户的注释和格式
 toml_edit = "0.25"
 base64 = "0.23"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rand = "0.9"
 anyhow = "1"
 tracing = "0.1"

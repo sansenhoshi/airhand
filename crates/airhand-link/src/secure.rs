@@ -24,8 +24,8 @@ use airhand_proto::minicbor::{self, Encode};
 use airhand_proto::session::{QualitySettings, StreamView};
 use airhand_proto::{Role, SESSION_VERSION, SessionLane, datagram};
 use anyhow::{Context, Result, anyhow, bail};
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::hkdf;
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::hkdf;
 use spake2::{Ed25519Group, Identity as PakeId, Password, Spake2};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, info};
@@ -117,10 +117,35 @@ fn aead_key(raw: &[u8; 32]) -> LessSafeKey {
 /// （见 `airhand_proto::handshake` 的"之后的每一帧"）
 pub struct Sealer {
     key: LessSafeKey,
+    pub(crate) direct_plaintext: bool,
     counter: u64,
 }
 
 impl Sealer {
+    /// Keep the counter available until the direct write succeeds. A failed write is
+    /// retried on the relay with ordinary AEAD, using exactly this counter.
+    pub(crate) fn direct_counter(&self) -> Result<Option<u64>> {
+        anyhow::ensure!(self.counter != u64::MAX, "nonce counter exhausted");
+        Ok(self.direct_plaintext.then_some(self.counter))
+    }
+
+    pub(crate) fn advance_counter(&mut self) -> Result<u64> {
+        let c = self.counter;
+        self.counter = c.checked_add(1).context("nonce counter exhausted")?;
+        Ok(c)
+    }
+
+    pub(crate) fn encode_file_frame(&mut self, frame: &mut Vec<u8>, direct: bool) -> Result<()> {
+        if !(direct && self.direct_plaintext) {
+            return self.seal_frame(frame);
+        }
+        anyhow::ensure!(frame.len() >= PREFIX, "not a frame");
+        frame.extend_from_slice(&self.advance_counter()?.to_le_bytes());
+        let len = u32::try_from(frame.len() - PREFIX)?;
+        frame[..PREFIX].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+
     /// 把一帧（`u32 长度 | 明文`，`framing::encode_with_spare` / `media::frame` 编好的，留了 [`SEAL_OVERHEAD`]
     /// 的容量）原地加密成 `u32 长度 | 密文 | 标签 | 计数`
     pub fn seal_frame(&mut self, frame: &mut Vec<u8>) -> Result<()> {
@@ -169,8 +194,7 @@ impl Sealer {
 
     /// 把 `buf[start..]` 原地加密，后面追加标签和计数
     fn seal_at(&mut self, buf: &mut Vec<u8>, start: usize) -> Result<()> {
-        let c = self.counter;
-        self.counter = c.checked_add(1).context("nonce counter exhausted")?;
+        let c = self.advance_counter()?;
         let tag = self
             .key
             .seal_in_place_separate_tag(nonce(c), Aad::empty(), &mut buf[start..])
@@ -191,6 +215,7 @@ pub fn counter_of(sealed: &[u8]) -> Option<u64> {
 /// 一条通道一个方向的接收端
 pub struct Opener {
     key: LessSafeKey,
+    pub(crate) direct_plaintext: bool,
     order: Order,
 }
 
@@ -238,6 +263,26 @@ impl Opener {
         Ok(())
     }
 
+    /// Only video / file callers can opt in, using the origin of the accepted QUIC stream.
+    pub(crate) fn open_media(&mut self, buf: &mut Vec<u8>, direct: bool) -> Result<()> {
+        if !(direct && self.direct_plaintext) {
+            return self.open(buf);
+        }
+        let at = buf.len().checked_sub(NONCE_LEN).ok_or(OpenError::Short)?;
+        let c = u64::from_le_bytes(buf[at..].try_into()?);
+        anyhow::ensure!(c != u64::MAX && self.is_fresh(c), OpenError::Reordered);
+        self.accept_counter(c);
+        buf.truncate(at);
+        Ok(())
+    }
+
+    fn accept_counter(&mut self, c: u64) {
+        match &mut self.order {
+            Order::Next(next) => *next = c.saturating_add(1),
+            Order::Window(w) => w.accept(c),
+        }
+    }
+
     pub(crate) fn open_in_place<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a [u8], OpenError> {
         let c = counter_of(buf).ok_or(OpenError::Short)?;
         if !self.is_fresh(c) {
@@ -249,10 +294,7 @@ impl Opener {
             .open_in_place(nonce(c), Aad::empty(), &mut buf[..at])
             .map_err(|_| OpenError::Authentication)?;
         // 认证通过之后才记下：伪造的单元不能把计数推走
-        match &mut self.order {
-            Order::Next(next) => *next = c.saturating_add(1),
-            Order::Window(w) => w.accept(c),
-        }
+        self.accept_counter(c);
         Ok(plain)
     }
 }
@@ -298,6 +340,7 @@ pub struct LaneKeys {
 
 /// 握手之后移交给各条通道的密钥；控制通道的在 [`Initiated`] / [`Responded`] 里（握手已经用掉了它的第一个计数）。
 pub struct Secured {
+    pub capabilities: u32,
     /// 对方的公钥
     pub peer: PublicKey,
     /// 安全码（两端一样，见 `airhand_proto::handshake::safety_code`）
@@ -314,9 +357,30 @@ pub struct Secured {
     pub files: FileKeys,
 }
 
+impl Secured {
+    fn negotiate(&mut self, capabilities: u32) {
+        self.capabilities = capabilities;
+        self.files.capabilities = capabilities;
+        let direct = capabilities & handshake::DIRECT_PLAINTEXT_MEDIA != 0;
+        for lane in &mut self.video {
+            lane.sealer.direct_plaintext = direct;
+            lane.opener.direct_plaintext = direct;
+        }
+    }
+}
+
+fn local_capabilities() -> u32 {
+    let mut flags = handshake::POINTER_DATAGRAM | handshake::DIRECT_PLAINTEXT_MEDIA;
+    if cfg!(all(windows, feature = "windows-image-pull")) {
+        flags |= handshake::CLIPBOARD_IMAGE_PULL;
+    }
+    flags
+}
+
 /// 剪贴板里的文件的密钥（见 `airhand_proto::files`）：每次取用一把，从每个方向一个的根按取用编号派生，计数从 0 开始、
 /// 必须一个接一个。取用编号由取的一方分配，一个会话里严格递增（给的一方检查）：同一把密钥不会加密两份内容
 pub struct FileKeys {
+    pub(crate) capabilities: u32,
     /// 本端发出去的（本端给的取用）
     send: [u8; 32],
     /// 对方发来的（本端取的）
@@ -339,6 +403,7 @@ impl FileKeys {
     pub fn sealer(&self, fetch: u32) -> Sealer {
         Sealer {
             key: Self::key(&self.send, fetch),
+            direct_plaintext: self.capabilities & handshake::DIRECT_PLAINTEXT_MEDIA != 0,
             counter: 0,
         }
     }
@@ -347,6 +412,7 @@ impl FileKeys {
     pub fn opener(&self, fetch: u32) -> Opener {
         Opener {
             key: Self::key(&self.recv, fetch),
+            direct_plaintext: self.capabilities & handshake::DIRECT_PLAINTEXT_MEDIA != 0,
             order: Order::Next(0),
         }
     }
@@ -355,7 +421,7 @@ impl FileKeys {
     #[cfg(test)]
     pub(crate) fn test_pair() -> (Self, Self) {
         let (x, y) = ([1u8; 32], [2u8; 32]);
-        (Self { send: x, recv: y }, Self { send: y, recv: x })
+        (Self { send: x, recv: y, capabilities: 0 }, Self { send: y, recv: x, capabilities: 0 })
     }
 }
 
@@ -426,6 +492,7 @@ impl KeyMaterial {
         let window = || Order::Window(ReplayWindow::default());
         (
             Secured {
+                capabilities: 0,
                 peer: self.peer,
                 safety: self.safety.clone(),
                 video: (0..airhand_proto::MAX_STREAMS)
@@ -435,6 +502,7 @@ impl KeyMaterial {
                 audio: self.keys(b"airhand audio", window()),
                 datagrams: self.keys(b"airhand control datagram", window()),
                 files: FileKeys {
+                    capabilities: 0,
                     send: self.raw(true, &label(SessionLane::File)),
                     recv: self.raw(false, &label(SessionLane::File)),
                 },
@@ -461,10 +529,12 @@ impl KeyMaterial {
         LaneKeys {
             sealer: Sealer {
                 key: self.key(true, label),
+                direct_plaintext: false,
                 counter: 0,
             },
             opener: Opener {
                 key: self.key(false, label),
+                direct_plaintext: false,
                 order,
             },
         }
@@ -483,10 +553,12 @@ pub(crate) fn test_lane(ordered: bool) -> (Sealer, Opener) {
     (
         Sealer {
             key: aead_key(&raw),
+            direct_plaintext: false,
             counter: 0,
         },
         Opener {
             key: aead_key(&raw),
+            direct_plaintext: false,
             order,
         },
     )
@@ -563,6 +635,7 @@ pub struct Initiator {
     /// 介绍（CBOR），`Noise_XX` 时放在第 3 条里
     intro: Vec<u8>,
     version: u16,
+    capabilities: u32,
 }
 
 /// 控制端：开始握手，返回第一条消息（[`HandshakeInit`] 的 CBOR，放进 `ClientMsg::Connect::init`）。
@@ -613,6 +686,7 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
             pake: pake.map(|(s, _)| s),
             intro,
             version: p.intro.version,
+            capabilities: p.intro.capabilities.unwrap_or_default() & local_capabilities(),
         },
         init,
     ))
@@ -632,6 +706,7 @@ impl Initiator {
             pake,
             intro,
             version,
+            capabilities,
         } = self;
         let mut buf = Vec::new();
         read_step(recv, &mut buf).await?;
@@ -680,7 +755,7 @@ impl Initiator {
         };
         anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
         let (
-            secured,
+            mut secured,
             LaneKeys {
                 mut opener,
                 mut sealer,
@@ -696,6 +771,7 @@ impl Initiator {
             }
             .into());
         }
+        secured.negotiate(capabilities & verdict.capabilities.unwrap_or_default());
         match verdict.refused {
             None => {}
             Some(Refusal::PairingRequired) => return Err(Problem::PairingRequired.into()),
@@ -898,7 +974,7 @@ where
             return Err(e.into());
         }
     };
-    let (secured, LaneKeys { opener, mut sealer }) = KeyMaterial::new(Role::Host, &mut hs)?.split();
+    let (mut secured, LaneKeys { opener, mut sealer }) = KeyMaterial::new(Role::Host, &mut hs)?.split();
 
     // 先校验版本，只有同一会话格式才可能被接纳。
     let compatible = intro.version == SESSION_VERSION;
@@ -930,9 +1006,12 @@ where
     // 终端会话：本机不提供就不让进来。配对照样记下了（配对码是对的），连桌面不用再输一次
     let refused =
         refused.or((intro.terminal && !p.gate.terminal()).then_some(Refusal::TerminalUnavailable));
+    let capabilities = intro.capabilities.unwrap_or_default() & local_capabilities();
+    secured.negotiate(capabilities);
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
+        capabilities: (capabilities != 0).then_some(capabilities),
     };
     reply.verdict = Some(sealer.seal(&framing::to_vec(&verdict))?);
     send_step(send, &reply).await?;
@@ -981,6 +1060,7 @@ pub fn controller_intro(
         view,
         privacy,
         terminal: false,
+        capabilities: Some(local_capabilities()),
     }
 }
 
@@ -1160,6 +1240,50 @@ mod tests {
         let (c, h) = run_with(&gate, &me, None, None, terminal()).await;
         assert!(c.is_ok());
         assert!(h.unwrap().intro.terminal);
+    }
+
+    #[tokio::test]
+    async fn handshake_intersects_features_and_defaults_missing_offer_to_legacy() {
+        let gate = TestGate::new(None);
+        let me = Identity::generate();
+        gate.known.lock().unwrap().insert(*me.public());
+        for offered in [None, Some(handshake::POINTER_DATAGRAM | (1 << 31)), Some(local_capabilities())] {
+            let intro = ControllerIntro { capabilities: offered, ..test_intro() };
+            let (c, h) = run_with(&gate, &me, Some(*gate.me.public()), None, intro).await;
+            let expected = offered.unwrap_or_default() & local_capabilities();
+            for keys in [c.unwrap().secured, h.unwrap().secured] {
+                assert_eq!(keys.capabilities, expected);
+                assert_eq!(keys.files.capabilities, expected);
+                assert_eq!(keys.video[0].sealer.direct_plaintext, expected & handshake::DIRECT_PLAINTEXT_MEDIA != 0);
+                assert!(!keys.bulk.opener.direct_plaintext);
+            }
+        }
+    }
+
+    #[test]
+    fn file_chunks_require_aead_on_relay_and_share_one_counter_sequence() {
+        for enabled in [false, true] {
+            let (mut tx, mut rx) = test_lane(true);
+            tx.direct_plaintext = enabled;
+            rx.direct_plaintext = enabled;
+            for (counter, direct) in [true, false, true].into_iter().enumerate() {
+                let payload = b"a file chunk large enough for either frame format";
+                let mut frame = framing::frame(payload);
+                tx.encode_file_frame(&mut frame, direct).unwrap();
+                let mut body = frame.split_off(PREFIX);
+                let mut duplicate = body.clone();
+                assert_eq!(counter_of(&body), Some(counter as u64));
+                if direct && enabled {
+                    assert_eq!(&body[..payload.len()], payload);
+                    assert!(rx.open_media(&mut body.clone(), false).is_err());
+                } else {
+                    assert_ne!(&body[..payload.len()], payload);
+                }
+                rx.open_media(&mut body, direct).unwrap();
+                assert_eq!(body, payload);
+                assert!(rx.open_media(&mut duplicate, direct).is_err());
+            }
+        }
     }
 
     #[tokio::test]

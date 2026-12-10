@@ -44,7 +44,7 @@
 //! 大流量的 UDP 常被限速，限速器超了就丢、不排队，只看每帧自己的到达时刻时码率降不下来，一直丢、一直等重传，
 //! 延迟翻倍（见 `crate::flow` 的"到达时刻"）。前一帧交出去的时刻是合并交出它的时刻（[`VideoCore::pop`] 的 `now`）。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,7 +62,7 @@ use tracing::debug;
 use crate::clock::now_us;
 use crate::lanes::{LaneStream, LaneStreams, Via};
 use crate::secure::{Opener, counter_of};
-use crate::wire::read_packet_watched;
+use crate::wire::read_packet_watched_with_hint;
 
 /// 画面等前面的帧最多等这么久，之后通过控制通道要一个关键帧。
 pub const VIDEO_WAIT: Duration = Duration::from_secs(1);
@@ -91,7 +91,7 @@ pub const STALL: Duration = Duration::from_millis(15);
 /// 重传也丢了、路上堵着时晚半个往返才恢复：比每丢一个包就恢复一次划算（恢复帧参考的是更早的帧，更大；
 /// 编码器不能控制长期参考帧时就是关键帧）
 pub fn loss_wait(rtt_ms: f64) -> Duration {
-    Duration::from_secs_f64(((rtt_ms * 1.5 + 30.0) / 1000.0).clamp(0.06, 0.8))
+    Duration::from_secs_f64(((rtt_ms * 1.5 + 15.0) / 1000.0).clamp(0.04, 0.8))
 }
 
 /// 报告了等不到之后，多久还没恢复就再报一次（数据报会丢）
@@ -285,11 +285,10 @@ impl VideoCore {
         us + now.saturating_duration_since(at).as_micros() as u64
     }
 
-    /// 交出第 `c` 帧时它的到达时刻（见模块说明的"到达时刻"）：它开始到达、前一帧交出去，两个里晚的那个
+    /// 交出第 `c` 帧时使用它真实的首次到达时刻 `h.arrived`，避免把前帧等重传的时间算作后续帧的排队时延
     fn hand_over(&mut self, h: &HeldVideo, now: Instant) -> u64 {
-        let arrived = h.arrived.max(self.handed);
         self.handed = self.clock_us(now);
-        arrived
+        h.arrived
     }
 
     /// 测试用：流上读到的一帧，没停过
@@ -314,7 +313,7 @@ impl VideoCore {
             }
             return Ok(());
         }
-        self.opener.open(&mut data)?;
+        self.opener.open_media(&mut data, direct)?;
         anyhow::ensure!(
             Kind::of(&data) == Some(Kind::Video),
             "unexpected packet on the video stream"
@@ -491,8 +490,12 @@ pub struct Merge {
     relay: Relay,
     /// 还开着的帧流
     frames: usize,
-    /// 读到一半的帧流（读任务的编号）和它们最后一次读到数据的时刻：读任务写，合并时看（见模块说明的"停住"）
-    partial: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// 无锁进度时间基准与在读帧流的原子进度槽位（避免每次 `read_buf` 争抢 HashMap 互斥锁）
+    partial_epoch: Instant,
+    partial_active: Vec<(u64, Arc<AtomicU64>)>,
+    partial_pool: Vec<Arc<AtomicU64>>,
+    /// 近期视频帧大小提示（减少大帧多次倍增扩容拷贝）
+    alloc_hint: usize,
     /// 帧流上最近读到数据的时刻（所有的帧流）：一条帧流停住的时候别的有没有在来（见 [`Ticks`]）
     ticks: Arc<Mutex<Ticks>>,
     readers: JoinSet<()>,
@@ -550,7 +553,10 @@ impl Merge {
             streams_open: true,
             relay: Relay::Waiting,
             frames: 0,
-            partial: Arc::default(),
+            partial_epoch: Instant::now(),
+            partial_active: Vec::new(),
+            partial_pool: Vec::new(),
+            alloc_hint: 64 * 1024,
             ticks: Arc::default(),
             readers: JoinSet::new(),
         }
@@ -606,10 +612,17 @@ impl Merge {
     fn read(&mut self, mut recv: RecvStream, source: Source) {
         let tx = self.tx.clone();
         let max = self.lane.max_frame_size();
-        // 帧流读到一半时记下最后一次读到数据的时刻：大的帧还在一点一点地到，不是丢了
+        let hint = self.alloc_hint;
+        // 帧流读到一半时以无锁原子槽位记录最后一次读到数据的时刻
         let progress = match source {
             Source::Frame { reader, .. } => {
-                Some((reader, self.partial.clone(), self.ticks.clone()))
+                let slot = self
+                    .partial_pool
+                    .pop()
+                    .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+                slot.store(0, Ordering::Relaxed);
+                self.partial_active.push((reader, slot.clone()));
+                Some((self.partial_epoch, slot, self.ticks.clone()))
             }
             _ => None,
         };
@@ -618,20 +631,23 @@ impl Merge {
                 let mut last = None;
                 let mut gap = Duration::ZERO;
                 let tick = |_| {
-                    let Some((id, partial, ticks)) = &progress else {
+                    let Some((epoch, slot, ticks)) = &progress else {
                         return;
                     };
                     let now = Instant::now();
-                    let mut ticks = ticks.lock().unwrap();
-                    if let Some(l) = last {
-                        gap = gap.max(ticks.blocked(l, now));
+                    {
+                        let mut ticks = ticks.lock().unwrap();
+                        if let Some(l) = last {
+                            gap = gap.max(ticks.blocked(l, now));
+                        }
+                        ticks.push(now);
                     }
-                    ticks.push(now);
                     last = Some(now);
                     // 直到合并任务收到这一帧才移除。否则刚读完的大帧在信箱里等待时会被误报丢失。
-                    partial.lock().unwrap().insert(*id, now);
+                    let ns = now.saturating_duration_since(*epoch).as_nanos() as u64 + 1;
+                    slot.store(ns, Ordering::Relaxed);
                 };
-                let packet = read_packet_watched(&mut recv, max, now_us, tick)
+                let packet = read_packet_watched_with_hint(&mut recv, max, hint, now_us, tick)
                     .await
                     .map_err(Into::into);
                 let end = progress.is_some() || !matches!(packet, Ok(Some(_)));
@@ -660,14 +676,26 @@ impl Merge {
         }: Event,
     ) -> Result<()> {
         if let Source::Frame { reader, .. } = source {
-            self.partial.lock().unwrap().remove(&reader);
+            if let Some(pos) = self.partial_active.iter().position(|(id, _)| *id == reader) {
+                let (_, slot) = self.partial_active.swap_remove(pos);
+                slot.store(0, Ordering::Relaxed);
+                if self.partial_pool.len() < 64 {
+                    self.partial_pool.push(slot);
+                }
+            }
             self.frames -= 1;
         }
         match packet {
-            Ok(Some((data, arrived))) => match &mut self.core {
-                Cores::Complete(c) => c.push(source.direct(), data, arrived)?,
-                Cores::Video(v) => v.receive(source.direct(), data, arrived, gap)?,
-            },
+            Ok(Some((data, arrived))) => {
+                if matches!(self.core, Cores::Video(_)) {
+                    let next_hint = data.len().next_power_of_two().clamp(64 * 1024, 512 * 1024);
+                    self.alloc_hint = (self.alloc_hint * 3 + next_hint) / 4;
+                }
+                match &mut self.core {
+                    Cores::Complete(c) => c.push(source.direct(), data, arrived)?,
+                    Cores::Video(v) => v.receive(source.direct(), data, arrived, gap)?,
+                }
+            }
             end if source == Source::Relay => {
                 end?;
                 self.relay = Relay::Ended;
@@ -698,7 +726,15 @@ impl Merge {
         loop {
             let now = Instant::now();
             if let Cores::Video(v) = &mut self.core {
-                v.progress = self.partial.lock().unwrap().values().min().copied();
+                let epoch = self.partial_epoch;
+                v.progress = self
+                    .partial_active
+                    .iter()
+                    .filter_map(|(_, slot)| {
+                        let ns = slot.load(Ordering::Relaxed);
+                        (ns > 0).then(|| epoch + Duration::from_nanos(ns - 1))
+                    })
+                    .min();
             }
             let out = match &mut self.core {
                 Cores::Complete(c) => c.pop()?.map(Video::Frame),
@@ -978,10 +1014,10 @@ mod tests {
         // 第 3 帧先到了，第 2 帧在等重传
         m.push(false, f[2].clone(), base + 20_000).unwrap();
         assert!(m.pop(t0 + ms(21)).is_none());
-        // 第 2 帧的重传到了：它自己 15 ms 开始到达（第 1 帧早就交出去了）；第 3 帧等到第 2 帧交出去（90 ms）才算到达
+        // 第 2 帧的重传到了：第 2 帧是 15 ms 到达，第 3 帧保留自己真实的首次到达时刻 20 ms（不把等第 2 帧的时间算成排队）
         m.push(false, f[1].clone(), base + 15_000).unwrap();
         assert_eq!(arrived(m.pop(t0 + ms(90))), base + 15_000);
-        assert_eq!(arrived(m.pop(t0 + ms(90))), base + 90_000);
+        assert_eq!(arrived(m.pop(t0 + ms(90))), base + 20_000);
         // 不用等的帧：就是它自己的
         m.push(false, f[3].clone(), base + 100_000).unwrap();
         assert_eq!(arrived(m.pop(t0 + ms(101))), base + 100_000);

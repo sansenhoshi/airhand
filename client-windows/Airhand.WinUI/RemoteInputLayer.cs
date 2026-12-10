@@ -16,6 +16,7 @@ internal sealed class RemoteInputLayer : UserControl
     private int appliedMode = -1, appliedWidth, appliedHeight;
     private long useOrder;
     private bool disposed;
+    internal nint CursorHandle { get; private set; }
 
     internal void SetPictureCursor(bool hide, CursorShapeData? shape, double scale)
     {
@@ -27,7 +28,7 @@ internal sealed class RemoteInputLayer : UserControl
             if (appliedMode == 1 && ProtectedCursor is not null) return;
             // A null ProtectedCursor is not an explicit transparent cursor.
             transparent ??= DesktopCursor.Create(new byte[4], 1, 1, 0, 0, 1);
-            Apply(transparent.Value);
+            Apply(transparent.Value, transparent.Handle);
             appliedMode = 1; appliedShape = null; appliedWidth = appliedHeight = 0;
             return;
         }
@@ -56,20 +57,21 @@ internal sealed class RemoteInputLayer : UserControl
                 if (oldestKey is not null && shapes.Remove(oldestKey, out var evicted)) Retire(evicted.Cursor);
             }
             var cursor = DesktopCursor.Create(shape.Rgba, shape.Width, shape.Height, shape.HotX, shape.HotY, scale);
-            Apply(cursor.Value);
+            Apply(cursor.Value, cursor.Handle);
             Retire(cached.Cursor);
             shapes[shape] = cached = (w, h, order, cursor);
         }
         else
         {
             shapes[shape] = cached = (cached.Width, cached.Height, order, cached.Cursor);
-            Apply(cached.Cursor.Value);
+            Apply(cached.Cursor.Value, cached.Cursor.Handle);
         }
         appliedMode = 2; appliedShape = shape; appliedWidth = w; appliedHeight = h;
     }
-    private void Apply(InputCursor cursor)
+    private void Apply(InputCursor cursor, nint handle = 0)
     {
         if (!ReferenceEquals(ProtectedCursor, cursor)) ProtectedCursor = cursor;
+        CursorHandle = handle;
     }
     private void Retire(DesktopCursor? cursor)
     {
@@ -140,6 +142,7 @@ internal sealed class DesktopCursor(InputCursor value, nint source) : IDisposabl
 {
     internal InputCursor Value { get; } = value;
     private nint handle = source;
+    internal nint Handle => handle;
     // IInputCursorStaticsInterop derives from IInspectable; its first method
     // follows the three IUnknown and three IInspectable vtable slots.
     private static readonly Guid FactoryId = new("ac6f5065-90c4-46ce-beb7-05e138e54117");

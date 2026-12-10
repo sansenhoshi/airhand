@@ -57,6 +57,10 @@ pub(crate) async fn write_sealed(send: &mut SendStream, sealed: Bytes) -> Result
     Ok(())
 }
 
+/// 大块通道按 24 KiB 分片并平滑节流写出，避免单次突发占满 BBR 窗口导致视频丢帧
+const BULK_CHUNK: usize = 24 * 1024;
+const BULK_PACE: Duration = Duration::from_millis(6);
+
 /// 把 `rx` 里排好队的帧（明文，已经带长度前缀）加密后依次写进本端的一条通道，`rx` 发完后正常结束这条流。
 /// `mirror`：控制通道在直连通着时每一帧也从直连发一份（中转上照样是完整的一份，见 [`Paths::mirror`]）
 pub async fn write_lane(
@@ -69,8 +73,20 @@ pub async fn write_lane(
         let sealed = seal(bytes, &mut sealer)?;
         if let Some(p) = &mirror {
             p.mirror(&sealed);
+            write_sealed(&mut send, sealed).await?;
+        } else if sealed.len() > BULK_CHUNK {
+            let mut offset = 0;
+            while offset < sealed.len() {
+                let end = (offset + BULK_CHUNK).min(sealed.len());
+                write_sealed(&mut send, sealed.slice(offset..end)).await?;
+                offset = end;
+                if offset < sealed.len() {
+                    tokio::time::sleep(BULK_PACE).await;
+                }
+            }
+        } else {
+            write_sealed(&mut send, sealed).await?;
         }
-        write_sealed(&mut send, sealed).await?;
     }
     send.finish()?;
     Ok(())

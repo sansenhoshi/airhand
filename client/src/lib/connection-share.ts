@@ -20,7 +20,11 @@ export function shareText(share: ConnectionShare): string {
 
 export function parseConnectionShare(text: string): ConnectionShare {
   if (text.length > MAX_SHARE_BYTES) throw new Error("invalidConnectionShare");
-  const value = text.trim().replace(/^\uFEFF/, "");
+  let value = text.trim().replace(/^\uFEFF/, "");
+  if (!value.startsWith("airhand://")) {
+    const embedded = value.match(/airhand:\/\/connect(?:\?[^\s"'<>]+)?/);
+    if (embedded) value = embedded[0];
+  }
   if (value.startsWith("airhand://")) {
     const url = new URL(value);
     if (url.hostname !== "connect" || (url.pathname !== "" && url.pathname !== "/") || url.username || url.password || url.port || url.hash

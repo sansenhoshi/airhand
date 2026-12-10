@@ -246,6 +246,7 @@ struct Desktop {
     sound: Option<AudioSubscription>,
     clip: ClipSync,
     clip_tick: Interval,
+    clip_notify: Option<Arc<tokio::sync::Notify>>,
     /// 剪贴板里的文件（见 `airhand_link::files`）。
     files: Option<airhand_link::files::Files>,
     permission_tick: Interval,
@@ -372,6 +373,7 @@ impl Desktop {
             sound: None,
             clip: ClipSync::new(),
             clip_tick: ticker(clipboard::POLL),
+            clip_notify: clipboard::changed(),
             files: senders.files,
             permission_tick: ticker(PERMISSION_CHECK),
             display_tick: ticker(DISPLAY_CHECK),
@@ -805,6 +807,15 @@ impl Platform for Desktop {
     async fn next_event(&mut self) -> Tick {
         tokio::select! {
             _ = self.clip_tick.tick() => Tick::Clipboard,
+            () = async {
+                match &self.clip_notify {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                Tick::Clipboard
+            }
             // 声音采集打不开 / 恢复了（只在控制端开着声音时）
             failure = audio_failure(&mut self.sound) => Tick::Audio(failure),
             _ = self.permission_tick.tick() => Tick::Permissions,
@@ -839,6 +850,9 @@ impl Platform for Desktop {
                 }
                 Some(Clip::Image(png)) => {
                     if let Some(f) = &self.files {
+                        if f.offer_image(png.clone()).is_some() {
+                            return Ok(());
+                        }
                         f.withdraw();
                     }
                     if let Err(e) = self.out.send(&HostMsg::ClipboardImage { png: png.to_vec() }) {

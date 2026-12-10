@@ -46,7 +46,11 @@
     <string name="connect_title">连接到设备</string>
     <string name="connect_hint">输入对方 Airhand 上显示的 6 位控制码</string>
     <string name="connect_paste">粘贴控制码</string>
-    <string name="connect_no_code_in_clipboard">剪贴板里没有控制码</string>
+    <string name="connect_no_code_in_clipboard">剪贴板里没有控制码或连接邀请</string>
+    <string name="connect_invalid_invite">无效的连接邀请链接</string>
+    <string name="connect_invite_filled">已填入控制码，点击连接即可开始</string>
+    <string name="connect_invite_filled_with_pairing">已填入控制码和配对码，点击连接即可开始</string>
+    <string name="connect_pairing_imported">已导入配对码</string>
     <string name="my_devices">我的设备</string>
     <string name="my_devices_empty">连接成功的设备会保存在这里，下次点一下就能连</string>
     <string name="device_waiting">对方不在线 · 上线后自动连接</string>
@@ -65,8 +69,8 @@
     <string name="share_cancelled">已取消，没有开始共享</string>
     <string name="share_your_code">本机控制码</string>
     <string name="share_ready">等待对方连接</string>
-    <string name="share_code_message">用 Airhand 连接我的手机，控制码：%1$s</string>
-    <string name="share_codes_message">用 Airhand 连接我的手机，控制码：%1$s，配对码（只在第一次连接时要）：%2$s</string>
+    <string name="share_code_message">用 Airhand 连接我的手机，控制码：%1$s\n复制 %2$s 打开 Airhand 开始连接</string>
+    <string name="share_codes_message">用 Airhand 连接我的手机，控制码：%1$s，配对码（只在第一次连接时要）：%2$s\n复制 %3$s 打开 Airhand 开始连接</string>
     <string name="share_pairing">配对码</string>
     <string name="share_pairing_desc">第一次连接本机的设备还要输入这个配对码，配对之后只用控制码就能连</string>
     <string name="share_pairing_locked">有人多次输错配对码，配对已暂停。换一个配对码就恢复</string>

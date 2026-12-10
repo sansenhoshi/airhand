@@ -28,6 +28,7 @@ internal sealed partial class VideoWindow
         !failedDisplay.HasValue && !displays.Pending.HasValue && !videoSurfaces.HasCandidate && sessionOverlay.Visibility != Visibility.Visible;
     internal void NoteConnectionLost()
     {
+        SyncInputCoreBinding(false);
         StopVideoProgress();
         StopCursorPolicyTrace();
         if (connectedAt != 0) disconnectedAt ??= VideoMilliseconds;
@@ -54,7 +55,7 @@ internal sealed partial class VideoWindow
     private void FailDisplaySwitch(int index, string reason)
     {
         failedDisplay = index; displayFailureReason = reason;
-        displays.Cancel(); displayFrameFence = true; allowInput = false; videoReady = false;
+        displays.Cancel(); displayFrameFence = true; SyncCorePresenters(); allowInput = false; videoReady = false;
         ReleaseInput(); RefreshDisplayChrome(); RefreshStreamOverlay();
     }
     private string StreamWaitReason()
@@ -75,10 +76,11 @@ internal sealed partial class VideoWindow
     {
         if (!remote || closed || retryDisplay is null || returnDisplay is null) return;
         if (SessionId == 0 || sessionOverlay.Visibility == Visibility.Visible)
-        { streamOverlay.Visibility = Visibility.Collapsed; return; }
+        { streamOverlay.Visibility = Visibility.Collapsed; HideNativeViewport(); return; }
         string wait = StreamWaitReason();
         if (streamMessage.Text != wait) streamMessage.Text = wait;
         streamOverlay.Visibility = wait.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        UpdateNativeViewport();
         bool failed = failedDisplay.HasValue;
         retryDisplay.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
         retryDisplay.IsEnabled = failedDisplay is int target && displays.Position(target) > 0;

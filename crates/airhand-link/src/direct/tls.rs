@@ -36,12 +36,17 @@ pub(crate) fn transport() -> TransportConfig {
     t.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     t.send_window(64 * 1024 * 1024);
     t.datagram_send_buffer_size(crate::net::DATAGRAM_SEND_BUFFER);
+    let mut ack = quinn::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(4)))
+        .reordering_threshold(VarInt::from_u32(2));
+    t.ack_frequency_config(Some(ack));
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// 证书的 SHA-256 指纹

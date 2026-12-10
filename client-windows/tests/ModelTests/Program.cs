@@ -57,7 +57,23 @@ foreach (string invalid in new[] { "012345", "12345", "airhand://connect?code=12
     bool rejected = false; try { ConnectionShare.Parse(invalid); } catch { rejected = true; } Check(rejected, "unsafe invitation accepted");
 }
 var saved = System.Text.Json.JsonSerializer.SerializeToElement(new { quality = new { fps = 24, bitrateKbps = 1200, maxShort = 720, adaptive = false, codec = "hevc" } });
+var pairedRows = System.Text.Json.JsonSerializer.SerializeToElement(new[] {
+    new { code = "123456", hostKey = "k1", quality = saved.GetProperty("quality") },
+    new { code = "654321", hostKey = "k2", quality = saved.GetProperty("quality") }
+});
+var degradedRows = System.Text.Json.JsonSerializer.SerializeToElement(new[] { new { code = "123456", hostKey = "" } });
+var mergedRows = DeviceMetadata.MergeDevices(pairedRows, degradedRows);
+Check(mergedRows.GetArrayLength() == 2 && ConnectionQuality.FromSavedDevice(mergedRows[0])?.BitrateKbps == 1200 &&
+    mergedRows[1].GetProperty("hostKey").GetString() == "k2", "partial list lost device quality or a missing device");
+var emptyRows = System.Text.Json.JsonSerializer.SerializeToElement(Array.Empty<object>());
+Check(DeviceMetadata.MergeDevices(mergedRows, emptyRows, "123456")[0].GetProperty("code").GetString() == "654321",
+    "confirmed forget removed a different device");
 var quality = ConnectionQuality.FromSavedDevice(saved)!;
+var fallbackQuality = ConnectionQuality.Presets[1];
+foreach (var edit in new[] { ConnectionQuality.Presets[2], quality with { Fps = 48 } })
+    Check(ConnectionQuality.ResolveDraft(quality, fallbackQuality, edit, true) == (edit, false), "explicit draft edit lost to history");
+Check(ConnectionQuality.ResolveDraft(quality, fallbackQuality, fallbackQuality, false) == (quality, true), "saved codec or quality lost");
+Check(ConnectionQuality.ResolveDraft(null, fallbackQuality, quality, false) == (fallbackQuality, false), "unknown code inherited previous quality");
 Check(quality.Fps == 24 && quality.BitrateKbps == 1200, "saved device FPS/bitrate changed without a user choice");
 Check(quality.MaxShort == 720 && !quality.Adaptive, "saved resolution/adaptive preference changed");
 Check(quality.Codec == "h265", "legacy HEVC spelling was not normalized to the existing H.265 protocol value");
@@ -66,7 +82,8 @@ Check(ConnectionQuality.Presets[1].Fps == 30 && ConnectionQuality.Presets[1].Bit
 Check(ConnectionQuality.FromBitrateSlider(0) == 500 && ConnectionQuality.FromBitrateSlider(100) == 100000, "session custom bitrate endpoints drifted");
 foreach (int kbps in new[] { 500, 1200, 4000, 8000, 16000, 30000, 100000 })
     Check(Math.Abs(ConnectionQuality.FromBitrateSlider(ConnectionQuality.ToBitrateSlider(kbps)) - kbps) <= 100, "custom bitrate unit/log mapping drifted");
-Check(ConnectionQuality.MatchPreset(ConnectionQuality.Presets[1] with { Adaptive = false, Codec = "hevc" }) == 1, "preset matching must preserve existing adaptive/codec semantics");
+Check(ConnectionQuality.MatchPreset(ConnectionQuality.Presets[1] with { Codec = "hevc" }) == 1, "preset matching must ignore the codec preference");
+Check(ConnectionQuality.MatchPreset(ConnectionQuality.Presets[1] with { Adaptive = false }) == -1, "fixed-bitrate settings must not masquerade as an adaptive preset");
 Check((ConnectionQuality.Presets[1] with { Name = "other" }).SameSettings(ConnectionQuality.Presets[1]), "display names must not trigger a settings command");
 Check(!(ConnectionQuality.Presets[1] with { Fps = 144 }).IsValid, "unsupported 144fps was accepted");
 Check(!(ConnectionQuality.Presets[1] with { BitrateKbps = 500000 }).IsValid, "unsupported 500Mbps was accepted");
@@ -101,8 +118,8 @@ monitors.Reset(); Check(monitors.Displays.Length == 0 && monitors.Current is nul
 var media = new SessionTelemetry(); Check(media.Direct is null && media.Link == "协商中" && media.LossImpactPercent is null && media.LossSummary == "—", "relay/loss state was invented before telemetry");
 media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { fps = 10, kbps = 530, rttMs = 15, stallPct = 2.4, width = 1920, height = 1080, direct = false }));
 Check(media.Link == "中转" && media.Statistics.Contains("530 kbps") && media.Resolution == "1920 × 1080" && media.LossSummary == "2.4%", "actual relayed media statistics or packet-loss impact were hidden or mis-scaled");
-media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { fps = 60, kbps = 8000, rttMs = (double?)null, stallPct = 0d, width = 2560, height = 1440, direct = true }));
-Check(media.Link == "直连" && media.Statistics.Contains("8.0 Mbps") && media.Statistics.EndsWith("—") && media.LossSummary == "0%", "direct path transition/unknown RTT/zero packet-loss impact was misrepresented");
+media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { fps = 60, kbps = 8000, videoKbps = 6000, rttMs = (double?)null, stallPct = 0d, width = 2560, height = 1440, direct = true }));
+Check(media.Link == "直连" && media.Statistics.Contains("接收总 8.0 Mbps") && media.Statistics.Contains("视频 6.0 Mbps") && media.Statistics.EndsWith("—") && media.LossSummary == "0%", "direct path transition/unknown RTT/zero packet-loss impact was misrepresented, or video/total bitrate were not distinguished");
 media.ReadEncoder(System.Text.Json.JsonSerializer.SerializeToElement(new { codec = "h265", hardware = true, name = "actual-encoder" }));
 Check(media.Encoder == "H.265 · 硬件编码" && media.EncoderName == "actual-encoder", "requested codec replaced the actual encoder metadata");
 Check(SessionTelemetry.FormatDeviceSummary("办公室电脑", "DESKTOP-WORK") == "办公室电脑（DESKTOP-WORK）" &&
@@ -112,7 +129,7 @@ string hoverSummary = media.FormatHoverSummary("办公室电脑", "DESKTOP-WORK"
 Check(hoverSummary.Contains("设备：办公室电脑（DESKTOP-WORK）") &&
       hoverSummary.Contains("连接码：123 456") &&
       hoverSummary.Contains("连接方式：直连") &&
-      hoverSummary.Contains("性能：60 fps · 8.0 Mbps · —") &&
+      hoverSummary.Split('\n').Contains("性能：60 FPS · 8Mbps · —ms") &&
       hoverSummary.Contains("编码方式：H.265 · 硬件编码") &&
       hoverSummary.Contains("丢包影响：0%"),
       "metrics hover summary omitted one of the six required session fields");
@@ -445,6 +462,66 @@ metadata.ReplaceDevices(JsonSerializer.SerializeToElement(new[] { new { code = "
 Check(metadata.Status("123456").State == "unknown" && metadata.Snapshot("123456") is null, "reassigned code reused another paired device's presence or image");
 Check(!metadata.ApplyStatus(JsonSerializer.SerializeToElement(new { code = 999999, state = "online", preview = true })), "unwatched devices changed the metadata list");
 metadata.SetConnected(false); Check(metadata.Status("123456").State == "unknown", "disconnect retained online certainty");
+{
+    var snapshotMetadata = new DeviceMetadata();
+    var authoritative = JsonSerializer.SerializeToElement(new[] { new { code = "123456", hostKey = new string('a', 64) }, new { code = "234567", hostKey = new string('c', 64) } });
+    snapshotMetadata.ReplaceDevices(authoritative); snapshotMetadata.SetConnected(true);
+    snapshotMetadata.ApplyStatus(JsonSerializer.SerializeToElement(new { code = 123456, state = "online", preview = true }));
+    snapshotMetadata.ApplyPreview("123456", JsonSerializer.SerializeToElement(new { width = 1, height = 1, capturedMs = 1000, png = tinyPng }));
+    var kept = snapshotMetadata.Snapshot("123456");
+    snapshotMetadata.ReplaceDevices(JsonSerializer.SerializeToElement(Array.Empty<object>()));
+    Check(snapshotMetadata.SnapshotIdentity("123456") == new string('a', 64) && ReferenceEquals(snapshotMetadata.Snapshot("123456"), kept) && snapshotMetadata.IsStale("123456") && snapshotMetadata.IsStale("234567"),
+        "an empty degraded device list deleted identities or snapshots instead of marking them stale");
+    snapshotMetadata.ReplaceDevices(JsonSerializer.SerializeToElement(new[] { new { code = "123456", hostKey = (string?)null }, new { code = "234567", hostKey = (string?)null } }));
+    Check(snapshotMetadata.SnapshotIdentity("123456") == new string('a', 64) && ReferenceEquals(snapshotMetadata.Snapshot("123456"), kept),
+        "a missing hostKey in one entry erased a known identity or image");
+    snapshotMetadata.ReplaceDevices(JsonSerializer.SerializeToElement(new[] { new { code = "123456", hostKey = new string('b', 64) }, new { code = "234567", hostKey = new string('c', 64) } }));
+    Check(snapshotMetadata.Snapshot("123456") is null && snapshotMetadata.SnapshotIdentity("123456") == new string('b', 64),
+        "a genuinely replaced identity kept the previous device's image");
+}
+{
+    string root = Path.Combine(Path.GetTempPath(), "airhand-snap-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var reports = new List<string>();
+        var cache = new DeviceSnapshotCache(reports.Add, root);
+        string identity = new string('a', 64), other = new string('b', 64);
+        string key = DeviceSnapshotCache.KeyForIdentity(identity);
+        Check(key == DeviceSnapshotCache.KeyForIdentity(identity.ToUpperInvariant()) && key != DeviceSnapshotCache.KeyForIdentity(other) &&
+            key.Length == 64 && !key.Contains(identity, StringComparison.OrdinalIgnoreCase),
+            "snapshot cache key is not a stable, code-free identity hash");
+        Check(await cache.ReadAsync(identity) is null, "missing snapshot reading returned something");
+        var snapshot = new DeviceSnapshot(Convert.FromBase64String(tinyPng), 1, 1, 1000);
+        Check(snapshot.IsValid(), "snapshot fixture must be valid");
+        cache.Save(identity, snapshot); await cache.Pending;
+        Check(File.Exists(Path.Combine(root, key + ".json")), "snapshot file is not named by the identity hash alone");
+        var restored = await cache.ReadAsync(identity);
+        Check(restored is { Width: 1, Height: 1, CapturedMs: 1000 } && restored.Png.SequenceEqual(snapshot.Png), "snapshot did not round trip through disk");
+        cache.Save(identity, snapshot with { Width = 0 }); await cache.Pending;
+        Check((await cache.ReadAsync(identity))?.CapturedMs == 1000, "an invalid snapshot overwrote a valid cache entry");
+        File.WriteAllBytes(Path.Combine(root, DeviceSnapshotCache.KeyForIdentity(other) + ".json"), new byte[400000]);
+        Check(await cache.ReadAsync(other) is null, "oversized snapshot file was loaded");
+        File.WriteAllText(Path.Combine(root, DeviceSnapshotCache.KeyForIdentity(other) + ".json"), "{not json");
+        Check(await cache.ReadAsync(other) is null && reports.Count > 0, "malformed snapshot JSON was accepted or not reported");
+        cache.Save(other, snapshot); await cache.Pending;
+        cache.Forget(identity); await cache.Pending;
+        Check(!File.Exists(Path.Combine(root, key + ".json")) && (await cache.ReadAsync(other))?.CapturedMs == 1000, "forget removed the wrong snapshot");
+        string code = "123456", codeB = "234567", identityC = new string('e', 64);
+        File.WriteAllText(Path.Combine(root, DeviceSnapshotCache.LegacyKeyFor(code, identity) + ".json"), JsonSerializer.Serialize(snapshot));
+        Directory.CreateDirectory(Path.Combine(root, new string('d', 64)));
+        File.WriteAllText(Path.Combine(root, new string('d', 64), DeviceSnapshotCache.LegacyKeyFor(codeB, identityC) + ".json"), JsonSerializer.Serialize(snapshot with { CapturedMs = 2000 }));
+        cache.Migrate(new[] { (code, identity), (codeB, identityC) }); await cache.Pending;
+        Check((await cache.ReadAsync(identity))?.CapturedMs == 1000 && (await cache.ReadAsync(identityC))?.CapturedMs == 2000,
+            "legacy flat or per-profile snapshot files were not migrated to the identity key");
+        Check(!File.Exists(Path.Combine(root, DeviceSnapshotCache.LegacyKeyFor(code, identity) + ".json")), "a migrated legacy file was left behind");
+        File.WriteAllText(Path.Combine(root, DeviceSnapshotCache.LegacyKeyFor(codeB, identityC) + ".json"), JsonSerializer.Serialize(snapshot with { CapturedMs = 2000 }));
+        cache.Save(identityC, snapshot); await cache.Pending;
+        cache.Migrate(new[] { (codeB, identityC) }); await cache.Pending;
+        Check((await cache.ReadAsync(identityC))?.CapturedMs == 1000, "migration overwrote an existing identity-keyed snapshot");
+    }
+    finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+}
 var paired = JsonSerializer.SerializeToElement(new { pairingsAvailable = true, pairedControllers = new[] { new { key = new string('a', 64), name = "同名控制端", since = 100L }, new { key = new string('b', 64), name = "同名控制端", since = 200L } } });
 var pairings = PairedController.Read(paired);
 Check(pairings.Length == 2 && pairings[0].Since == 200 && pairings[0].ShortKey != pairings[1].ShortKey, "paired controllers lost reverse order or duplicate-name identity distinction");
@@ -460,6 +537,23 @@ cursorPacket[24] = 255;
 var firstShape = cursorState.Shape; byte[] cachedCursor = new byte[24]; cachedCursor[0] = 2; cachedCursor[1] = 5; cachedCursor[2] = 3; cachedCursor[3] = 24;
 Check(cursorState.Read(cachedCursor) && ReferenceEquals(firstShape, cursorState.Shape), "cached cursor slot was copied/lost instead of reused");
 cachedCursor[1] = 0; Check(cursorState.Read(cachedCursor) && !cursorState.Visible, "hidden remote cursor did not update automatic mode authority");
+{
+    var policy = new SessionInputPolicy();
+    policy.UpdateAutomaticRelative(false, buttonsHeld: true);
+    Check(policy.CanSendAbsolute(policy.AutomaticRelative), "a software cursor must allow absolute drag");
+    policy.UpdateAutomaticRelative(true, buttonsHeld: true);
+    policy.OnRemoteCursorChanged(false, policy.AutomaticRelative, foregroundAndActive: true);
+    Check(policy.AutomaticRelative && !policy.RelativeClickRequired, "a held game camera button must switch to relative immediately");
+    Check(!policy.CanSendAbsolute(policy.AutomaticRelative), "game capture must suppress absolute moves during the handoff");
+    policy.UpdateAutomaticRelative(false, buttonsHeld: true);
+    Check(policy.AutomaticRelative, "a visible cursor must not interrupt a held relative drag");
+    policy.UpdateAutomaticRelative(false, buttonsHeld: false);
+    Check(policy.CanSendAbsolute(policy.AutomaticRelative), "releasing the last button must restore desktop pointing");
+    policy.OnLocalEscapeRelease(true);
+    policy.UpdateAutomaticRelative(true, buttonsHeld: false);
+    policy.OnRemoteCursorChanged(false, true, foregroundAndActive: true);
+    Check(policy.RelativeClickRequired && policy.HoverSuppressed, "visibility changes must not undo an explicit release");
+}
 cachedCursor[1] = 9; Check(cursorState.Read(cachedCursor) && cursorState.InFrame, "in-frame cursor was not distinguished from a local overlay");
 Check(cursorState.ShowLocalPointer(false, true) && !cursorState.ShowLocalPointer(false, false), "embedded cursor must respect the local cursor preference");
 Check(!cursorState.ShowLocalPointer(true, true), "relative mode must not draw a local cursor");

@@ -14,6 +14,23 @@ internal sealed partial class VideoWindow
         RemoteAction += actions.Add;
         try
         {
+            var quality = BuildQualityMenu((_, label, _, enabled) => new MenuFlyoutSubItem { Text = label, IsEnabled = enabled });
+            CheckQualityMenuGroups(quality, Check);
+            var displayed = videoSurfaces.Displayed;
+            ShowRetryStatus("正在重连…", stop: true);
+            ((FrameworkElement)Content).UpdateLayout();
+            var shade = (Border)sessionOverlay.Children[0];
+            Check(sessionOverlay.Visibility == Visibility.Visible &&
+                shade.Background is Microsoft.UI.Xaml.Media.SolidColorBrush { Color: { A: 128, R: 0, G: 0, B: 0 } } &&
+                Math.Abs(shade.ActualWidth - viewportScroll.ActualWidth) < 1 &&
+                Math.Abs(shade.ActualHeight - viewportScroll.ActualHeight) < 1 && viewportScroll.ActualHeight > 0,
+                "reconnect shade dims the full video viewport");
+            Check(sessionOverlay.Children[1] is Border { Opacity: 1 } && stopRetryButton.Visibility == Visibility.Visible &&
+                ReferenceEquals(videoSurfaces.Displayed, displayed) && displayed.Panel.Opacity == 1 && !StreamOperable,
+                "the reconnect card stays fully visible above the retained video surface and remote input stays paused");
+            SetConnected(1, 1, remoteName.Text);
+            Check(sessionOverlay.Visibility == Visibility.Collapsed, "a successful reconnect clears the shade with the session card");
+            await File.WriteAllTextAsync(Path.ChangeExtension(evidence, ".session-ui.json"), JsonSerializer.Serialize(checks));
             var toolbar = sessionToolbar ?? throw new InvalidOperationException("Session toolbar missing");
             var metrics = sessionMetrics ?? throw new InvalidOperationException("Session metrics missing");
             Check(AppWindow.TitleBar.PreferredHeightOption == Microsoft.UI.Windowing.TitleBarHeightOption.Standard && Math.Abs(toolbar.ActualHeight - SessionChromeLayout.TitleHeight) < 1,
@@ -30,18 +47,21 @@ internal sealed partial class VideoWindow
             Check(metricFields.Children.OfType<TextBlock>().All(field => Microsoft.UI.Xaml.Documents.Typography.GetNumeralAlignment(field) == FontNumeralAlignment.Tabular), "all three performance fields use tabular digits");
             string initialName = remoteName.Text;
             SetDeviceDisplayName(initialName, "DESIGN-WS01");
-            MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, rttMs = 12, stallPct = 1.5, width = 1920, height = 1080, direct = true }));
+            MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, videoRxKbps = 7800, audioKbps = 200, statsWindowMs = 1000, rttMs = 12, stallPct = 1.5, width = 1920, height = 1080, direct = true }));
             Check(ToolTipService.GetToolTip(sessionMetrics) is ToolTip &&
                 tipDeviceValue.Text == $"{initialName}（DESIGN-WS01）" &&
                 tipCodeValue.Text == "123 456" &&
                 tipLinkValue.Text == "直连" &&
-                tipPerfValue.Text.Contains("60 fps", StringComparison.Ordinal) &&
+                tipPerfValue.Text == "60 FPS · 8Mbps · 12ms" &&
                 tipEncoderValue.Text == "H.264 · 硬件编码" &&
                 tipLossValue.Text == "1.5%",
                 "hovering the right-side metrics exposes device/alias, code, link route, performance, encoder and packet-loss impact");
             var aliasedDetails = BuildConnectionDetailsContent().Children.OfType<TextBlock>().Select(t => t.Text).ToArray();
             Check(aliasedDetails.Contains("原设备名：DESIGN-WS01") && aliasedDetails.Contains("丢包影响：1.5%"),
                 "connection details also expose reported hostname and packet-loss impact");
+            Check(aliasedDetails.Any(t => t.StartsWith("性能：", StringComparison.Ordinal) &&
+                t.Contains("视频", StringComparison.Ordinal) && t.Contains("音频", StringComparison.Ordinal) && t.Contains("1000 ms 窗口", StringComparison.Ordinal)),
+                "connection details retain the video and audio rates and the measurement window");
             SetDeviceDisplayName(initialName, initialName);
             bool originalOverlay = showCursorInFrame;
             int beforeOverlayActions = actions.Count, overlayChanges = 0;

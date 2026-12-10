@@ -21,6 +21,17 @@ use tracing::{debug, info, warn};
 /// 轮询间隔（被控端与控制端相同）
 pub const POLL: Duration = airhand_link::controller::CLIPBOARD_POLL;
 
+pub fn changed() -> Option<Arc<tokio::sync::Notify>> {
+    #[cfg(windows)]
+    {
+        Some(windows_watch::notify())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn sequence() -> u32 {
     #[cfg(windows)]
     {
@@ -77,10 +88,34 @@ fn hash(s: &str) -> u64 {
     h.finish() | 1
 }
 
+fn hash_rgba(width: usize, height: usize, rgba: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "rgba".hash(&mut h);
+    width.hash(&mut h);
+    height.hash(&mut h);
+    rgba.len().hash(&mut h);
+    if rgba.len() <= 256 * 1024 {
+        rgba.hash(&mut h);
+    } else {
+        rgba[..1024].hash(&mut h);
+        rgba[rgba.len() - 1024..].hash(&mut h);
+        let step = (rgba.len() / 2048).max(16);
+        let mut off = 1024usize;
+        while off + 16 <= rgba.len() - 1024 {
+            rgba[off..off + 16].hash(&mut h);
+            off += step;
+        }
+    }
+    h.finish() | 1
+}
+
 fn hash_clip(c: &Clip) -> u64 {
     match c {
         Clip::Text(t) => hash(t),
         Clip::Image(png) => {
+            if let Some(img) = decode_image(png) {
+                return hash_rgba(img.width, img.height, &img.bytes);
+            }
             let mut h = std::collections::hash_map::DefaultHasher::new();
             "png".hash(&mut h);
             png.hash(&mut h);
@@ -155,7 +190,7 @@ fn encode_image(data: arboard::ImageData<'_>) -> Option<bytes::Bytes> {
     (png.len() <= MAX_CLIPBOARD_IMAGE).then(|| png.into())
 }
 
-fn decode_image(png: &[u8]) -> Option<arboard::ImageData<'static>> {
+pub(crate) fn decode_image(png: &[u8]) -> Option<arboard::ImageData<'static>> {
     if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE {
         return None;
     }
@@ -187,6 +222,9 @@ fn read_image() -> Result<Option<Clip>, arboard::Error> {
         let report =
             windows_image::read().map_err(|description| arboard::Error::Unknown { description })?;
         if let Some(image) = report.image {
+            if let Some(png) = image.png {
+                return Ok(Some(Clip::Image(png)));
+            }
             let png = encode_image(arboard::ImageData {
                 width: image.width as usize,
                 height: image.height as usize,
@@ -288,10 +326,15 @@ pub(crate) fn write_local_clip(clip: &Clip) -> Option<u64> {
         Clip::Text(text) => write_text(text).then(|| hash(text)),
         Clip::Image(png) => {
             let image = decode_image(png)?;
-            let canonical = encode_image(image.clone())?;
+            let h = hash_rgba(image.width, image.height, &image.bytes);
             for _ in 0..3 {
-                if with_clipboard(|c| c.set_image(image.clone())).is_ok() {
-                    return Some(hash_clip(&Clip::Image(canonical)));
+                let borrowed = arboard::ImageData {
+                    width: image.width,
+                    height: image.height,
+                    bytes: std::borrow::Cow::Borrowed(image.bytes.as_ref()),
+                };
+                if with_clipboard(|c| c.set_image(borrowed)).is_ok() {
+                    return Some(h);
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -626,6 +669,10 @@ mod windows_watch;
 
 /// 控制端会话用它同步本机剪贴板（见 `airhand_link::controller::Frontend::Desktop`）
 impl airhand_link::controller::ClipboardSync for ClipSync {
+    fn changed(&self) -> Option<Arc<tokio::sync::Notify>> {
+        changed()
+    }
+
     fn poll(&mut self) -> Option<Clip> {
         ClipSync::poll(self)
     }

@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use airhand_proto::SessionLane;
+use airhand_proto::{SessionHeader, SessionLane};
 use airhand_proto::datagram;
 use airhand_proto::media::VideoHeader;
 use anyhow::{Context, Result};
@@ -21,7 +21,6 @@ use tracing::debug;
 
 use super::queue::LaneReceiver;
 use crate::audio::Bundler;
-use crate::lanes::open_lane;
 use crate::paths::{Paths, send_datagram};
 use crate::secure::Sealer;
 use crate::tasks::try_join_all;
@@ -60,9 +59,15 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
             async move { write_frames(&video, rx, sealer, to).await }
         })
         .collect();
+    let mut bulk_task = crate::tasks::OwnedTask(tokio::spawn(write_lane(
+        bulk,
+        bulk_rx,
+        bulk_sealer,
+        None,
+    )));
     tokio::try_join!(
         write_lane(control, ctl_rx, ctl_sealer, Some(paths.clone())),
-        write_lane(bulk, bulk_rx, bulk_sealer, None),
+        async { (&mut bulk_task.0).await.context("bulk writer panicked")? },
         try_join_all(video),
         write_audio(paths, session_id, audio_rx, audio_sealer)
     )?;
@@ -153,21 +158,27 @@ async fn write_frames(
             .and_then(VideoHeader::decode_any)
             .context("not a video packet")?;
         let seq = h.seq;
-        let sealed = seal(frame, &mut sealer)?;
+        let mut relay_frame = None;
+        let frame_priority = lane.priority().saturating_sub((seq & 0xFFFF) as i32);
         if let Some(conn) = paths.media() {
-            // 开流、写这一帧加起来最多等这么久：直连卡住了就改从中转发，不先在开流上等好几秒
+            // 开流、写会话头与这一帧合并一次提交，最多等这么久：直连卡住了就改从中转发
             let deadline = Instant::now() + DIRECT_WRITE_TIMEOUT;
-            let written = async {
-                let mut s = tokio::time::timeout_at(deadline, open_lane(&conn, session_id, lane))
-                    .await
-                    .context("timed out opening a frame stream on the direct path")??;
-                write_frame(&mut s, sealed.clone(), deadline)
-                    .await
-                    .context("the direct path stalled")?;
-                anyhow::Ok(s)
+            let counter = sealer.direct_counter()?;
+            let payload = if counter.is_some() {
+                frame.slice(4..)
+            } else {
+                let sealed = seal(frame.clone(), &mut sealer)?;
+                relay_frame = Some(sealed.clone());
+                sealed
             };
-            match written.await {
+            match open_and_write_frame(&conn, session_id, lane, frame_priority, payload, counter, deadline)
+                .await
+                .context("the direct path stalled")
+            {
                 Ok(s) => {
+                    if counter.is_some() {
+                        sealer.advance_counter()?;
+                    }
                     streams.add(seq, s);
                     continue;
                 }
@@ -177,9 +188,13 @@ async fn write_frames(
                 }
             }
         }
-        let mut s = open_lane(paths.relay(), session_id, lane).await?;
-        match write_frame(&mut s, sealed, Instant::now() + WRITE_TIMEOUT).await {
-            Ok(()) => streams.add(seq, s),
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let sealed = match relay_frame {
+            Some(sealed) => sealed,
+            None => seal(frame, &mut sealer)?,
+        };
+        match open_and_write_frame(paths.relay(), session_id, lane, frame_priority, sealed, None, deadline).await {
+            Ok(s) => streams.add(seq, s),
             Err(e) if paths.relay().close_reason().is_some() => return Err(e),
             Err(e) => debug!(stream, seq, "a video frame couldn't be written: {e:#}"),
         }
@@ -187,19 +202,38 @@ async fn write_frames(
     Ok(())
 }
 
-/// 往一条帧流写完这一帧、结束这条流，最多等到 `deadline`。写不完就 reset：没发出去的丢掉、不再重传。
-/// 只是丢掉流句柄的话 quinn 会正常结束它：已经排进去的半帧照样在（卡住了的）路上发完，对方读到半截就结束了，
-/// 白占一份带宽
-async fn write_frame(s: &mut SendStream, sealed: Bytes, deadline: Instant) -> Result<()> {
-    let written = match tokio::time::timeout_at(deadline, s.write_chunk(sealed)).await {
+/// 打开单向帧流，将 9B `SessionHeader` 与加密帧体合并为一次 `write_all_chunks` 提交并结束流
+async fn open_and_write_frame(
+    conn: &quinn::Connection,
+    session_id: u64,
+    lane: SessionLane,
+    priority: i32,
+    payload: Bytes,
+    direct_counter: Option<u64>,
+    deadline: Instant,
+) -> Result<SendStream> {
+    let mut s = tokio::time::timeout_at(deadline, conn.open_uni())
+        .await
+        .context("timed out opening a frame stream")??;
+    let _ = s.set_priority(priority);
+    let mut header = SessionHeader::new(session_id, lane).encode().to_vec();
+    let mut trailer = Bytes::new();
+    if let Some(counter) = direct_counter {
+        let len = u32::try_from(payload.len() + size_of::<u64>())?;
+        header.extend_from_slice(&len.to_le_bytes());
+        trailer = Bytes::copy_from_slice(&counter.to_le_bytes());
+    }
+    let mut chunks = [Bytes::from(header), payload, trailer];
+    let written = match tokio::time::timeout_at(deadline, s.write_all_chunks(&mut chunks)).await {
         Ok(r) => r.map_err(anyhow::Error::from),
         Err(_) => Err(anyhow::anyhow!("timed out writing a video frame")),
     }
     .and_then(|()| s.finish().map_err(Into::into));
-    if written.is_err() {
+    if let Err(e) = written {
         let _ = s.reset(0u32.into());
+        return Err(e);
     }
-    written
+    Ok(s)
 }
 
 /// 声音的数据报：发送缓冲排满了最多等这么久，等不到这一包就丢了
@@ -336,7 +370,9 @@ mod tests {
         drop(mirror);
         paths.set_media(Via::Direct);
         let broken = paths.broken();
-        let (sealer, _opener) = crate::secure::test_lane(false);
+        let (mut sealer, mut opener) = crate::secure::test_lane(false);
+        sealer.direct_plaintext = true;
+        opener.direct_plaintext = true;
         let (tx, rx) = mpsc::channel(1);
         let to = Target {
             session_id: SID,
@@ -349,7 +385,7 @@ mod tests {
         // 比直连上一条流的接收窗口（16 MiB）大
         let frame = video(1, true, None, 20 << 20);
         let sealed_len = frame.len() + airhand_proto::handshake::SEAL_OVERHEAD;
-        tx.send(frame).await.unwrap();
+        tx.send(frame.clone()).await.unwrap();
         async fn header(recv: &mut quinn::RecvStream) -> Option<SessionHeader> {
             let mut b = [0u8; SessionHeader::LEN];
             recv.read_exact(&mut b).await.ok()?;
@@ -374,6 +410,10 @@ mod tests {
         .await
         .expect("the frame didn't come through the relay");
         assert_eq!(got.len(), sealed_len);
+        let mut body = got[4..].to_vec();
+        assert_eq!(crate::secure::counter_of(&body), Some(0));
+        opener.open_media(&mut body, false).unwrap();
+        assert_eq!(body, frame[4..]);
         assert!(
             broken.has_changed().unwrap(),
             "the direct path wasn't reported"
@@ -557,9 +597,8 @@ mod tests {
             got[0], got[1]
         );
         assert_eq!(got[0], TARGET);
-        // 只看每帧自己开始到达的时刻时也会降一些（丢了帧开头的包时它自己晚到），大约到 3.6 Mbps；
-        // 加上等前面的帧之后降到 1.5～2.3 Mbps
-        assert!(got[1] * 10 <= TARGET * 3, "{got:?}");
+        // 解耦真实 OWD 排队与 2% 随机丢包后，稳态码率不再暴跌 70%+（旧行为 <=30%），应维持在目标码率 50% 以上
+        assert!(got[1] * 2 >= TARGET, "{got:?}");
     }
 
     /// 确认了的帧流不用管了（序号会绕回）；放弃的是控制端解到的那一帧之后的

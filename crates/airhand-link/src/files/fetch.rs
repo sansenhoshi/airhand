@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
-use airhand_proto::files::{FileEntry, FileError, FileMsg, MAX_FETCHES, WINDOW, reset};
+use airhand_proto::files::{ClipImage, FileEntry, FileError, FileMsg, MAX_FETCHES, WINDOW, reset};
 use bytes::Bytes;
 use quinn::{ReadError, RecvStream, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -81,6 +81,7 @@ pub struct RemoteOffer {
     inner: Arc<Inner>,
     clip: u32,
     items: Arc<Vec<FileEntry>>,
+    image: Option<ClipImage>,
 }
 
 impl std::fmt::Debug for RemoteOffer {
@@ -126,7 +127,14 @@ pub(super) fn offered(inner: &Arc<Inner>, clip: u32, items: Vec<FileEntry>) -> R
         inner: inner.clone(),
         clip,
         items: Arc::new(items),
+        image: None,
     }
+}
+
+pub(super) fn offered_image(inner: &Arc<Inner>, clip: u32, image: ClipImage) -> RemoteOffer {
+    let mut offer = offered(inner, clip, vec![image.entry()]);
+    offer.image = Some(image);
+    offer
 }
 
 pub(super) fn cleared(inner: &Inner) {
@@ -165,6 +173,10 @@ pub(super) fn close(inner: &Inner) {
 }
 
 impl RemoteOffer {
+    pub fn image(&self) -> Option<&ClipImage> {
+        self.image.as_ref()
+    }
+
     /// 公告的编号
     pub fn clip(&self) -> u32 {
         self.clip
@@ -294,6 +306,14 @@ struct Active {
 }
 
 impl RemoteFile {
+    fn credit_window(&self) -> u64 {
+        if self.inner.paths.direct().is_some() {
+            airhand_proto::files::DIRECT_WINDOW
+        } else {
+            WINDOW
+        }
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -338,10 +358,12 @@ impl RemoteFile {
                     self.inner.remote.lock().unwrap().slots.remove(&done.fetch);
                     return Ok(n);
                 }
+                let win = self.credit_window();
+                let refill_threshold = if win > WINDOW { win * 3 / 4 } else { win / 2 };
                 let a = self.active.as_mut().expect("reading from it");
-                // 读走了一半的额度：再给一个窗口
-                if a.granted < self.size && a.granted - a.at < WINDOW / 2 {
-                    a.granted = (a.at + WINDOW).min(self.size);
+                // 直连消费 1/4 窗口（4 MiB）或中转消费 1/2 窗口（1 MiB）即提前补信用
+                if a.granted < self.size && a.granted.saturating_sub(a.at) < refill_threshold {
+                    a.granted = (a.at + win).min(self.size);
                     self.inner.send(FileMsg::Credit {
                         fetch: a.fetch,
                         until: a.granted,
@@ -393,8 +415,10 @@ impl RemoteFile {
         if self.inner.is_closed() {
             return Err(FileError::Closed);
         }
-        let (tx, rx) = mpsc::channel((WINDOW as usize).div_ceil(airhand_proto::files::CHUNK) + 4);
-        let until = (self.pos + WINDOW).min(self.size);
+        let max_chunks =
+            (airhand_proto::files::DIRECT_WINDOW as usize).div_ceil(airhand_proto::files::CHUNK) + 4;
+        let (tx, rx) = mpsc::channel(max_chunks);
+        let until = (self.pos + self.credit_window()).min(self.size);
         let fetch = {
             let mut r = self.inner.remote.lock().unwrap();
             r.next_fetch = r.next_fetch.wrapping_add(1).max(1);
@@ -453,7 +477,7 @@ pub(super) async fn accept(inner: Arc<Inner>, mut files: LaneStreams) {
         tokio::select! {
             s = files.recv() => match s {
                 Some(s) => {
-                    tasks.spawn(receive(inner.clone(), s.recv));
+                    tasks.spawn(receive(inner.clone(), s.recv, s.via));
                 }
                 None => break,
             },
@@ -467,7 +491,7 @@ fn stop(mut recv: RecvStream, code: u32) {
 }
 
 /// 一条文件流：开头的取用编号找到它是哪次取用，一帧一帧解密、交给读的一方，核对长度
-async fn receive(inner: Arc<Inner>, mut recv: RecvStream) {
+async fn receive(inner: Arc<Inner>, mut recv: RecvStream, via: crate::lanes::Via) {
     let mut id = [0u8; 4];
     if tokio::time::timeout(STREAM_TIMEOUT, recv.read_exact(&mut id))
         .await
@@ -492,7 +516,7 @@ async fn receive(inner: Arc<Inner>, mut recv: RecvStream) {
     let outcome = loop {
         match read_packet(&mut recv, max).await {
             Ok(Some(mut frame)) => {
-                if opener.open(&mut frame).is_err() {
+                if opener.open_media(&mut frame, via == crate::lanes::Via::Direct).is_err() {
                     debug!(fetch, "a clipboard file frame failed authentication");
                     break Delivery::Error(FileError::Io);
                 }

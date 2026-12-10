@@ -1,7 +1,7 @@
 //! Delayed-rendered clipboard formats can change before the native sequence
 //! advances. Track WM_CLIPBOARDUPDATE as well as the native sequence counter.
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
@@ -20,6 +20,11 @@ use windows::core::w;
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 static START: Once = Once::new();
 static REVISION: Mutex<(u32, u32, u32)> = Mutex::new((0, 0, 1));
+static NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+
+pub(super) fn notify() -> Arc<tokio::sync::Notify> {
+    NOTIFY.get_or_init(Default::default).clone()
+}
 
 pub(super) fn sequence() -> u32 {
     START.call_once(|| {
@@ -62,6 +67,9 @@ pub(super) fn notifications() -> u32 {
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         EVENTS.fetch_add(1, Ordering::AcqRel);
+        if let Some(n) = NOTIFY.get() {
+            n.notify_waiters();
+        }
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wp, lp) }

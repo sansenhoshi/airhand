@@ -512,6 +512,8 @@ struct Rate {
     loss: Option<(f64, Instant)>,
     /// 上次因为丢包降码率的时刻
     loss_cut: Option<Instant>,
+    /// 低排队且无显著丢包状态开始时刻（用于低动态 VBR 桌面缓慢恢复码率预算）
+    idle_clean_since: Option<Instant>,
 }
 
 impl Rate {
@@ -526,6 +528,7 @@ impl Rate {
             capacity: None,
             loss: None,
             loss_cut: None,
+            idle_clean_since: None,
         }
     }
 
@@ -558,6 +561,7 @@ impl Rate {
         let wait = Duration::from_secs_f64(((s.srtt + s.standing) / 1000.0).clamp(0.1, 1.0));
         if s.standing > QUEUE_HIGH_MS || (s.blocked && s.standing > QUEUE_LOW_MS) {
             self.raised = None;
+            self.idle_clean_since = None;
             if held {
                 return Verdict::Keep;
             }
@@ -591,25 +595,41 @@ impl Rate {
             self.episode = None;
             if held {
                 self.raised = None;
+                self.idle_clean_since = None;
                 return Verdict::Keep;
             }
             let dt = self.raised.map_or(0.0, |t| {
                 now.saturating_duration_since(t).as_secs_f64().min(0.2)
             });
             self.raised = Some(now);
-            if s.used.is_some_and(|u| u >= self.estimate * 0.5) && !self.lossy(now) {
-                let near = self.capacity.is_some_and(|c| self.estimate >= c * 0.9);
-                let per_sec = if near { 0.04 } else { 0.15 };
-                self.estimate =
-                    (self.estimate * (1.0 + per_sec * dt) + 100.0 * dt).min(self.target as f64);
-                // 超过上次拥塞时的带宽不少了：网络变好了
-                if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
-                    self.capacity = None;
+            if !self.lossy(now) {
+                if s.used.is_some_and(|u| u >= self.estimate * 0.5) {
+                    self.idle_clean_since = None;
+                    let near = self.capacity.is_some_and(|c| self.estimate >= c * 0.9);
+                    let per_sec = if near { 0.04 } else { 0.15 };
+                    self.estimate =
+                        (self.estimate * (1.0 + per_sec * dt) + 100.0 * dt).min(self.target as f64);
+                    // 超过上次拥塞时的带宽不少了：网络变好了
+                    if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
+                        self.capacity = None;
+                    }
+                } else {
+                    let clean_since = *self.idle_clean_since.get_or_insert(now);
+                    if now.saturating_duration_since(clean_since) >= Duration::from_secs(2) {
+                        self.estimate =
+                            (self.estimate * (1.0 + 0.08 * dt) + 50.0 * dt).min(self.target as f64);
+                        if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
+                            self.capacity = None;
+                        }
+                    }
                 }
+            } else {
+                self.idle_clean_since = None;
             }
         } else {
             // 排着一点队：不加也不降
             self.raised = None;
+            self.idle_clean_since = None;
         }
         self.apply();
         Verdict::Keep
@@ -1256,7 +1276,7 @@ mod tests {
         assert_eq!(r.applied, 2550);
     }
 
-    /// 画面静止、编码器用不了多少码率时不往上加；用起来了才加
+    /// 画面静止、编码器用不了多少码率时前 2 秒不往上加；持续 2 秒以上低排队且无丢包时允许 VBR 缓慢恢复，用起来了才快速加
     #[test]
     fn no_raise_without_evidence() {
         let mut r = Rate::new(4000);
@@ -1270,10 +1290,14 @@ mod tests {
             srtt: 50.0,
             blocked: false,
         };
-        for i in 0..100 {
+        for i in 0..15 {
             r.update(t0 + Duration::from_millis(i * 100), idle);
         }
         assert_eq!(r.applied, 1000);
+        for i in 15..100 {
+            r.update(t0 + Duration::from_millis(i * 100), idle);
+        }
+        assert!(r.applied > 1000 && r.applied < 4000, "{}", r.applied);
         for i in 100..200 {
             let busy = Signals {
                 used: Some(r.estimate),

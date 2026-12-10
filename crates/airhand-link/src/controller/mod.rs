@@ -163,6 +163,10 @@ pub enum Clip {
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
 pub trait ClipboardSync: Send + 'static {
+    /// 可选的剪贴板变更通知（例如 Windows `WM_CLIPBOARDUPDATE`）
+    fn changed(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
     /// 每隔 [`CLIPBOARD_POLL`] 调用一次，只取已完成的读取结果；不得执行或等待系统剪贴板 IO。
     fn poll(&mut self) -> Option<Clip>;
     /// On connect or explicitly enabling sync, reconsider the current clipboard once.
@@ -603,7 +607,12 @@ impl ControllerService {
         let sid = self.inner.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
         ui.connected(sid);
         let native_window = ui.native_window();
-        let (tx, rx) = queue::channel();
+        let (tx, mut rx) = queue::channel();
+        if link.capabilities & airhand_proto::handshake::POINTER_DATAGRAM != 0
+            && live.conn.max_datagram_size().is_some()
+        {
+            rx.enable_pointer_datagrams(link.datagrams.clone());
+        }
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let (mic_tx, mic_rx) = mpsc::channel(MIC_QUEUE);
         let mic = Mic {

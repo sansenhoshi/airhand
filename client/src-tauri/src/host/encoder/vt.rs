@@ -132,6 +132,8 @@ pub struct VtEncoder {
     out: Box<(Mutex<Output>, Codec)>,
     info: EncoderInfo,
     kbps: u32,
+    /// `kVTCompressionPropertyKey_DataRateLimits`（kbps）：固定码率时等于 `kbps`，自适应时不超过画质设置的上限
+    peak_kbps: u32,
     epoch: Instant,
     last_pts: i64,
     /// 紧密排列的 UV 平面（见 [`Self::pixel_buffer`]）
@@ -148,6 +150,7 @@ impl VtEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         if codec == Codec::AV1 {
@@ -225,6 +228,7 @@ impl VtEncoder {
                 stream: 0,
             },
             kbps: 0,
+            peak_kbps: 0,
             epoch: Instant::now(),
             last_pts: -1,
             uv_scratch: Vec::new(),
@@ -267,7 +271,7 @@ impl VtEncoder {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             )?;
         }
-        me.set_bitrate(kbps);
+        me.set_bitrate(kbps, peak_kbps);
         let status = unsafe { me.session.prepare_to_encode_frames() };
         if status != 0 {
             bail!("VideoToolbox can't prepare the encoder (OSStatus {status})");
@@ -368,14 +372,18 @@ impl VideoEncoder for VtEncoder {
         &self.info
     }
 
-    fn set_bitrate(&mut self, kbps: u32) {
-        if kbps == self.kbps {
+    fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32) {
+        if kbps == self.kbps && peak_kbps == self.peak_kbps {
             return;
         }
         self.kbps = kbps;
+        self.peak_kbps = peak_kbps;
         let bps = kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
-        // 平均码率 + 上限：每秒最多比平均高 50%，场景切换时也不会一下子塞满网络
-        let bytes = CFNumber::new_i64(bps as i64 * 3 / 2 / 8);
+        // 平均码率 + 一秒窗口的上限：固定码率时上限就是目标（场景切换、关键帧也按这个窗口约束）；
+        // 自适应时最多比目标高 50%，但不超过画质设置的上限。VideoToolbox 把上限当尽力而为，
+        // 单个关键帧仍可能瞬时超过，实测口径见 `pipeline` 的视频码率日志
+        let peak_bps = peak_kbps.saturating_mul(1000).min(i32::MAX as u32) as i64;
+        let bytes = CFNumber::new_i64(peak_bps / 8);
         let secs = CFNumber::new_f64(1.0);
         let limits =
             objc2_core_foundation::CFArray::<CFNumber>::from_retained_objects(&[bytes, secs]);
@@ -572,7 +580,7 @@ mod tests {
         }
         // 纯红色：BT.709 有限范围 Y=63、U=102、V=240
         for (w, h) in [(1590u32, 994u32), (1662, 1080), (1728, 1080), (722, 406)] {
-            let mut enc = VtEncoder::new(Codec::H264, w, h, 30, 4000, None).unwrap();
+            let mut enc = VtEncoder::new(Codec::H264, w, h, 30, 4000, 4000, None).unwrap();
             let red = [0u8, 0, 255, 255].repeat((w * h) as usize);
             let pb = enc.pixel_buffer(&red).unwrap();
             let ro = CVPixelBufferLockFlags::ReadOnly;
@@ -630,7 +638,7 @@ mod tests {
                 continue;
             }
             let (w, h) = (1280u32, 720u32);
-            let mut enc = VtEncoder::new(codec, w, h, 30, 4000, None).unwrap();
+            let mut enc = VtEncoder::new(codec, w, h, 30, 4000, 4000, None).unwrap();
             let mut frame = vec![0u8; (w * h * 4) as usize];
             let hevc = codec == Codec::H265;
             let mut kinds = Vec::new();
@@ -671,7 +679,7 @@ mod tests {
                 !kinds[1..8].iter().any(|&k| k),
                 "出现了多余的关键帧: {kinds:?}"
             );
-            enc.set_bitrate(1000);
+            enc.set_bitrate(1000, 1000);
             assert!(enc.encode(&frame, false).unwrap().is_some());
         }
     }

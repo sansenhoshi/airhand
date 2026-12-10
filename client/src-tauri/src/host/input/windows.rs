@@ -4,7 +4,7 @@
 //!（UAC 确认框、锁屏所在的安全桌面也一样，见 [`crate::host::desktop`]）。所有会话共用这个线程，事件按顺序注入。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 use super::keymap::{self, Key};
@@ -30,6 +31,25 @@ use super::keymap::{self, Key};
 pub(crate) const INJECTED: usize = 0x4169_7248; // "AirH"
 
 static NEXT_INJECTOR_ID: AtomicU64 = AtomicU64::new(1);
+static LAST_ABSOLUTE_MOVE: Mutex<Option<AbsoluteMove>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct AbsoluteMove {
+    at: Instant,
+    foreground: usize,
+    target: (i32, i32),
+}
+
+pub(crate) fn recent_absolute_target(foreground: usize, now: Instant) -> Option<(i32, i32)> {
+    LAST_ABSOLUTE_MOVE
+        .lock()
+        .ok()?
+        .filter(|last| {
+            last.foreground == foreground
+                && now.saturating_duration_since(last.at) <= Duration::from_millis(150)
+        })
+        .map(|last| last.target)
+}
 
 pub struct WinInjector {
     id: u64,
@@ -117,7 +137,7 @@ fn button_flags(b: MouseButton, down: bool) -> (MOUSE_EVENT_FLAGS, u32) {
 }
 
 /// 把显示器内的归一化坐标换算为 SendInput 使用的虚拟桌面绝对坐标（0..=65535）。
-fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
+fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> ((i32, i32), (i32, i32)) {
     let (vx, vy, vw, vh) = crate::host::dpi_aware(|| unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -130,16 +150,21 @@ fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
     let py = d.y as f64 + y.clamp(0.0, 1.0) as f64 * (d.height.max(1) - 1) as f64;
     let nx = ((px - vx as f64) * 65535.0 / (vw - 1) as f64).round() as i32;
     let ny = ((py - vy as f64) * 65535.0 / (vh - 1) as f64).round() as i32;
-    (nx.clamp(0, 65535), ny.clamp(0, 65535))
+    (
+        (nx.clamp(0, 65535), ny.clamp(0, 65535)),
+        (px.round() as i32, py.round() as i32),
+    )
 }
 
 impl WinInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.batch.clear();
+        let mut absolute_target = None;
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
-                    let (nx, ny) = to_absolute(display, *x, *y);
+                    let ((nx, ny), target) = to_absolute(display, *x, *y);
+                    absolute_target = Some((self.batch.len(), target));
                     self.batch.push(mouse(
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         nx,
@@ -202,7 +227,7 @@ impl WinInjector {
                 | InputEvent::GamepadRemoved { .. } => {}
             }
         }
-        self.flush();
+        self.flush(absolute_target);
     }
 
     fn push_release_all(&mut self) {
@@ -218,16 +243,17 @@ impl WinInjector {
     pub fn release_all(&mut self) {
         self.batch.clear();
         self.push_release_all();
-        self.flush();
+        self.flush(None);
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, absolute_target: Option<(usize, (i32, i32))>) {
         if self.batch.is_empty() {
             return;
         }
         let _ = INJECTOR.send(InjectorBatch {
             owner: self.id,
             inputs: std::mem::take(&mut self.batch),
+            absolute_target,
         });
     }
 }
@@ -235,6 +261,7 @@ impl WinInjector {
 struct InjectorBatch {
     owner: u64,
     inputs: Vec<INPUT>,
+    absolute_target: Option<(usize, (i32, i32))>,
 }
 
 /// 当高权限前台窗口（例如管理员运行的截图工具）触发 Windows UIPI 时，`KEYUP` / `BUTTONUP` 可能在 `KEYDOWN` 成功后
@@ -487,6 +514,9 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
                 crate::host::dpi_aware(|| {
                     if let Some(batch) = next {
                         let total = batch.inputs.len();
+                        let foreground = batch
+                            .absolute_target
+                            .map(|_| unsafe { GetForegroundWindow().0 as usize });
                         let mut last_err = 0u32;
                         let sent = state.submit(batch.owner, &batch.inputs, now, |inputs| unsafe {
                             let n = SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize;
@@ -495,14 +525,26 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
                             }
                             n
                         });
-                        if sent < total && state.should_warn(now) {
-                            tracing::warn!(
-                                sent,
-                                total,
-                                win32_error = last_err,
-                                pending_releases = state.pending_count(),
-                                "SendInput was blocked or partially rejected (likely Windows UIPI from an elevated foreground window)"
-                            );
+                        if let (Some(foreground), Some((index, target))) =
+                            (foreground, batch.absolute_target)
+                            && index < sent
+                            && let Ok(mut last) = LAST_ABSOLUTE_MOVE.lock()
+                        {
+                            *last = Some(AbsoluteMove { at: now, foreground, target });
+                        }
+                        if sent < total {
+                            if last_err == 5 || sent == 0 {
+                                record_uipi_blocked();
+                            }
+                            if state.should_warn(now) {
+                                tracing::warn!(
+                                    sent,
+                                    total,
+                                    win32_error = last_err,
+                                    pending_releases = state.pending_count(),
+                                    "SendInput was blocked or partially rejected (likely Windows UIPI from an elevated foreground window)"
+                                );
+                            }
                         }
                     } else {
                         state.retry_pending(now, &mut |inputs| unsafe {
@@ -515,6 +557,27 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
         .expect("spawn input thread");
     tx
 });
+
+static UIPI_BLOCKED_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn record_uipi_blocked() {
+    UIPI_BLOCKED_UNTIL_MS.store(
+        now_epoch_ms().saturating_add(5000),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+pub(crate) fn uipi_blocked() -> bool {
+    let until = UIPI_BLOCKED_UNTIL_MS.load(std::sync::atomic::Ordering::Acquire);
+    until > now_epoch_ms()
+}
 
 #[cfg(test)]
 mod tests {

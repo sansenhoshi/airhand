@@ -31,15 +31,29 @@ export function presetSettings(id: QualityPreset, codec: Codec, custom?: CustomQ
   return { ...p.settings, codec };
 }
 
-/** 判断当前设置是否与某个预设一致 */
+/** 判断当前设置是否与某个预设一致（自适应开关也是预设的一部分：固定码率的 8 Mbps 不是“流畅”） */
 export function matchPreset(s: QualitySettings): PresetId | null {
   const p = PRESETS.find(
     (p) =>
       p.settings.fps === s.fps &&
       p.settings.bitrateKbps === s.bitrateKbps &&
-      p.settings.maxShort === s.maxShort,
+      p.settings.maxShort === s.maxShort &&
+      p.settings.adaptive === s.adaptive,
   );
   return p?.id ?? null;
+}
+
+/** 设置的一句话摘要（连接页显示设备记住的画质） */
+export function qualitySummary(s: QualitySettings): string {
+  const preset = matchPreset(s);
+  const base = preset
+    ? presetName(preset)
+    : t("quality.customSummary", {
+        resolution: s.maxShort ? `${s.maxShort}p` : t("quality.native"),
+        fps: s.fps,
+        mbps: s.bitrateKbps / 1000,
+      });
+  return s.adaptive ? base : `${base} · ${t("quality.fixed")}`;
 }
 
 export const CODEC_LABEL: Record<Codec, string> = {

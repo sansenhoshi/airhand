@@ -45,8 +45,26 @@ internal static class NativePresenter
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] internal static extern bool avw_reset_device(PresenterHandle handle);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern nuint avw_diagnostic(PresenterHandle handle, byte[] buffer, nuint capacity);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern ulong avw_begin_stream(PresenterHandle handle, ulong epoch);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern void avw_set_visible(PresenterHandle handle, [MarshalAs(UnmanagedType.I1)] bool visible);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] internal static extern bool avw_set_crop(PresenterHandle handle, float left, float top, float right, float bottom);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void avw_close(nint handle);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint avw_hwnd(PresenterHandle handle, nint window);
+
+    private static nint pushFunction;
+    internal static nint PushFunctionPointer
+    {
+        get
+        {
+            nint cached = Volatile.Read(ref pushFunction);
+            if (cached != 0) return cached;
+            nint handle = NativeLibrary.Load(Library, typeof(NativePresenter).Assembly, null);
+            nint exported = NativeLibrary.GetExport(handle, "avw_push");
+            Volatile.Write(ref pushFunction, exported);
+            return exported;
+        }
+    }
 }
 
 // WinUI 3's interface, not Windows.UI.Xaml's different IID.

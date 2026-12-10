@@ -829,7 +829,7 @@ fn probe_cache() -> &'static ProbeCache {
                 // 先关掉（这条语句结束时释放）再看：关闭时卡住的 factory 已经被拉黑，
                 // `new()` 不会再用它，就不能报告成可用的格式
                 let opened =
-                    LinuxHwEncoder::open_candidate(cand, PROBE_DIM, PROBE_DIM, 30, 2_000).is_ok();
+                    LinuxHwEncoder::open_candidate(cand, PROBE_DIM, PROBE_DIM, 30, 2_000, 2_000).is_ok();
                 opened && !is_factory_broken(&cand.factory)
             },
         )
@@ -984,16 +984,24 @@ pub(crate) fn nvenc_vbv_kbits(kbps: u32, fps: u8) -> u32 {
     (base.saturating_mul(4) / u32::from(fps.max(1))).clamp(512, 8_192)
 }
 
-/// VA-API 的 GStreamer `bitrate` 属性就是目标平均码率（kbps）：VBR 模式下 `GstVaBaseEnc` 内部会按
-/// `target-percentage` 自动推算峰值码率（67% 对应约 1.5× 峰值），因此直接传入 `kbps` 即可。
+/// VA-API 的 GStreamer `bitrate` 属性就是目标平均码率（kbps）：峰值码率由 `target-percentage` 推算
+/// （见 [`vaapi_target_percentage`]），因此直接传入 `kbps` 即可。
 pub(crate) fn vaapi_bitrate_prop(kbps: u32) -> u32 {
     kbps.max(100)
 }
 
-/// VA-API VBR 的 `target-percentage`：峰值码率是目标的 100/67 ≈ 1.5 倍，和 Media Foundation、VideoToolbox、NVENC 一样
-const VA_TARGET_PERCENTAGE: u32 = 67;
-/// GStreamer `va` 编码器 `target-percentage` 的默认值（没法设置时按它算峰值码率）
-const VA_DEFAULT_TARGET_PERCENTAGE: u32 = 66;
+/// VA-API 的 `target-percentage` 下限（GStreamer 的属性范围是 50–100）
+const VA_MIN_TARGET_PERCENTAGE: u32 = 50;
+
+/// VA-API 的 `target-percentage`：峰值码率 = `bitrate × 100 / percentage`。
+/// 固定码率时峰值为目标（100，等效 CBR）；自适应下调时按目标的 1.5 倍（67），但不超过画质设置的上限。
+pub(crate) fn vaapi_target_percentage(kbps: u32, peak_kbps: u32) -> u32 {
+    let target = u64::from(kbps.max(100));
+    let peak = u64::from(peak_kbps.max(kbps.max(100)));
+    u32::try_from((target * 100).div_ceil(peak))
+        .unwrap_or(100)
+        .clamp(VA_MIN_TARGET_PERCENTAGE, 100)
+}
 
 /// VA-API 的 HRD 缓冲（`cpb-size`，kbit）。
 ///
@@ -1314,7 +1322,8 @@ fn output_caps_candidates(codec: Codec) -> Vec<gst::Caps> {
 }
 
 /// 配置 NVENC 编码器，返回设置的 `vbv-buffer-size`（kbit；`None`：驱动不支持自定义 VBV，没有这个属性）。
-fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32) -> Option<u32> {
+/// `peak_kbps` 是 `max-bitrate`：固定码率时等于目标，自适应时不超过画质设置的上限。
+fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32, peak_kbps: u32) -> Option<u32> {
     let kbps = kbps.max(100);
     // GStreamer 1.24+ 支持 `preset=p4` + `tune=ultra-low-latency`；Debian 12 (1.22) 无 `tune`，使用旧式低延迟 preset
     if enc.find_property("tune").is_some() {
@@ -1341,14 +1350,13 @@ fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32) -> Opti
     }
     // VBV 大小（kbit）平时不改，`bitrate`/`max-bitrate` 走软重配、不产生 IDR（见 [`NVENC_VBV_RULE`]）
     let vbv = try_set_u32(enc, "vbv-buffer-size", nvenc_vbv_kbits(kbps, fps));
-    let max_kbps = kbps.saturating_mul(3) / 2;
-    let _ = try_set_u32(enc, "max-bitrate", max_kbps);
+    let _ = try_set_u32(enc, "max-bitrate", peak_kbps.max(kbps));
     let _ = try_set_u32(enc, "bitrate", kbps);
     vbv
 }
 
-/// 配置 VA-API 编码器，返回峰值码率用的 `target-percentage`（CBR 为 100，见 [`vaapi_cpb_kbits`]）。
-fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32) -> Result<u32> {
+/// 配置 VA-API 编码器，返回峰值码率用的 `target-percentage`（见 [`vaapi_target_percentage`]）。
+fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32, peak_kbps: u32) -> Result<(bool, u32)> {
     let kbps = kbps.max(100);
     if enc.find_property("b-frames").is_some() && try_set_u32(enc, "b-frames", 0).is_none() {
         bail!("failed to set b-frames=0 on VA-API encoder");
@@ -1369,22 +1377,21 @@ fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32) -> Result<u32> {
     let _ = try_set_u32(enc, "key-int-max", 1024);
     let _ = try_set_u32(enc, "target-usage", 4);
 
-    // 不知道用的是哪种码率控制时，峰值码率按 GStreamer 默认的 target-percentage 算（偏大，缓冲不会低于下限）
-    let mut target_percentage = VA_DEFAULT_TARGET_PERCENTAGE;
-    if enc.find_property("rate-control").is_some() {
-        if try_set_str(enc, "rate-control", "vbr").unwrap_or(false) {
-            target_percentage = try_set_u32(enc, "target-percentage", VA_TARGET_PERCENTAGE)
-                .unwrap_or(VA_DEFAULT_TARGET_PERCENTAGE);
-        } else if try_set_str(enc, "rate-control", "cbr").unwrap_or(false) {
-            target_percentage = 100;
-        } else {
-            bail!("VA-API encoder exposes neither VBR nor CBR rate control");
-        }
+    // VBR at 100% also supports a fixed cap. Keeping this mode allows later
+    // target/peak changes without switching the driver's rate-control mode.
+    let desired = vaapi_target_percentage(kbps, peak_kbps);
+    let vbr = try_set_str(enc, "rate-control", "vbr").unwrap_or(false)
+        && try_set_u32(enc, "target-percentage", desired) == Some(desired);
+    if !vbr && !try_set_str(enc, "rate-control", "cbr").unwrap_or(false) {
+        bail!("VA-API encoder cannot configure a bounded bitrate");
     }
+    let percentage = if vbr { desired } else { 100 };
     let bitrate = vaapi_bitrate_prop(kbps);
-    let _ = try_set_u32(enc, "bitrate", bitrate);
-    let _ = try_set_u32(enc, "cpb-size", vaapi_cpb_kbits(bitrate, target_percentage));
-    Ok(target_percentage)
+    let _ = try_set_u32(enc, "cpb-size", vaapi_cpb_kbits(bitrate, percentage));
+    if try_set_u32(enc, "bitrate", bitrate) != Some(bitrate) {
+        bail!("VA-API encoder rejected target bitrate");
+    }
+    Ok((vbr, percentage))
 }
 
 fn create_buffer_pool(video_info: &gst_video::VideoInfo) -> Result<gst::BufferPool> {
@@ -1417,14 +1424,19 @@ fn pop_bus_error(pipeline: &gst::Pipeline) -> Option<String> {
 enum Mode {
     Nvenc {
         active_kbps: u32,
+        /// 当前生效的 `max-bitrate`（kbps）
+        active_peak: u32,
         fps: u8,
         /// `vbv-buffer-size`（kbit）的滞回；`None`：驱动不支持自定义 VBV，不重设
         vbv: Option<Hysteresis>,
     },
     Vaapi {
         bitrate_mutable_playing: bool,
-        /// 峰值码率用的 `target-percentage`（见 [`vaapi_cpb_kbits`]）
+        vbr: bool,
+        /// 期望的 `target-percentage`（见 [`vaapi_target_percentage`]），码率或峰值变化时更新
         target_percentage: u32,
+        /// 编码器当前生效的 `target-percentage`；和期望值不同就立即重配
+        active_percentage: u32,
         /// `bitrate`（kbps）的滞回
         rate: Hysteresis,
     },
@@ -1447,7 +1459,7 @@ pub struct LinuxHwEncoder {
 
 impl LinuxHwEncoder {
     /// 按已缓存的探测结果创建硬件编码器；无硬件支持或分辨率超出静态模板范围时立刻失败，不重复探测。
-    pub fn new(codec: Codec, w: u32, h: u32, fps: u8, kbps: u32) -> Result<Self> {
+    pub fn new(codec: Codec, w: u32, h: u32, fps: u8, kbps: u32, peak_kbps: u32) -> Result<Self> {
         validate_dimensions(w, h)?;
         let candidates = probe_cache().candidates(codec);
         if candidates.is_empty() {
@@ -1460,7 +1472,7 @@ impl LinuxHwEncoder {
                 continue;
             }
             tried_any = true;
-            match Self::open_candidate(cand, w, h, fps, kbps) {
+            match Self::open_candidate(cand, w, h, fps, kbps, peak_kbps) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => {
                     debug!(
@@ -1487,6 +1499,7 @@ impl LinuxHwEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         device_override: Option<&str>,
     ) -> Result<Self> {
         validate_dimensions(w, h)?;
@@ -1498,7 +1511,7 @@ impl LinuxHwEncoder {
         }
         let mut last_err = anyhow!("no VA-API candidate succeeded for {codec:?}");
         for cand in &candidates {
-            match Self::open_candidate(cand, w, h, fps, kbps) {
+            match Self::open_candidate(cand, w, h, fps, kbps, peak_kbps) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => last_err = e,
             }
@@ -1507,7 +1520,14 @@ impl LinuxHwEncoder {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_nvenc(codec: Codec, w: u32, h: u32, fps: u8, kbps: u32) -> Result<Self> {
+    pub(crate) fn new_nvenc(
+        codec: Codec,
+        w: u32,
+        h: u32,
+        fps: u8,
+        kbps: u32,
+        peak_kbps: u32,
+    ) -> Result<Self> {
         validate_dimensions(w, h)?;
         ensure_gst()?;
         let candidates = discover_nvenc_candidates(codec);
@@ -1516,7 +1536,7 @@ impl LinuxHwEncoder {
         }
         let mut last_err = anyhow!("no NVENC candidate succeeded for {codec:?}");
         for cand in &candidates {
-            match Self::open_candidate(cand, w, h, fps, kbps) {
+            match Self::open_candidate(cand, w, h, fps, kbps, peak_kbps) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => last_err = e,
             }
@@ -1524,14 +1544,21 @@ impl LinuxHwEncoder {
         Err(last_err)
     }
 
-    fn open_candidate(cand: &Candidate, w: u32, h: u32, fps: u8, kbps: u32) -> Result<Self> {
+    fn open_candidate(
+        cand: &Candidate,
+        w: u32,
+        h: u32,
+        fps: u8,
+        kbps: u32,
+        peak_kbps: u32,
+    ) -> Result<Self> {
         let caps_list = output_caps_candidates(cand.codec);
         if caps_list.is_empty() {
             bail!("unsupported codec {:?}", cand.codec);
         }
         let mut last_err = anyhow!("failed to open {}", cand.factory);
         for out_caps in caps_list {
-            match Self::open_with_caps(cand, w, h, fps, kbps, &out_caps) {
+            match Self::open_with_caps(cand, w, h, fps, kbps, peak_kbps, &out_caps) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => {
                     debug!(
@@ -1552,6 +1579,7 @@ impl LinuxHwEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         out_caps: &gst::Caps,
     ) -> Result<Self> {
         let fps = fps.max(1);
@@ -1576,18 +1604,24 @@ impl LinuxHwEncoder {
 
         let mode = match cand.backend {
             Backend::Nvenc => {
-                let vbv = configure_nvenc(&enc, cand.codec, fps, kbps);
+                let peak_kbps = peak_kbps.max(kbps);
+                let vbv = configure_nvenc(&enc, cand.codec, fps, kbps, peak_kbps);
                 Mode::Nvenc {
                     active_kbps: kbps,
+                    active_peak: peak_kbps,
                     fps,
                     vbv: vbv.map(|kbits| Hysteresis::new(NVENC_VBV_RULE, kbits)),
                 }
             }
             Backend::Vaapi => {
-                let target_percentage = configure_vaapi(&enc, cand.codec, kbps)?;
-                let bitrate_mutable_playing = is_mutable_playing(&enc, "bitrate");
+                let (vbr, target_percentage) = configure_vaapi(&enc, cand.codec, kbps, peak_kbps)?;
+                let bitrate_mutable_playing = is_mutable_playing(&enc, "bitrate")
+                    && (!vbr || is_mutable_playing(&enc, "target-percentage"))
+                    && (enc.find_property("cpb-size").is_none() || is_mutable_playing(&enc, "cpb-size"));
                 Mode::Vaapi {
                     bitrate_mutable_playing,
+                    vbr,
+                    active_percentage: target_percentage,
                     target_percentage,
                     rate: Hysteresis::new(VA_BITRATE_RULE, vaapi_bitrate_prop(kbps)),
                 }
@@ -1683,9 +1717,10 @@ impl LinuxHwEncoder {
 
     /// 在 NVENC 上直接更新 `bitrate` / `max-bitrate`（保持 `vbv-buffer-size` 不变，无 IDR）；
     /// VBV 按新码率该有的大小只记进滞回，持续偏离时才在 [`VideoEncoder::encode`] 里重设。
-    fn apply_nvenc_bitrate(&mut self, kbps: u32, now: Instant) {
+    fn apply_nvenc_bitrate(&mut self, kbps: u32, peak_kbps: u32, now: Instant) {
         let Mode::Nvenc {
             active_kbps,
+            active_peak,
             fps,
             vbv,
         } = &mut self.mode
@@ -1693,19 +1728,20 @@ impl LinuxHwEncoder {
             return;
         };
         let kbps = kbps.max(100);
-        if kbps == *active_kbps {
+        let peak_kbps = peak_kbps.max(kbps);
+        if kbps == *active_kbps && peak_kbps == *active_peak {
             return;
         }
-        let max_kbps = kbps.saturating_mul(3) / 2;
-        if kbps > *active_kbps {
+        if peak_kbps > *active_peak {
             // 升码率时先升上限再升目标，避免短暂出现 bitrate > max-bitrate
-            let _ = try_set_u32(&self.enc, "max-bitrate", max_kbps);
+            let _ = try_set_u32(&self.enc, "max-bitrate", peak_kbps);
             let _ = try_set_u32(&self.enc, "bitrate", kbps);
         } else {
             let _ = try_set_u32(&self.enc, "bitrate", kbps);
-            let _ = try_set_u32(&self.enc, "max-bitrate", max_kbps);
+            let _ = try_set_u32(&self.enc, "max-bitrate", peak_kbps);
         }
         *active_kbps = kbps;
+        *active_peak = peak_kbps;
         if let Some(vbv) = vbv {
             vbv.set_target(nvenc_vbv_kbits(kbps, *fps), now);
         }
@@ -1732,6 +1768,7 @@ impl LinuxHwEncoder {
     fn apply_vaapi_bitrate(&mut self, kbps: u32) -> Result<bool> {
         let Mode::Vaapi {
             bitrate_mutable_playing,
+            vbr,
             target_percentage,
             ..
         } = self.mode
@@ -1740,13 +1777,18 @@ impl LinuxHwEncoder {
         };
         let rate = vaapi_bitrate_prop(kbps);
         let cpb = vaapi_cpb_kbits(rate, target_percentage);
-        if bitrate_mutable_playing {
-            if try_set_u32(&self.enc, "bitrate", rate).is_none() {
-                bail!("failed to set VA-API bitrate property");
+        let configure = || {
+            if vbr && try_set_u32(&self.enc, "target-percentage", target_percentage) != Some(target_percentage) {
+                bail!("VA-API encoder rejected target percentage");
             }
-            // `cpb-size` 本身不触发重新配置，只记下来：上面改 `bitrate` 触发的那次重新配置一起生效
             let _ = try_set_u32(&self.enc, "cpb-size", cpb);
-            // `vah264enc`/`vah265enc` 更改 bitrate 后会自动重启 GOP 并输出带参数集的 IDR
+            if try_set_u32(&self.enc, "bitrate", rate) != Some(rate) {
+                bail!("VA-API encoder rejected target bitrate");
+            }
+            Ok(())
+        };
+        if bitrate_mutable_playing {
+            configure()?;
             Ok(true)
         } else {
             // GStreamer 1.24.2 `vaav1enc` 的 `bitrate` 不可在 PLAYING 状态修改：切到 READY 修改再恢复
@@ -1754,15 +1796,12 @@ impl LinuxHwEncoder {
             pipeline
                 .set_state(gst::State::Ready)
                 .map_err(|e| anyhow!("VA-API Ready transition failed: {e:?}"))?;
-            let set_ok = try_set_u32(&self.enc, "bitrate", rate).is_some();
-            let _ = try_set_u32(&self.enc, "cpb-size", cpb);
+            let result = configure();
             pipeline.set_state(gst::State::Playing).map_err(|e| {
                 let detail = pop_bus_error(pipeline).unwrap_or_default();
                 anyhow!("VA-API Playing restore failed: {e:?} {detail}")
             })?;
-            if !set_ok {
-                bail!("failed to set VA-API bitrate in Ready state");
-            }
+            result?;
             Ok(true)
         }
     }
@@ -1909,11 +1948,23 @@ impl VideoEncoder for LinuxHwEncoder {
         &self.info
     }
 
-    fn set_bitrate(&mut self, kbps: u32) {
+    fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32) {
         let now = Instant::now();
         match &mut self.mode {
-            Mode::Nvenc { .. } => self.apply_nvenc_bitrate(kbps, now),
-            Mode::Vaapi { rate, .. } => rate.set_target(vaapi_bitrate_prop(kbps), now),
+            Mode::Nvenc { .. } => self.apply_nvenc_bitrate(kbps, peak_kbps, now),
+            Mode::Vaapi {
+                rate,
+                target_percentage,
+                vbr,
+                ..
+            } => {
+                *target_percentage = if *vbr {
+                    vaapi_target_percentage(kbps, peak_kbps)
+                } else {
+                    100
+                };
+                rate.set_target(vaapi_bitrate_prop(kbps), now);
+            }
         }
     }
 
@@ -1927,6 +1978,19 @@ impl VideoEncoder for LinuxHwEncoder {
         self.resize_nvenc_vbv(force_key, now);
         let mut gop_restarted_by_bitrate = false;
         let va_apply = match &self.mode {
+            // 峰值比例变了（固定码率 ↔ 自适应、上限调整）：立即重配一次，不等码率滞回
+            Mode::Vaapi {
+                rate,
+                target_percentage,
+                active_percentage,
+                ..
+            } if (target_percentage != active_percentage
+                || rate.target < rate.active
+                || (*target_percentage == 100 && rate.target != rate.active))
+                && !rate.fail_until.is_some_and(|until| now < until) =>
+            {
+                Some(rate.target)
+            }
             Mode::Vaapi { rate, .. } => rate.should_apply(force_key, now),
             Mode::Nvenc { .. } => None,
         };
@@ -1934,8 +1998,15 @@ impl VideoEncoder for LinuxHwEncoder {
             match self.apply_vaapi_bitrate(target_kbps) {
                 Ok(restarted) => {
                     gop_restarted_by_bitrate = restarted;
-                    if let Mode::Vaapi { rate, .. } = &mut self.mode {
+                    if let Mode::Vaapi {
+                        rate,
+                        target_percentage,
+                        active_percentage,
+                        ..
+                    } = &mut self.mode
+                    {
                         rate.mark_applied(target_kbps);
+                        *active_percentage = *target_percentage;
                     }
                     debug!(
                         encoder = %self.info.name,
@@ -2139,6 +2210,11 @@ mod tests {
         // 20 Mbps 时约 0.75 秒的目标码率，而不是默认的约 3 秒
         assert_eq!(vaapi_cpb_kbits(20_000, 67), 14_925);
         assert_eq!(vaapi_cpb_kbits(5_000, 100), 2_500);
+
+        // 固定码率（峰值 = 目标）：比例 100；自适应下调时约 1.5×，接近上限时按上限收紧
+        assert_eq!(vaapi_target_percentage(8_000, 8_000), 100);
+        assert_eq!(vaapi_target_percentage(2_000, 3_000), 67);
+        assert_eq!(vaapi_target_percentage(7_000, 8_000), 88);
 
         let t0 = Instant::now();
         let mut st = Hysteresis::new(VA_BITRATE_RULE, 8_000);
@@ -2529,7 +2605,7 @@ mod tests {
         for i in 0..frames {
             let force_key = i == 0 || i == 10 || i == 25;
             if i == 10 {
-                enc.set_bitrate(2_000);
+                enc.set_bitrate(2_000, 2_000);
             }
             let f = enc
                 .encode(&pattern_frame(w, h, i), force_key)
@@ -2563,7 +2639,7 @@ mod tests {
         }
         let mut ok_codecs = Vec::new();
         for codec in [Codec::H264, Codec::H265, Codec::AV1] {
-            match LinuxHwEncoder::new_vaapi(codec, 1280, 720, 30, 6_000, None) {
+            match LinuxHwEncoder::new_vaapi(codec, 1280, 720, 30, 6_000, 6_000, None) {
                 Ok(enc) => {
                     println!("VA-API {codec:?}: {}", enc.info.name);
                     exercise_encoder(enc, &format!("vaapi-{codec:?}-720p"), 35);
@@ -2581,12 +2657,12 @@ mod tests {
         // 已可用的格式在非 4/16 对齐分辨率与 1440p 下必须全部通过（不再静默吞掉错误）
         for &codec in &ok_codecs {
             for (w, h) in [(1366u32, 768u32), (1590, 994), (1728, 1080)] {
-                let enc = LinuxHwEncoder::new_vaapi(codec, w, h, 30, 8_000, None)
+                let enc = LinuxHwEncoder::new_vaapi(codec, w, h, 30, 8_000, 8_000, None)
                     .unwrap_or_else(|e| panic!("VA-API {codec:?} {w}x{h} failed: {e:#}"));
                 exercise_encoder(enc, &format!("vaapi-{codec:?}-{w}x{h}"), 12);
             }
             if codec == Codec::AV1 {
-                let enc = LinuxHwEncoder::new_vaapi(codec, 2560, 1440, 30, 8_000, None)
+                let enc = LinuxHwEncoder::new_vaapi(codec, 2560, 1440, 30, 8_000, 8_000, None)
                     .unwrap_or_else(|e| panic!("VA-API AV1 2560x1440 failed: {e:#}"));
                 exercise_encoder(enc, "vaapi-AV1-2560x1440", 12);
             }
@@ -2600,7 +2676,7 @@ mod tests {
         ensure_gst().unwrap();
         let mut ok_codecs = Vec::new();
         for codec in [Codec::H264, Codec::H265, Codec::AV1] {
-            match LinuxHwEncoder::new_nvenc(codec, 1280, 720, 30, 6_000) {
+            match LinuxHwEncoder::new_nvenc(codec, 1280, 720, 30, 6_000, 6_000) {
                 Ok(enc) => {
                     println!("NVENC {codec:?}: {}", enc.info.name);
                     exercise_encoder(enc, &format!("nvenc-{codec:?}-720p"), 35);
@@ -2619,21 +2695,22 @@ mod tests {
         }
         for &codec in &ok_codecs {
             for (w, h) in [(1366u32, 768u32), (1590, 994), (1728, 1080)] {
-                let enc = LinuxHwEncoder::new_nvenc(codec, w, h, 30, 8_000)
+                let enc = LinuxHwEncoder::new_nvenc(codec, w, h, 30, 8_000, 8_000)
                     .unwrap_or_else(|e| panic!("NVENC {codec:?} {w}x{h} failed: {e:#}"));
                 exercise_encoder(enc, &format!("nvenc-{codec:?}-{w}x{h}"), 12);
             }
         }
 
         // 专门验证 NVENC 20 -> 5 Mbps 动态降码率：不产生任何额外 IDR，且码率立即下降
-        let mut enc = LinuxHwEncoder::new_nvenc(Codec::H264, 1280, 720, 60, 20_000).unwrap();
+        let mut enc =
+            LinuxHwEncoder::new_nvenc(Codec::H264, 1280, 720, 60, 20_000, 20_000).unwrap();
         let frames = noisy_motion_frames(1280, 720, 16);
         let mut before_sizes = Vec::new();
         let mut after_sizes = Vec::new();
         let mut stream = Vec::new();
         for i in 0..120usize {
             if i == 60 {
-                enc.set_bitrate(5_000);
+                enc.set_bitrate(5_000, 5_000);
             }
             // 这一段只看软调码率本身：VBV 的计时一直留在刚开始，不让它在循环里到期重设（重设见下面）
             if let Mode::Nvenc { vbv: Some(vbv), .. } = &mut enc.mode
@@ -2705,7 +2782,8 @@ mod tests {
     #[ignore = "needs a VA-API GPU (AIRHAND_REQUIRE_HW_TEST=1 cargo test -- --ignored)"]
     fn vaapi_bitrate_hysteresis_and_av1_ready_cycle() {
         ensure_gst().unwrap();
-        let Ok(mut enc) = LinuxHwEncoder::new_vaapi(Codec::H264, 640, 360, 30, 8_000, None) else {
+        let Ok(mut enc) = LinuxHwEncoder::new_vaapi(Codec::H264, 640, 360, 30, 8_000, 8_000, None)
+        else {
             assert!(
                 !require_hw(),
                 "AIRHAND_REQUIRE_HW_TEST=1 but VA-API H.264 unavailable"
@@ -2731,34 +2809,13 @@ mod tests {
             );
         }
 
-        // 小幅波动不发关键帧
-        enc.set_bitrate(7_000);
-        let f1 = enc
-            .encode(&pattern_frame(640, 360, 1), false)
-            .unwrap()
-            .unwrap();
-        assert!(!f1.key, "small dip must not emit an unsolicited keyframe");
-
-        // 瞬时降码率未到 2s 不发关键帧
-        enc.set_bitrate(5_000);
-        let f2 = enc
-            .encode(&pattern_frame(640, 360, 2), false)
-            .unwrap()
-            .unwrap();
-        assert!(!f2.key, "transient drop must wait for hold window");
-
-        // 模拟持续超过 2s：下发新码率并产生带参数集的 IDR
-        if let Mode::Vaapi { rate, .. } = &mut enc.mode {
-            rate.pending = Some((
-                Instant::now() - BITRATE_DROP_HOLD - Duration::from_millis(50),
-                BitrateDir::Drop,
-            ));
+        // A lower fixed cap takes effect on the next frame, including a small reduction.
+        for (frame, cap) in [(1, 7_000), (2, 5_000)] {
+            enc.set_bitrate(cap, cap);
+            let output = enc.encode(&pattern_frame(640, 360, frame), false).unwrap().unwrap();
+            assert!(output.key);
+            assert_eq!(enc.enc.property::<u32>("bitrate"), cap);
         }
-        let f3 = enc
-            .encode(&pattern_frame(640, 360, 3), false)
-            .unwrap()
-            .unwrap();
-        assert!(f3.key, "sustained >=1.25x drop should reconfigure with IDR");
         if let Mode::Vaapi { rate, .. } = &enc.mode {
             assert_eq!(rate.active, 5_000);
         }
@@ -2771,11 +2828,12 @@ mod tests {
         }
 
         // 若支持 VA-API AV1，额外验证 READY→PLAYING 码率切换后仍能严格解码
-        if let Ok(mut av1) = LinuxHwEncoder::new_vaapi(Codec::AV1, 640, 360, 30, 6_000, None) {
+        if let Ok(mut av1) = LinuxHwEncoder::new_vaapi(Codec::AV1, 640, 360, 30, 6_000, 6_000, None)
+        {
             let mut stream = Vec::new();
             for i in 0..8u32 {
                 if i == 4 {
-                    av1.set_bitrate(2_000);
+                    av1.set_bitrate(2_000, 2_000);
                 }
                 let ef = av1
                     .encode(&pattern_frame(640, 360, i), i == 0 || i == 4)

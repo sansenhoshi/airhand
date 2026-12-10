@@ -30,7 +30,9 @@ internal sealed partial class VideoWindow
         RecordReadiness(captureFailed ? "cursor-source-reverted-capture-error" : "cursor-source-reverted-unconfirmed", 0);
         ShowLocalNotice((captureFailed ? "对端报告画面采集失败。" : "未确认切换后的新画面。") + "已请求恢复原始采集，本机光标叠加设置未变。");
     }
-    private bool WantsRelative => peerPlatform is not ("android" or "ios") && contacts.Count == 0 && (mouseMode == "game" || mouseMode == "auto" && remoteCursor.Known && !remoteCursor.Visible);
+    private bool RemoteCursorHidden => remoteCursor.Known && !remoteCursor.Visible;
+    private bool WantsRelative => peerPlatform is not ("android" or "ios") && contacts.Count == 0 &&
+        (mouseMode == "game" || mouseMode == "auto" && inputPolicy.AutomaticRelative);
     private double PointerVisualScale() => Ui.WindowScale(this) * (viewportFit ? 1 : Math.Clamp(viewportZoom, 1, 4));
     private ViewportTransform PointerTransform()
     {
@@ -52,9 +54,9 @@ internal sealed partial class VideoWindow
             bool wasRelative = WantsRelative, wasSeparate = SeparateVisibleCursor;
             bool foregroundActive = IsWindowForeground && IsNativeInputActive;
             if (!remoteCursor.Read(Convert.FromBase64String(encoded))) return;
+            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, mouseButtons != 0);
             inputPolicy.OnRemoteCursorChanged(wasRelative, WantsRelative, foregroundActive);
-            if (!wasRelative && WantsRelative && inputPolicy.RelativeClickRequired) ReleaseInput();
-            UpdateNativeRelative(); UpdateCursorVisual();
+            UpdateNativeRelative(); UpdateCursorVisual(); UpdateNativeViewport();
             if (!wasSeparate && SeparateVisibleCursor && DrawCursorOnHost) RemoteAction?.Invoke("cursor-metadata");
         }
         catch (FormatException) { }
@@ -73,6 +75,8 @@ internal sealed partial class VideoWindow
         try
         {
             inputLayer.SetPictureCursor(hide, owned && showLocal ? remoteCursor.Shape : null, effectiveScale);
+            if (nativeViewportVisible && inputHandle is { IsClosed: false, IsInvalid: false } keys)
+                NativeInput.awi_viewport_cursor(keys, inputLayer.CursorHandle);
         }
         catch (Exception) when (!closed)
         {
@@ -101,19 +105,26 @@ internal sealed partial class VideoWindow
         }
         NativeInput.awi_relative(inputHandle, true, clip.Left, clip.Top, clip.Width, clip.Height);
     }
-    private static object ContactPayload(ContactEvent point) => new { type = "touch", id = point.Id, phase = point.Phase, x = point.X, y = point.Y };
+    private static int TouchPhaseCode(string phase) => phase switch
+    {
+        "down" => 0,
+        "move" => 1,
+        "up" => 2,
+        _ => 3
+    };
     private void CancelContacts()
     {
         var cancelled = contacts.CancelAll();
         ulong route = (ulong)Interlocked.Read(ref inputRoute);
         if (route == 0 || inputHandle is null || AutomationLease.Active) return;
-        lock (inputSubmission) foreach (var point in cancelled) RemoteInput?.Invoke(route, JsonSerializer.Serialize(ContactPayload(point)));
+        foreach (var point in cancelled)
+            NativeInput.awi_input(inputHandle, 107, point.Id, 3, (float)point.X, (float)point.Y, 0, 0);
     }
     private void ContactPointer(PointerRoutedEventArgs args, string phase)
     {
         args.Handled = true;
         uint pointer = args.Pointer.PointerId;
-        if (phase == "cancel") { if (contacts.End(pointer, true) is { } cancelled) SendPointer(ContactPayload(cancelled)); if (contacts.Count == 0) ReleaseInput(); return; }
+        if (phase == "cancel") { if (contacts.End(pointer, true) is { } cancelled) SendTouch(cancelled); if (contacts.Count == 0) ReleaseInput(); return; }
         if (!RemoteContacts.CanForward(touchSupported, ActiveVideoStream))
         {
             if (phase == "down") { ReleaseInput(); ShowLocalNotice(!touchSupported ? "对端未声明触摸能力；当前协议的笔接触也需要该能力。" : "当前协议触摸仅支持首路画面；请切回连接时的屏幕。"); }
@@ -131,7 +142,7 @@ internal sealed partial class VideoWindow
         }
         else { if (inputHandle is null || !NativeInput.awi_active(inputHandle)) return; point = contacts.Move(pointer, x, y); }
         if (phase == "up") point = contacts.End(pointer, false);
-        if (point is not null) SendPointer(ContactPayload(point));
+        if (point is not null) SendTouch(point);
         UpdateNativeRelative();
         if (phase == "down" && point is not null) inputLayer.CapturePointer(args.Pointer);
         if (phase == "up") { inputLayer.ReleasePointerCapture(args.Pointer); if (contacts.Count == 0) ReleaseInput(); }
@@ -178,10 +189,11 @@ internal sealed partial class VideoWindow
                 item.Click += (_, _) =>
                 {
                     bool previous = DrawCursorOnHost;
-                    ReleaseInput(true); mouseMode = mode; inputPolicy.OnModeChanged();
+                    ReleaseInput(true); mouseMode = mode; ResetPointerMode();
                     if (DrawCursorOnHost != previous) RemoteAction?.Invoke("cursor-mode-changed");
                     RefreshCursorOption(); ControlSettingsChanged?.Invoke(); UpdateCursorVisual();
                     ShowLocalNotice(mode == "game" ? $"点击画面锁定鼠标；按 {UserPreferences.Current.ReleaseChord} 释放。" : "鼠标模式已切换；滑入画面即可操作。");
+                    UpdateNativeViewport();
                 };
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, "Menu.Pointer." + mode);
                 PrepareMenuRow(item); branch.Items.Add(item);
@@ -195,5 +207,11 @@ internal sealed partial class VideoWindow
             PrepareMenuRow(touch); branch.Items.Add(touch);
         }
         menu.Items.Add(branch);
+    }
+
+    private void ResetPointerMode()
+    {
+        inputPolicy.OnModeChanged();
+        inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
     }
 }

@@ -58,6 +58,9 @@ pub const CHUNK: usize = 256 * 1024;
 /// 取的一方一次给多少额度：给的一方没被读走的最多这么多（中转上为一次取用最多积压这么多）
 pub const WINDOW: u64 = 2 * 1024 * 1024;
 
+/// 直连（`Via::Direct`）活跃时取的一方动态放大的信用窗口，跑满千兆/高 BDP 直连带宽
+pub const DIRECT_WINDOW: u64 = 16 * 1024 * 1024;
+
 /// 取的一方同时最多取这么多个文件（本机几个程序同时在读时），多的排队
 pub const MAX_FETCHES: usize = 4;
 
@@ -165,6 +168,39 @@ impl FileEntry {
     }
 }
 
+/// A delayed PNG clipboard item carried over the file fetch stream.
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipImage {
+    #[n(0)]
+    pub width: u32,
+    #[n(1)]
+    pub height: u32,
+    #[n(2)]
+    pub size: u32,
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub png_sha256: [u8; 32],
+}
+
+impl ClipImage {
+    pub fn valid(&self) -> bool {
+        (24..=crate::session::MAX_CLIPBOARD_IMAGE).contains(&(self.size as usize))
+            && (1..=8192).contains(&self.width)
+            && (1..=8192).contains(&self.height)
+            && u64::from(self.width) * u64::from(self.height) <= 16_777_216
+    }
+
+    pub fn entry(&self) -> FileEntry {
+        FileEntry {
+            path: vec!["clipboard.png".into()],
+            kind: FileKind::File,
+            size: u64::from(self.size),
+            mtime: None,
+            target: None,
+        }
+    }
+}
+
 /// 剪贴板里的文件（见模块说明）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub enum FileMsg {
@@ -250,13 +286,23 @@ pub enum FileMsg {
         #[n(1)]
         error: FileError,
     },
+    /// Announce a screenshot only after both sides negotiate delayed image rendering.
+    #[n(8)]
+    ImageOffer {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        image: ClipImage,
+    },
 }
 
 impl FileMsg {
     /// 走哪条通道：公告、列表可能很大，走大块通道；别的都很小
     pub fn lane(&self) -> SessionLane {
         match self {
-            FileMsg::Offer { .. } | FileMsg::Listing { .. } => SessionLane::Bulk,
+            FileMsg::Offer { .. } | FileMsg::ImageOffer { .. } | FileMsg::Listing { .. } => {
+                SessionLane::Bulk
+            }
             FileMsg::Ready { .. }
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }
@@ -399,13 +445,22 @@ mod tests {
                 fetch: 9,
                 error: FileError::TooLarge,
             },
+            FileMsg::ImageOffer {
+                clip: 5,
+                image: ClipImage {
+                    width: 3840,
+                    height: 2160,
+                    size: 18 * 1024 * 1024,
+                    png_sha256: [7; 32],
+                },
+            },
         ];
         for m in msgs {
             let back: FileMsg = minicbor::decode(&minicbor::to_vec(&m).unwrap()).unwrap();
             assert_eq!(back, m);
             let lane = m.lane();
             match m {
-                FileMsg::Offer { .. } | FileMsg::Listing { .. } => {
+                FileMsg::Offer { .. } | FileMsg::ImageOffer { .. } | FileMsg::Listing { .. } => {
                     assert_eq!(lane, SessionLane::Bulk)
                 }
                 _ => assert_eq!(lane, SessionLane::Control),

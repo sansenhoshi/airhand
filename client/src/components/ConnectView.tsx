@@ -13,7 +13,7 @@ import { THEME_MODES, setThemeMode, useThemeMode } from "../lib/theme";
 import { getForceRelay, subscribeForceRelay } from "../lib/connection-policy";
 import { confirmAction } from "../lib/confirmation";
 import { bestCodec } from "../lib/codec";
-import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings } from "../lib/presets";
+import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings, qualitySummary } from "../lib/presets";
 import { isDesktop, store, useSession, useSessionTitle, useStore, type Draft, type Session } from "../lib/store";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
@@ -296,6 +296,9 @@ export function ConnectView() {
             <div className="preset-desc muted small">
               {preset === "custom" ? t("quality.customSummary", { resolution: customQuality.maxShort ? `${customQuality.maxShort}p` : t("quality.native"), fps: customQuality.fps, mbps: customQuality.bitrateKbps / 1000 }) : presetDesc(preset)} · {t("connect.prefer", { codec: CODEC_LABEL[codec] })}
             </div>
+            {known?.quality && (
+              <div className="preset-desc muted small">{t("connect.savedDeviceQuality", { quality: qualitySummary(known.quality) })}</div>
+            )}
           </div>
 
           {error && (
@@ -729,6 +732,7 @@ function DeviceDetail({ device, busy, online, onConnect }: {
         <span className="muted">{t("devices.lastSeen",{time:state==="online"?t("devices.now"):status?.lastSeenMs?new Date(status.lastSeenMs).toLocaleString(getLang()==="zh"?"zh-CN":"en"):t("devices.noLastSeen")})}</span>
         {session && <span className="muted">{sessionStateText(session)}</span>}
       </p>
+      {device.quality && <p className="muted small">{t("devices.quality", { quality: qualitySummary(device.quality) })}</p>}
       <Button type="button" variant="ghost" className="device-preview" disabled={!canConnect} onPress={onConnect} aria-label={t(hasWindow ? "workspace.openWindow" : "devices.previewConnect",{name:deviceTitle(device)})}>
         {preview&&state==="online"?<img src={preview.url} width="320" height="180" alt={t("devices.previewAlt",{name:deviceTitle(device)})} />:
           <span className="device-preview-placeholder"><IconMonitor size={44}/><span>{state==="online"?t(canPreview&&preview===undefined?"devices.previewLoading":"devices.previewUnavailable"):t(`devices.state.${state}`)}</span></span>}

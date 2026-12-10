@@ -33,7 +33,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
-use tracing::warn;
 
 /// 每个账户最多保存多少台（控制台也按这个数截断）
 pub const MAX: usize = 50;
@@ -119,17 +118,20 @@ fn host_key(s: &str) -> Option<String> {
 
 // ───────────────────────────── 读 ─────────────────────────────
 
+/// 配置文件里本账户的设备（区分“文件不存在/空”与“瞬时读取失败”）
+pub fn try_load() -> anyhow::Result<Vec<Device>> {
+    let Some(text) = crate::config::try_read_text()? else {
+        return Ok(Vec::new());
+    };
+    let doc = text.parse::<toml_edit::DocumentMut>()
+        .map_err(|e| anyhow::anyhow!("config.toml isn't valid TOML: {e}"))?;
+    let list = entries(&doc).into_iter().filter_map(open).collect();
+    Ok(normalize(list))
+}
+
 /// 配置文件里本账户的设备（文件不存在、没有设备时为空）
 pub fn load() -> Vec<Device> {
-    let Some(text) = crate::config::read_text() else {
-        return Vec::new();
-    };
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-        warn!("config.toml isn't valid TOML, can't read the saved devices");
-        return Vec::new();
-    };
-    let list = entries(&doc).into_iter().filter_map(open).collect();
-    normalize(list)
+    try_load().unwrap_or_default()
 }
 
 /// 文件里的所有项（`code` 还没解密）

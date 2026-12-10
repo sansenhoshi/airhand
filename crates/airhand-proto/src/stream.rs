@@ -58,11 +58,12 @@ impl SessionLane {
         }
     }
 
-    /// QUIC 发送优先级：控制不等画面，文件使用剩余带宽。
+    /// QUIC 发送优先级：Control > Video > Bulk > File。
     pub const fn priority(self) -> i32 {
         match self {
-            Self::Control => 10,
-            Self::Bulk | Self::Video(_) => 1,
+            Self::Control => i32::MAX,
+            Self::Video(_) => 1_000_000_000,
+            Self::Bulk => 100,
             Self::File => 0,
         }
     }

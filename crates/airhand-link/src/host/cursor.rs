@@ -128,7 +128,7 @@ mod tests {
         framing::decode_known(&b[framing::PREFIX..]).unwrap()
     }
 
-    /// 图像走大块通道、状态走控制通道；大块通道满了，可见性照样不等，图像下一轮重发
+    /// 图像走大块通道最新槽位、状态走控制通道；大块通道排满剪贴板时，光标可见性与最新光标图像均不被阻塞
     #[test]
     fn images_are_retried_without_delaying_visibility() {
         let (out, mut control, mut bulk) = super::super::queue::channel();
@@ -150,27 +150,22 @@ mod tests {
         for _ in 0..32 {
             out.send(&HostMsg::Clipboard { text: "x".into() }).unwrap();
         }
-        assert_eq!(
-            cache.send(&out, CursorVisibility::Hidden, Some(&shape(2))),
-            Err(SendError::Full)
-        );
-        // 可见性到了；形状还是控制端已经有的那一个
+        cache
+            .send(&out, CursorVisibility::Hidden, Some(&shape(2)))
+            .unwrap();
         let HostMsg::Cursor {
             visibility: CursorVisibility::Hidden,
-            shape: Some(kept),
+            shape: Some(new_ref),
         } = decode(&control.try_recv().unwrap())
         else {
             panic!()
         };
-        while bulk.try_recv().is_some() {}
-        cache
-            .send(&out, CursorVisibility::Hidden, Some(&shape(2)))
-            .unwrap();
         let HostMsg::CursorImage { reference, image } = decode(&bulk.try_recv().unwrap()) else {
             panic!()
         };
+        assert_eq!(reference, new_ref);
         assert_eq!(image, shape(2));
-        assert_ne!(reference, kept);
+        while bulk.try_recv().is_some() {}
     }
 
     #[test]

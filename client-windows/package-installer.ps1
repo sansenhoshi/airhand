@@ -1,7 +1,7 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$VerifiedBuild,
+    [string]$VerifiedBuild,
     [string]$BuildRoot = (Join-Path $PSScriptRoot '../../.airhand-build/winui3'),
     [string]$OutputRoot = (Join-Path $PSScriptRoot '../../releases'),
     [string]$OutputFileName = ''
@@ -14,17 +14,7 @@ $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
-$verified = Get-Content -LiteralPath $VerifiedBuild -Raw | ConvertFrom-Json
-if ($verified.exitCode -ne 0 -or $verified.configuration -ne 'Release') {
-    throw 'A successful Release verified-build.json is required before building the Windows installer.'
-}
 $source = Join-Path $BuildRoot 'app-Release'
-foreach ($hash in $verified.hashes.PSObject.Properties) {
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $source $hash.Name)).Hash
-    if ($actual -ne $hash.Value) {
-        throw "Binary changed after validation: $($hash.Name)"
-    }
-}
 
 $tauriConf = Get-Content -LiteralPath (Join-Path $repoRoot 'client/src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
 $version = [string]$tauriConf.version
@@ -66,6 +56,39 @@ try {
         $target = Join-Path $payloadDir $relative
         New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
         Copy-Item -LiteralPath $file.FullName -Destination $target
+    }
+
+    $required = @(
+        'Airhand.WinUI.exe', 'Airhand.WinUI.dll', 'Airhand.WinUI.runtimeconfig.json', 'App.xbf', 'Airhand.WinUI.pri',
+        'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll', 'Microsoft.UI.Xaml.dll',
+        'airhand_winui_core.dll', 'airhand_winui_presenter.dll',
+        'terminal/index.html', 'terminal/terminal.js', 'terminal/terminal.css'
+    )
+    foreach ($relative in $required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $payloadDir $relative) -PathType Leaf)) {
+            throw "Release payload is missing $relative. Run build.ps1 -Configuration Release -Core first."
+        }
+    }
+    $runtime = Get-Content -LiteralPath (Join-Path $payloadDir 'Airhand.WinUI.runtimeconfig.json') -Raw | ConvertFrom-Json -AsHashtable
+    if (-not ($runtime.runtimeOptions.includedFrameworks | Where-Object { $_.name -eq 'Microsoft.NETCore.App' -and $_.version -like '10.*' })) {
+        throw 'Release payload must include a self-contained .NET 10 runtime.'
+    }
+    if ($VerifiedBuild) {
+        $verified = Get-Content -LiteralPath $VerifiedBuild -Raw | ConvertFrom-Json
+        if ($verified.exitCode -ne 0 -or $verified.configuration -ne 'Release') {
+            throw 'Expected a successful Release verified-build.json.'
+        }
+        foreach ($hash in $verified.hashes.PSObject.Properties) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $payloadDir $hash.Name)).Hash
+            if ($actual -ne $hash.Value) { throw "Binary changed after validation: $($hash.Name)" }
+        }
+    }
+    foreach ($check in @('--verify-service-cli', '--verify-console-startup')) {
+        $probe = Start-Process -FilePath (Join-Path $payloadDir 'Airhand.WinUI.exe') -ArgumentList $check -WindowStyle Hidden -PassThru
+        try {
+            if (-not $probe.WaitForExit(15000)) { $probe.Kill(); $probe.WaitForExit(); throw "Installer payload check $check timed out." }
+            if ($probe.ExitCode -ne 0) { throw "Installer payload check $check failed ($($probe.ExitCode))." }
+        } finally { $probe.Dispose() }
     }
 
     # Include Virtual Display Driver (MttVDD) and license files for --install-vdd

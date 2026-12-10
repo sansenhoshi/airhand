@@ -13,7 +13,7 @@
  <ItemGroup><Compile Include="../../Airhand.WinUI/VideoViewLayout.cs" Link="VideoViewLayout.cs"/><Compile Include="../../Airhand.WinUI/SessionTextInput.cs" Link="SessionTextInput.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/PeerFeedback.cs" Link="PeerFeedback.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/PrivacyStatus.cs" Link="PrivacyStatus.cs"/></ItemGroup>
- <ItemGroup><Compile Include="../../Airhand.WinUI/WindowSizePreferences.cs" Link="WindowSizePreferences.cs"/></ItemGroup>
+ <ItemGroup><Compile Include="../../Airhand.WinUI/WindowSizePreferences.cs" Link="WindowSizePreferences.cs"/><Compile Include="../../Airhand.WinUI/LocalFileStore.cs" Link="LocalFileStore.cs"/><Compile Include="../../Airhand.WinUI/DeviceSnapshotCache.cs" Link="DeviceSnapshotCache.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/DeviceMetadata.cs" Link="DeviceMetadata.cs"/><Compile Include="../../Airhand.WinUI/DeviceControlPolicy.cs" Link="DeviceControlPolicy.cs"/><Compile Include="../../Airhand.WinUI/SingleInstancePolicy.cs" Link="SingleInstancePolicy.cs"/><Compile Include="../../Airhand.WinUI/RemotePointerState.cs" Link="RemotePointerState.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/CodecPolicy.cs" Link="CodecPolicy.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/CaptionRegionLayout.cs" Link="CaptionRegionLayout.cs"/></ItemGroup>

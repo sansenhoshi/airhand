@@ -46,11 +46,13 @@ pub struct OpenH264Encoder {
     yuv: I420,
     info: EncoderInfo,
     kbps: u32,
+    /// `ENCODER_OPTION_MAX_BITRATE`（kbps）：固定码率时等于 `kbps`，自适应时不超过画质设置的上限
+    peak_kbps: u32,
     epoch: Instant,
 }
 
 impl OpenH264Encoder {
-    pub fn new(w: u32, h: u32, fps: u8, kbps: u32) -> Result<Self> {
+    pub fn new(w: u32, h: u32, fps: u8, kbps: u32, peak_kbps: u32) -> Result<Self> {
         // 码率越高，允许的最低 QP 越低（画质上限越高）
         let min_qp = if kbps >= 15_000 {
             10
@@ -64,7 +66,7 @@ impl OpenH264Encoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .skip_frames(false)
+            .skip_frames(true)
             .complexity(Complexity::Low)
             .qp(QpRange::new(min_qp, 42))
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
@@ -76,7 +78,7 @@ impl OpenH264Encoder {
         let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)
             .map_err(|e| anyhow!("can't initialize OpenH264: {e}"))?;
         let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
-        Ok(Self {
+        let mut me = Self {
             enc,
             yuv: I420 {
                 width: w,
@@ -94,9 +96,48 @@ impl OpenH264Encoder {
                 // 第几路画面由编码管线填（见 pipeline）
                 stream: 0,
             },
-            kbps,
+            kbps: 0,
+            peak_kbps: 0,
             epoch: Instant::now(),
-        })
+        };
+        // openh264 initializes the native encoder on its first frame. Initialize with
+        // a private frame before setting options, then start the published stream at an IDR.
+        me.enc.encode(&me.yuv).map_err(|e| anyhow!("initializing OpenH264 frame: {e}"))?;
+        me.apply_bitrate(kbps, peak_kbps)?;
+        me.enc.force_intra_frame();
+        Ok(me)
+    }
+
+    /// OpenH264 的平均码率与峰值上限分开设置（[`Self::set_bitrate`] 用同一个 `SBitrateInfo` 结构）
+    fn apply_bitrate(&mut self, kbps: u32, peak_kbps: u32) -> Result<()> {
+        let bps = |kbps: u32| kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
+        let mut target = openh264_sys2::SBitrateInfo {
+            iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
+            iBitrate: bps(kbps),
+        };
+        let mut peak = openh264_sys2::SBitrateInfo {
+            iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
+            iBitrate: bps(peak_kbps),
+        };
+        unsafe {
+            let api = self.enc.raw_api();
+            let mean_ptr = (&raw mut target).cast();
+            let peak_ptr = (&raw mut peak).cast();
+            let mean = openh264_sys2::ENCODER_OPTION_BITRATE;
+            let max = openh264_sys2::ENCODER_OPTION_MAX_BITRATE;
+            let updates = if peak_kbps >= self.peak_kbps {
+                [(max, peak_ptr), (mean, mean_ptr)]
+            } else {
+                [(mean, mean_ptr), (max, peak_ptr)]
+            };
+            for (option, value) in updates {
+                let result = api.set_option(option, value);
+                anyhow::ensure!(result == 0, "OpenH264 bitrate option {option} failed ({result})");
+            }
+        }
+        self.kbps = kbps;
+        self.peak_kbps = peak_kbps;
+        Ok(())
     }
 }
 
@@ -105,25 +146,12 @@ impl VideoEncoder for OpenH264Encoder {
         &self.info
     }
 
-    fn set_bitrate(&mut self, kbps: u32) {
-        if kbps == self.kbps {
+    fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32) {
+        if kbps == self.kbps && peak_kbps == self.peak_kbps {
             return;
         }
-        self.kbps = kbps;
-        let mut info = openh264_sys2::SBitrateInfo {
-            iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
-            iBitrate: kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
-        };
-        unsafe {
-            let api = self.enc.raw_api();
-            api.set_option(
-                openh264_sys2::ENCODER_OPTION_BITRATE,
-                (&raw mut info).cast(),
-            );
-            api.set_option(
-                openh264_sys2::ENCODER_OPTION_MAX_BITRATE,
-                (&raw mut info).cast(),
-            );
+        if let Err(error) = self.apply_bitrate(kbps, peak_kbps) {
+            tracing::warn!("{error}");
         }
     }
 

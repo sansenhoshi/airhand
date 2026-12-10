@@ -224,10 +224,11 @@ internal sealed class SessionTelemetry
     internal bool? Direct { get; private set; }
     internal double? LossImpactPercent { get; private set; }
     internal string Link => Direct is null ? "协商中" : Direct.Value ? "直连" : "中转";
-    internal string Statistics { get; private set; } = "帧率 — · 码率 — · 延迟 —";
+    internal string Statistics { get; private set; } = "帧率 — · 接收总码率 — · 延迟 —";
     internal string HeaderFps { get; private set; } = "— FPS";
     internal string HeaderRate { get; private set; } = "—Mbps";
     internal string HeaderRtt { get; private set; } = "—ms";
+    internal string HoverStatistics => $"{HeaderFps} · {HeaderRate} · {HeaderRtt}";
     internal string LossSummary => LossImpactPercent is double pct ? $"{pct:0.#}%" : "—";
     internal string Resolution { get; private set; } = "等待视频尺寸";
     internal string Encoder { get; private set; } = "编码器待报告";
@@ -249,14 +250,14 @@ internal sealed class SessionTelemetry
             $"设备：{FormatDeviceSummary(displayName, reportedName)}",
             $"连接码：{code}",
             $"连接方式：{Link}",
-            $"性能：{Statistics}",
+            $"性能：{HoverStatistics}",
             $"编码方式：{Encoder}",
             $"丢包影响：{LossSummary}");
     }
     internal void Reset()
     {
         Direct = null; LossImpactPercent = null;
-        Statistics = "帧率 — · 码率 — · 延迟 —"; Resolution = "等待视频尺寸"; Encoder = "编码器待报告"; EncoderName = "";
+        Statistics = "帧率 — · 接收总码率 — · 延迟 —"; Resolution = "等待视频尺寸"; Encoder = "编码器待报告"; EncoderName = "";
         HeaderFps = "— FPS"; HeaderRate = "—Mbps"; HeaderRtt = "—ms";
     }
     internal void ReadStats(JsonElement value)
@@ -265,11 +266,16 @@ internal sealed class SessionTelemetry
         LossImpactPercent = value.TryGetProperty("stallPct", out var stall) && stall.ValueKind == JsonValueKind.Number && double.IsFinite(stall.GetDouble())
             ? Math.Clamp(stall.GetDouble(), 0, 100) : null;
         double fps = value.GetProperty("fps").GetDouble(), kbps = value.GetProperty("kbps").GetDouble();
+        // kbps 是画面 + 声音的应用层接收总速率；videoKbps 只算视频包（多路相加，含画面包头），用来对照编码器输出
+        double? video = (value.TryGetProperty("videoRxKbps", out var vk) || value.TryGetProperty("videoKbps", out vk)) && vk.ValueKind == JsonValueKind.Number ? vk.GetDouble() : null;
+        string audio = value.TryGetProperty("audioKbps", out var ak) && ak.ValueKind == JsonValueKind.Number ? $" · 音频 {Rate(ak.GetDouble())}" : "";
+        string window = value.TryGetProperty("statsWindowMs", out var sw) && sw.ValueKind == JsonValueKind.Number ? $" · {sw.GetDouble():0} ms 窗口" : "";
         string rtt = value.TryGetProperty("rttMs", out var ms) && ms.ValueKind == JsonValueKind.Number ? $"{ms.GetDouble():0} ms" : "—";
+        static string Rate(double kbps) => kbps >= 1000 ? $"{kbps / 1000:0.0} Mbps" : $"{kbps:0} kbps";
         HeaderFps = $"{fps:0} FPS";
         HeaderRate = kbps >= 1000 ? $"{kbps / 1000:0.#}Mbps" : $"{kbps:0}kbps";
         HeaderRtt = ms.ValueKind == JsonValueKind.Number ? $"{ms.GetDouble():0}ms" : "—ms";
-        Statistics = $"{fps:0} fps · {(kbps >= 1000 ? $"{kbps / 1000:0.0} Mbps" : $"{kbps:0} kbps")} · {rtt}";
+        Statistics = $"{fps:0} fps · 接收总 {Rate(kbps)}{(video is { } v ? $"（视频 {Rate(v)}{audio}{window}）" : "")} · {rtt}";
         Resolution = $"{value.GetProperty("width")} × {value.GetProperty("height")}";
     }
     internal void ReadEncoder(JsonElement value)

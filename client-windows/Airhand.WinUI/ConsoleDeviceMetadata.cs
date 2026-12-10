@@ -14,18 +14,20 @@ internal sealed partial class ConsoleWindow
     private Button? snapshotEntry, deviceRepair, deviceDisconnect, deviceFocusTerminal;
     private InfoBar? deviceOutgoingBlockedBar;
     private Image? snapshotImage, snapshotHoverImage;
+    private Grid? snapshotPicture;
     private BitmapIcon? snapshotPlaceholder;
     private bool mobileSnapshot;
     private MenuFlyoutItem? deviceTerminal;
     private TextBlock? snapshotAction;
     private string? metadataDevice;
-    private DeviceSnapshot? displayedSnapshot;
+    private DeviceSnapshot? displayedSnapshot, decodingSnapshot;
     private int snapshotRevision;
+    private readonly Dictionary<DeviceSnapshot, (WriteableBitmap Normal, WriteableBitmap Hover)> snapshotBitmapCache = [];
     private StackPanel? authorizedDevices;
 
     private UIElement BuildDeviceSnapshot(JsonElement device)
     {
-        metadataDevice = String(device, "code"); displayedSnapshot = null; ++snapshotRevision;
+        metadataDevice = String(device, "code"); displayedSnapshot = decodingSnapshot = null; ++snapshotRevision;
         mobileSnapshot = DevicePlatformIcon(String(device, "os")) is "logo-android" or "logo-apple";
         devicePresence = Ui.Text("", 13);
         var image = snapshotImage = new Image { Stretch = Stretch.UniformToFill, Visibility = Visibility.Collapsed, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
@@ -35,7 +37,7 @@ internal sealed partial class ConsoleWindow
         skeleton.Foreground = Ui.Resource("ControlStrongFillColorDefaultBrush");
         var hover = snapshotHoverImage = new Image { Stretch = image.Stretch, Opacity = 0, IsHitTestVisible = false };
         AutomationProperties.SetAccessibilityView(hover, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
-        var picture = new Grid();
+        var picture = snapshotPicture = new Grid();
         picture.Children.Add(image);
         picture.Children.Add(hover);
         var media = new Grid();
@@ -187,7 +189,7 @@ internal sealed partial class ConsoleWindow
         if (shell.OutgoingBlockReason(code) is { } blocked) { if (!disposed) notice.Text = blocked; return; }
         if (shell.DeviceMetadata.Status(code).State != "online") return;
         try { if (terminal) await shell.ConnectTerminalAsync(code, null); else await shell.ConnectAsync(code, null, ConnectionQuality.FromSavedDevice(SelectedDevice()), preserveCodec: true); }
-        catch (Exception error) { if (!disposed) notice.Text = error.Message; }
+        catch (Exception error) { if (!disposed) notice.Text = DesktopRetryPolicy.Describe(error.Message).Message; }
     }
     private void DeviceMetadataChanged()
     {
@@ -271,7 +273,7 @@ internal sealed partial class ConsoleWindow
     }
     private void RefreshDeviceMetadataView()
     {
-        if (disposed || selectedPage != "device" || metadataDevice is not { } code || selectedDevice != code || snapshotImage is null || snapshotHoverImage is null || snapshotPlaceholder is null || devicePresence is null) return;
+        if (disposed || selectedPage != "device" || metadataDevice is not { } code || selectedDevice != code || snapshotImage is null || snapshotHoverImage is null || snapshotPlaceholder is null || snapshotPicture is not { } picture || snapshotEntry?.Content is not Grid frame || devicePresence is null) return;
         var status = shell.DeviceMetadata.Status(code);
         var controlState = shell.DeviceControlState(code);
         detailMenuRefresh?.Invoke();
@@ -305,47 +307,56 @@ internal sealed partial class ConsoleWindow
         if (deviceTerminal is not null) deviceTerminal.IsEnabled = shell.OutgoingBlockReason(code) is null && status.State == "online";
         if (deviceRepair is not null) deviceRepair.Visibility = status.State == "unpaired" && blockReason is null ? Visibility.Visible : Visibility.Collapsed;
         var snapshot = shell.DeviceMetadata.Snapshot(code);
+        if (snapshot is null) shell.RestoreDeviceSnapshot(code);
         ToolTipService.SetToolTip(snapshotImage, snapshot is null ? "无可用快照" : "快照拍摄于 " + DateTimeOffset.FromUnixTimeMilliseconds(snapshot.CapturedMs).ToLocalTime().ToString("g"));
-        if (snapshot is not null && !ReferenceEquals(snapshot, displayedSnapshot))
+        if (snapshot is not null && !ReferenceEquals(snapshot, displayedSnapshot) && !ReferenceEquals(snapshot, decodingSnapshot))
         {
-            displayedSnapshot = snapshot; int revision = ++snapshotRevision;
+            decodingSnapshot = snapshot; int revision = ++snapshotRevision;
             var image = snapshotImage; var hover = snapshotHoverImage; var skeleton = snapshotPlaceholder; bool mobile = mobileSnapshot;
             _ = DecodeAsync();
             async Task DecodeAsync()
             {
                 try
                 {
-                    var bitmaps = await SnapshotPreviewBitmap.DecodeAsync(snapshot);
-                    if (disposed || revision != snapshotRevision || selectedDevice != code ||
-                        !ReferenceEquals(snapshotImage, image) || !ReferenceEquals(shell.DeviceMetadata.Snapshot(code), snapshot)) return;
+                    if (!snapshotBitmapCache.TryGetValue(snapshot, out var bitmaps))
+                    {
+                        bitmaps = await SnapshotPreviewBitmap.DecodeAsync(snapshot);
+                        if (snapshotBitmapCache.Count >= 32) snapshotBitmapCache.Clear();
+                        snapshotBitmapCache[snapshot] = bitmaps;
+                    }
+                    if (disposed || revision != snapshotRevision || selectedPage != "device" || selectedDevice != code ||
+                        !ReferenceEquals(snapshotImage, image) || !ReferenceEquals(shell.DeviceMetadata.Snapshot(code), snapshot))
+                        return;
 
                     bool fitWholeScreen = mobile || snapshot.Height > snapshot.Width;
                     image.Tag = snapshot;
-                    var picture = (Grid)image.Parent;
                     image.Stretch = hover.Stretch = fitWholeScreen ? Stretch.Uniform : Stretch.UniformToFill;
                     picture.HorizontalAlignment = fitWholeScreen ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
                     picture.VerticalAlignment = fitWholeScreen ? VerticalAlignment.Center : VerticalAlignment.Stretch;
-                    if (fitWholeScreen && picture.Parent is Grid frame)
+                    if (fitWholeScreen && frame.ActualWidth > 0 && frame.ActualHeight > 0)
                         FitSnapshotInside(picture, snapshot, frame.ActualWidth, frame.ActualHeight);
                     else { picture.Width = double.NaN; picture.Height = double.NaN; }
                     image.Source = bitmaps.Normal;
                     hover.Source = bitmaps.Hover;
                     image.Visibility = Visibility.Visible;
                     skeleton.Visibility = Visibility.Collapsed;
+                    displayedSnapshot = snapshot; decodingSnapshot = null;
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    if (!disposed && revision == snapshotRevision)
-                    {
-                        shell.DeviceMetadata.PreviewFailed(code);
-                        if (image.Source is null) skeleton.Visibility = Visibility.Visible;
-                    }
+                    if (disposed || revision != snapshotRevision) return;
+                    System.Diagnostics.Trace.WriteLine($"Device snapshot display failed: {error.GetType().Name} ({error.HResult:X8})");
+                    if (image.Source is null) skeleton.Visibility = Visibility.Visible;
+                }
+                finally
+                {
+                    if (revision == snapshotRevision) decodingSnapshot = null;
                 }
             }
         }
         if (snapshot is null)
         {
-            ++snapshotRevision; displayedSnapshot = null; snapshotImage.Source = null; snapshotHoverImage.Source = null; snapshotImage.Tag = null;
+            ++snapshotRevision; displayedSnapshot = decodingSnapshot = null; snapshotImage.Source = null; snapshotHoverImage.Source = null; snapshotImage.Tag = null;
             snapshotImage.Visibility = Visibility.Collapsed; snapshotPlaceholder.Visibility = Visibility.Visible;
         }
     }

@@ -18,29 +18,69 @@ internal sealed class DeviceMetadata
     private readonly Dictionary<string, string> aliases = [];
     private readonly Dictionary<string, DeviceStatusInfo> statuses = [];
     private readonly Dictionary<string, DeviceSnapshot> snapshots = [];
-    private readonly HashSet<string> requested = [], unavailable = [];
+    private readonly HashSet<string> requested = [], unavailable = [], stale = [];
     internal bool Connected { get; private set; }
+    // The devices operation returns an array. Missing rows and lost pairing identities can
+    // occur on a degraded read. Only a confirmed local forget removes a cached row.
+    internal static JsonElement MergeDevices(JsonElement previous, JsonElement loaded, string? forgottenCode = null)
+    {
+        var retained = new Dictionary<string, JsonElement>();
+        if (previous.ValueKind == JsonValueKind.Array)
+            foreach (var device in previous.EnumerateArray())
+                retained[device.GetProperty("code").ToString()] = device;
+        if (forgottenCode is not null) retained.Remove(forgottenCode);
+        var result = new List<JsonElement>();
+        foreach (var device in loaded.EnumerateArray())
+        {
+            string code = device.GetProperty("code").ToString();
+            bool existed = retained.Remove(code, out var old);
+            result.Add(existed && HasIdentity(old) && !HasIdentity(device) ? old : device);
+        }
+        result.AddRange(retained.Values);
+        return JsonSerializer.SerializeToElement(result);
+    }
+    private static bool HasIdentity(JsonElement device) =>
+        device.TryGetProperty("hostKey", out var key) && key.ValueKind == JsonValueKind.String &&
+        !string.IsNullOrWhiteSpace(key.GetString());
+    internal bool HasIdentity(string key) => identities.Values.Contains(key, StringComparer.OrdinalIgnoreCase);
     internal void ReplaceDevices(JsonElement devices)
     {
-        var next = devices.EnumerateArray().ToDictionary(d => d.GetProperty("code").ToString(), d => d.TryGetProperty("hostKey", out var key) && key.ValueKind == JsonValueKind.String ? key.GetString() ?? "" : "");
-        foreach (string code in identities.Keys.Union(next.Keys).ToArray())
-            if (!identities.TryGetValue(code, out var old) || !next.TryGetValue(code, out var current) || old != current) Clear(code);
-        identities = next;
-        aliases.Clear();
+        // A degraded list (missing device, null/empty hostKey) is "no information": keep the last
+        // identity and image and wait for the next authoritative list instead of clearing state.
+        var next = new Dictionary<string, string>(identities);
+        var seen = new HashSet<string>();
+        stale.Clear();
         foreach (var device in devices.EnumerateArray())
         {
+            string code = device.GetProperty("code").ToString(); seen.Add(code);
+            string? key = device.TryGetProperty("hostKey", out var raw) && raw.ValueKind == JsonValueKind.String ? raw.GetString() : null;
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                if (identities.ContainsKey(code)) stale.Add(code); else next[code] = "";
+            }
+            else
+            {
+                if (identities.TryGetValue(code, out var old) && old != key) Clear(code);
+                next[code] = key;
+            }
+            if (stale.Contains(code)) continue;
+            aliases.Remove(code);
             if (device.TryGetProperty("alias", out var alias) && alias.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(alias.GetString()))
-                aliases[device.GetProperty("code").ToString()] = alias.GetString()!;
+                aliases[code] = alias.GetString()!;
         }
+        foreach (string code in identities.Keys) if (!seen.Contains(code)) stale.Add(code);
+        identities = next;
     }
+    internal bool IsStale(string code) => stale.Contains(code);
     internal string SessionName(string code, string? hostKey, string? reportedName)
     {
         if (!string.IsNullOrEmpty(hostKey) && identities.GetValueOrDefault(code) == hostKey &&
             aliases.TryGetValue(code, out var alias)) return alias;
         return string.IsNullOrWhiteSpace(reportedName) ? code : reportedName;
     }
-    private void Clear(string code) { statuses.Remove(code); snapshots.Remove(code); requested.Remove(code); unavailable.Remove(code); }
+    private void Clear(string code) { statuses.Remove(code); snapshots.Remove(code); requested.Remove(code); unavailable.Remove(code); stale.Remove(code); }
+    internal void ForgetDevice(string code) { Clear(code); identities.Remove(code); aliases.Remove(code); }
     internal void SetConnected(bool connected)
     {
         Connected = connected;
@@ -60,8 +100,9 @@ internal sealed class DeviceMetadata
         if (state is not ("online" or "offline" or "unpaired" or "unknown")) return false;
         long? lastSeen = value.TryGetProperty("lastSeenMs", out var seen) && seen.ValueKind == JsonValueKind.Number && seen.TryGetInt64(out long time) && time is > 0 and <= 253402300799999 ? time : null;
         bool preview = state == "online" && value.TryGetProperty("preview", out var p) && p.ValueKind == JsonValueKind.True;
-        statuses[code] = new(state, lastSeen, preview);
-        if (!preview) { if (state == "unpaired") snapshots.Remove(code); requested.Remove(code); unavailable.Remove(code); }
+        statuses[code] = new(state, lastSeen, preview); stale.Remove(code);
+        // Keep the last image for offline/unpaired; only an explicit removal or a changed identity deletes it.
+        if (!preview) { requested.Remove(code); unavailable.Remove(code); }
         return true;
     }
     internal bool BeginPreview(string code) => Status(code) is { State: "online", Preview: true } && !unavailable.Contains(code) && requested.Add(code);

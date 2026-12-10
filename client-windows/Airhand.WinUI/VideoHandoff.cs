@@ -83,6 +83,7 @@ internal sealed partial class VideoWindow
     private void RetireSurface(VideoContainer surface, DisplaySwitchMeasurement? timing)
     {
         var owned = surface.Presenter; surface.Presenter = null;
+        SyncCorePresenters();
         if (owned is null) return;
         var previous = surfaceRetirement;
         surfaceRetirement = Task.Run(async () =>
@@ -99,14 +100,19 @@ internal sealed partial class VideoWindow
         Volatile.Write(ref streamEpoch, videoSurfaces.Target.Epoch);
         Volatile.Write(ref source, videoSurfaces.Target.Geometry);
         videoReady = false;
+        SyncCorePresenters();
     }
     private void CommitSurfaceIfReady(VideoContainer candidate)
     {
         if (videoSurfaces.Commit(candidate) is not { } old) return;
+        if (candidate.Presenter is { IsClosed: false, IsInvalid: false } promotedHandle)
+            NativePresenter.avw_set_visible(promotedHandle, true);
         candidate.Panel.Opacity = 1;
         if (warmStreamsEnabled)
         {
             old.Panel.Opacity = 0;
+            if (old.Presenter is { IsClosed: false, IsInvalid: false } demotedHandle)
+                NativePresenter.avw_set_visible(demotedHandle, false);
             Volatile.Read(ref displaySwitchMeasurement)?.Emit("warm-container-promoted", new(Stream: ActiveVideoStream));
             return;
         }
@@ -175,6 +181,7 @@ internal sealed partial class VideoWindow
         timing.Emit("decoder-reset-submitted", new(StreamEpoch: Volatile.Read(ref streamEpoch)));
         RemoteAction?.Invoke("keyframe"); timing.Emit("initial-keyframe-requested");
         displayFrameFence = false;
+        SyncCorePresenters();
         allowInput = captureInput && SessionId != 0 && displays.Current.HasValue;
         RefreshDisplayChrome();
     }
@@ -232,6 +239,8 @@ internal sealed partial class VideoWindow
             if (swap == 0) throw new InvalidOperationException("Recovered presenter has no swap chain");
             try { surface.BindSwapChain(swap); }
             finally { Marshal.Release(swap); }
+            if (warmStreamsEnabled && !ReferenceEquals(surface, videoSurfaces.Displayed))
+                NativePresenter.avw_set_visible(created, false);
             var retiredPresenter = surface.Presenter;
             surface.Presenter = created;
             created = null;
@@ -246,6 +255,7 @@ internal sealed partial class VideoWindow
                 Volatile.Write(ref streamEpoch, epoch);
                 Volatile.Write(ref source, geometry);
             }
+            SyncCorePresenters();
             if (retiredPresenter is not null)
             {
                 var previous = surfaceRetirement;

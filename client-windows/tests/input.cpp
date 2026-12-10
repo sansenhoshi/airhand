@@ -141,5 +141,43 @@ int main(){
     assert(awi_active(&q));
     awi_owner(&q, false, false, true);
 
-    std::puts("session-owned shortcuts, Esc passthrough, hover grab/release, multi-window handoff, physical keys, overflow and relative delta passed (no OS input injected)");
+    // Direct binary input C ABI sink & lock-free atomic window state (#004):
+    struct RecordedBinary { uint8_t kind; int32_t a, b; float fx, fy; std::string code; };
+    struct SinkState { std::vector<RecordedBinary> inputs; std::vector<uint32_t> locals; } sink;
+    static SinkState* activeSink = nullptr;
+    activeSink = &sink;
+    auto binCb = [](uint64_t id, uint64_t win, uint8_t kind, int32_t a, int32_t b, float fx, float fy, const uint8_t* code, size_t len) -> int {
+        assert(id == 77 && win == 99);
+        activeSink->inputs.push_back(RecordedBinary{kind, a, b, fx, fy, code && len ? std::string(reinterpret_cast<const char*>(code), len) : std::string{}});
+        return 0;
+    };
+    auto locCb = [](void* ctx, uint32_t eventCode) {
+        static_cast<SinkState*>(ctx)->locals.push_back(eventCode);
+    };
+    p.events.clear();
+    awi_bind_core(&p, 77, 99, binCb, locCb, &sink);
+    awi_window_state(&p, true, true);
+    awi_owner(&p, true, false, true);
+    assert(awi_active(&p));
+    assert(awi_input(&p, 1, 0, 0, 0.25f, 0.75f, nullptr, 0));
+    assert(awi_input(&p, 3, 0, 1, 0.f, 0.f, nullptr, 0));
+    assert(p.key(aKey, true, false, true) && p.key(aKey, false, true, true));
+    p.relativeRequested = true; p.syncAtomicsLocked();
+    p.delta(15, -9, true);
+    p.unsupportedRelative(true);
+    assert(p.events.empty()); // Zero JSON fallback allocations when direct binary sink is bound!
+    assert(sink.inputs.size() == 5);
+    assert(sink.inputs[0].kind == 1 && sink.inputs[0].fx == 0.25f && sink.inputs[0].fy == 0.75f);
+    assert(sink.inputs[1].kind == 3 && sink.inputs[1].a == 0 && sink.inputs[1].b == 1);
+    assert(sink.inputs[2].kind == 5 && sink.inputs[2].code == "KeyA" && sink.inputs[2].b == 1);
+    assert(sink.inputs[3].kind == 5 && sink.inputs[3].code == "KeyA" && sink.inputs[3].b == 0);
+    assert(sink.inputs[4].kind == 2 && sink.inputs[4].a == 15 && sink.inputs[4].b == -9);
+    assert(sink.locals.size() == 1 && sink.locals[0] == 2);
+    // Escape chord emits binary ReleaseAll (kind=6) + local callback (1):
+    assert(p.key(ctrlKey, true, false, true) && p.key(altKey, true, false, true) && p.key(homeKey, true, false, true));
+    assert(sink.inputs.back().kind == 6 && sink.locals.back() == 1);
+    awi_bind_core(&p, 0, 0, nullptr, nullptr, nullptr);
+    awi_owner(&p, false, false, true);
+
+    std::puts("session-owned shortcuts, Esc passthrough, hover grab/release, multi-window handoff, physical keys, overflow, relative delta and binary direct sink passed (no OS input injected)");
 }

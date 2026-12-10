@@ -29,6 +29,7 @@ pub(super) struct Pixels {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub png: Option<bytes::Bytes>,
     pub container: String,
 }
 #[derive(Clone, Serialize)]
@@ -102,6 +103,7 @@ fn rgba(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Pixel
             width: w,
             height: h,
             rgba: bytes,
+            png: None,
             container: "bitmap".into(),
         })
     }
@@ -140,9 +142,109 @@ pub(super) fn decode_encoded(bytes: &[u8]) -> Result<Pixels, String> {
         Ok(image)
     }
 }
+pub(super) fn validate_png_passthrough(bytes: &[u8]) -> Result<Pixels, String> {
+    if bytes.is_empty() || bytes.len() > airhand_proto::session::MAX_CLIPBOARD_IMAGE {
+        return Err("PNG image exceeds transfer budget".into());
+    }
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("invalid PNG signature".into());
+    }
+    if u32::from_be_bytes(bytes[8..12].try_into().unwrap()) != 13 || &bytes[12..16] != b"IHDR" {
+        return Err("invalid PNG IHDR chunk".into());
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    dimensions(w, h)?;
+    Ok(Pixels {
+        width: w,
+        height: h,
+        rgba: Vec::new(),
+        png: Some(bytes::Bytes::copy_from_slice(bytes)),
+        container: "PNG".into(),
+    })
+}
+
+fn fast_decode_dib32(bytes: &[u8]) -> Option<Result<Pixels, String>> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let i32_at = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let header = u32_at(0) as usize;
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || header > bytes.len() {
+        return None;
+    }
+    let bpp = u16_at(14);
+    let compression = u32_at(16);
+    if bpp != 32 {
+        return None;
+    }
+    let has_alpha = if compression == 0 {
+        header >= 56 && u32_at(52) == 0xff000000
+    } else if compression == 3 && header >= 52 {
+        let r = u32_at(40);
+        let g = u32_at(44);
+        let b = u32_at(48);
+        let a = if header >= 56 { u32_at(52) } else { 0 };
+        if r != 0x00ff0000 || g != 0x0000ff00 || b != 0x000000ff || (a != 0 && a != 0xff000000) {
+            return None;
+        }
+        a == 0xff000000
+    } else {
+        return None;
+    };
+    let w_i = i32_at(4);
+    let h_i = i32_at(8);
+    if w_i <= 0 || h_i == 0 || h_i == i32::MIN {
+        return None;
+    }
+    let w = w_i as u32;
+    let h = h_i.unsigned_abs();
+    let count = match dimensions(w, h) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let masks = if header == 40 && compression == 3 { 12 } else { 0 };
+    let used = u32_at(32) as usize;
+    let mut offset = header.checked_add(masks)?.checked_add(used.checked_mul(4)?)?;
+    if header == 124 {
+        let profile = u32_at(112) as usize;
+        let psize = u32_at(116) as usize;
+        if psize > 0 && profile == offset {
+            offset = offset.checked_add(psize)?;
+        }
+    }
+    let src = bytes.get(offset..offset.checked_add(count)?)?;
+    let row_bytes = w as usize * 4;
+    let mut rgba = vec![0u8; count];
+    let bottom_up = h_i > 0;
+    for y in 0..h as usize {
+        let src_y = if bottom_up { h as usize - 1 - y } else { y };
+        let srow = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+        let drow = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+        for (spx, dpx) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+            dpx[0] = spx[2];
+            dpx[1] = spx[1];
+            dpx[2] = spx[0];
+            dpx[3] = if has_alpha { spx[3] } else { 255 };
+        }
+    }
+    Some(Ok(Pixels {
+        width: w,
+        height: h,
+        rgba,
+        png: None,
+        container: "DIB".into(),
+    }))
+}
+
 pub(super) fn decode_dib(bytes: &[u8]) -> Result<Pixels, String> {
     if bytes.len() > MAX_SOURCE {
         return Err("DIB byte budget exceeded".into());
+    }
+    if let Some(res) = fast_decode_dib32(bytes) {
+        return res;
     }
     // Packed clipboard V4/V5 DIBs already contain masks in their header.
     // image 0.25.10's no-file-header BITFIELDS path incorrectly adds 12 more
@@ -164,6 +266,7 @@ pub(super) fn decode_dib(bytes: &[u8]) -> Result<Pixels, String> {
         width: w,
         height: h,
         rgba: image.into_raw(),
+        png: None,
         container: "DIB".into(),
     })
 }
@@ -406,13 +509,18 @@ pub(super) fn read() -> Result<Report, String> {
             if pointer.is_null() {
                 return Err(win(windows::core::Error::from_thread()));
             }
-            let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), size).to_vec();
-            let _ = GlobalUnlock(memory);
-            if format.id == 8 || format.id == 17 {
-                decode_dib(&bytes)
+            let slice = std::slice::from_raw_parts(pointer.cast::<u8>(), size);
+            let decoded = if format.id == 8 || format.id == 17 {
+                decode_dib(slice)
+            } else if format.name.eq_ignore_ascii_case("png")
+                || format.name.eq_ignore_ascii_case("image/png")
+            {
+                validate_png_passthrough(slice)
             } else {
-                decode_encoded(&bytes)
-            }
+                decode_encoded(slice)
+            };
+            let _ = GlobalUnlock(memory);
+            decoded
         }))
     }
 }
@@ -524,6 +632,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     rgba: vec![0, 0, 0, 255],
+                    png: None,
                     container: "fixture".into(),
                 })
             }

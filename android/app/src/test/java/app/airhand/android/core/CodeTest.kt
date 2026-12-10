@@ -55,4 +55,39 @@ class CodeTest {
         assertFalse(validServer("::1:4433"))
         assertFalse(validServer(":4433"))
     }
+
+    @Test
+    fun connectionShareParse() {
+        assertEquals(ConnectionShare("123456", null), ConnectionShare.parse("123456"))
+        assertEquals(ConnectionShare("123456", "000001"), ConnectionShare.parse("123 456-000 001"))
+        assertEquals(ConnectionShare("123456", "654321"), ConnectionShare.parse("airhand://connect?code=123456&pairing=654321"))
+        assertEquals(ConnectionShare("123456", null), ConnectionShare.parse("airhand://connect?code=123456"))
+        assertEquals("airhand://connect?code=123456&pairing=654321", ConnectionShare.formatUri("123456", "654321"))
+        assertEquals("airhand://connect?code=123456", ConnectionShare.formatUri("123456"))
+
+        for (invalid in listOf(
+            "012345",
+            "12345",
+            "airhand://connect?code=123456&code=654321",
+            "airhand://connect?code=123456&pairing=1",
+            "airhand://connect?code=123456&server=evil",
+            "airhand://user@connect?code=123456",
+            "airhand://connect:443?code=123456",
+            "airhand://connect/other?code=123456",
+            "airhand://other?code=123456",
+            "airhand://connect?code=123456#secret",
+            "1".repeat(ConnectionShare.MAX_SHARE_LENGTH + 1),
+        )) {
+            assertNull("should reject: $invalid", ConnectionShare.parse(invalid))
+        }
+    }
+
+    @Test
+    fun connectionShareFindInMessage() {
+        val msg = "用 Airhand 连接我的手机，控制码：123 456，配对码（只在第一次连接时要）：654 321\n" +
+            "复制 airhand://connect?code=123456&pairing=654321 打开 Airhand 开始连接"
+        assertEquals(ConnectionShare("123456", "654321"), ConnectionShare.find(msg))
+        assertEquals(ConnectionShare("987654", null), ConnectionShare.find("控制码：987 654"))
+        assertNull(ConnectionShare.find("没有控制码的普通文本"))
+    }
 }

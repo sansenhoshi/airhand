@@ -892,6 +892,19 @@ pub enum ControllerMsg {
         #[n(3)]
         scale_percent: Option<u16>,
     },
+    /// Ordered input with a checkpoint for the preceding interval of pointer datagrams.
+    /// The next interval starts after these events have executed.
+    #[n(17)]
+    PointerInput {
+        #[n(0)]
+        t: u64,
+        #[n(1)]
+        epoch: u64,
+        #[n(2)]
+        position: Option<PointerPosition>,
+        #[cbor(n(3), with = "crate::cbor::open_vec")]
+        events: Vec<InputEvent>,
+    },
 }
 
 impl ControllerMsg {
@@ -901,6 +914,7 @@ impl ControllerMsg {
             Self::Files(None) => SessionLane::Control,
             Self::Clipboard { .. } | Self::ClipboardImage { .. } => SessionLane::Bulk,
             Self::Input { .. }
+            | Self::PointerInput { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
             | Self::SelectDisplay { .. }
@@ -915,8 +929,34 @@ impl ControllerMsg {
     }
 }
 
+/// Pointer position within an interval between ordered input messages.
+#[derive(Encode, Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct PointerPosition {
+    #[n(0)]
+    pub seq: u64,
+    #[n(1)]
+    pub absolute: Option<PointerAbsolute>,
+    /// Cumulative relative counts since the latest absolute position or interval start.
+    #[n(2)]
+    pub dx: i64,
+    #[n(3)]
+    pub dy: i64,
+}
+
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq)]
+pub struct PointerAbsolute {
+    #[n(0)]
+    pub seq: u64,
+    #[n(1)]
+    pub x: f32,
+    #[n(2)]
+    pub y: f32,
+    #[n(3)]
+    pub stream: u8,
+}
+
 /// 控制端 → 被控端的控制数据报（见模块说明的"走哪条通道"）。变体的编号不能改、不能复用
-#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq)]
 pub enum ControllerDatagram {
     /// 每秒一次，被控端回 [`HostDatagram::Pong`]（也是保活）。`t` 是控制端的时钟（微秒），被控端也用它估算输入晚到了多久
     #[n(0)]
@@ -968,6 +1008,16 @@ pub enum ControllerDatagram {
         report: VideoReport,
         #[cbor(n(1), skip_if = "is_zero")]
         stream: u8,
+    },
+    /// Latest movement in an interval. The reliable input closing the interval carries its final position.
+    #[n(5)]
+    Pointer {
+        #[n(0)]
+        t: u64,
+        #[n(1)]
+        epoch: u64,
+        #[n(2)]
+        position: PointerPosition,
     },
 }
 

@@ -12,6 +12,10 @@ internal sealed partial class ConsoleWindow
         if (!uiPreview || !offscreenConsolePreview || !AutomationLease.Active || shell.IsReady) throw new InvalidOperationException("Core-free offscreen console fixture required");
         var checks = new List<string>(); var nav = workspaceNavigation!;
         void Check(bool valid, string text) { if (!valid) throw new InvalidOperationException(text); checks.Add(text); }
+        bool HasSectionIcon(Panel heading, string name) =>
+            heading.Children[0] is Border { Width: 38, Height: 38, Background: Microsoft.UI.Xaml.Media.SolidColorBrush,
+                Child: BitmapIcon { Width: 20, Foreground: Microsoft.UI.Xaml.Media.SolidColorBrush } icon } &&
+            icon.UriSource?.AbsolutePath == $"/Assets/Icons/{name}.png";
         if (Environment.GetCommandLineArgs().Contains("--snapshot-only"))
         {
             await VerifySnapshotPreviewAsync(evidence, Check);
@@ -58,13 +62,20 @@ internal sealed partial class ConsoleWindow
             "two Windows rows each own their icon and use the same Windows asset");
         nav.SelectedItem = device;
         Check(selectedDevice == "123456" && selectedPage == "device", "native device selection opens details without connecting");
+        Check(HasSectionIcon((Panel)((Panel)page.Children[0]).Children[0], "logo-windows"),
+            "device detail gives the platform icon a colored badge");
         Check(!shell.IsReady && shell.SessionCount == 0, "device selection starts no core or remote session");
         Check(code.Text == draft && pairing.Text == "123456", "switching to device details preserves the connection draft");
         nav.SelectedItem = nav.SettingsItem;
         Check(selectedPage == "settings" && selectedDevice is null && ReferenceEquals(nav.SelectedItem, nav.SettingsItem), "native settings selection opens settings and clears the device selection");
         Check(((NavigationViewItem)nav.SettingsItem).IsSelected && !connectNavigation!.IsSelected && !device.IsSelected, "settings has the single native selected state");
+        Check(HasSectionIcon((Panel)((Panel)((Border)page.Children[1]).Child).Children[0], "palette"),
+            "settings cards use the same colored section heading as the connection cards");
         nav.SelectedItem = connectNavigation;
         Check(selectedPage == "connect" && homeCards is not null && ReferenceEquals(connectCard!.Parent, homeCards) && ReferenceEquals(hostCard!.Parent, homeCards), "remote connection page contains both the connection and local-machine cards");
+        Check(HasSectionIcon((Panel)((Panel)connectCard!.Child).Children[0], "thunderbolt") &&
+            HasSectionIcon((Panel)((Panel)hostCard!.Child).Children[0], "display"),
+            "connection and local-machine cards use the Tauri lightning and monitor motifs");
         Check(ReferenceEquals(code.Parent, connect.Parent) && !qualityExpander.IsExpanded && terminal is MenuFlyoutItem,
             "desktop action sits next to the draft while presets and terminal are secondary");
         int previousPreset = qualityChoices.SelectedIndex;
@@ -243,10 +254,36 @@ internal sealed partial class ConsoleWindow
         workspaceNavigation.SelectedItem = deviceNavigationItems["123456"];
         root.UpdateLayout();
 
+        deviceList = JsonSerializer.SerializeToElement(new[]
+        {
+            new { code = "123456", alias = "重命名后的快照测试设备", name = "虚构设备", os = "Android", hostKey = new string('a', 64) },
+            new { code = "654321", alias = "另一台设备", name = "虚构设备二", os = "Windows", hostKey = new string('b', 64) }
+        });
+        shell.DeviceMetadata.ReplaceDevices(deviceList); RenderDevices(); DeviceMetadataChanged(); root.UpdateLayout();
+        Check(snapshotImage!.Visibility == Visibility.Visible &&
+            deviceNavigationItems["123456"].Content is Grid renamedRow && renamedRow.Children.OfType<TextBlock>().Any(text => text.Text == "重命名后的快照测试设备"),
+            "renaming a device keeps its cached snapshot and updates the navigation name");
+        workspaceNavigation!.SelectedItem = connectNavigation; root.UpdateLayout(); await Task.Delay(80);
+        workspaceNavigation.SelectedItem = deviceNavigationItems["123456"];
+        for (int attempt = 0; attempt < 100 && snapshotImage!.Source is null; attempt++) await Task.Delay(20);
+        Check(snapshotImage!.Source is not null && snapshotImage.Visibility == Visibility.Visible && snapshotPlaceholder!.Visibility == Visibility.Collapsed,
+            "switching away and back restores the cached snapshot instead of the skeleton");
         shell.DeviceMetadata.ApplyStatus(JsonSerializer.SerializeToElement(new { code = 123456, state = "offline", preview = false, lastSeenMs = 1000 })); DeviceMetadataChanged();
         Check(!snapshotEntry!.IsEnabled && snapshotImage.Visibility == Visibility.Visible && devicePresence!.Text.StartsWith("离线", StringComparison.Ordinal), "offline transition retains the cached snapshot and disables new connections");
         Check(snapshotAction!.Text.Contains("离线") && !snapshotAction.Text.Contains('→') && !deviceTerminal!.IsEnabled,
             "offline snapshot explains why it cannot open and exposes no actionable arrow");
+        foreach (var control in new[] { OutgoingDeviceControlState.None, OutgoingDeviceControlState.Controlling })
+        {
+            shell.SetDeviceControlStateForPreview("123456", control);
+            workspaceNavigation.SelectedItem = deviceNavigationItems["654321"];
+            root.UpdateLayout();
+            Check(selectedDevice == "654321" && snapshotImage!.Source is null, $"switching devices does not reuse another device's image ({control})");
+            workspaceNavigation.SelectedItem = deviceNavigationItems["123456"];
+            root.UpdateLayout();
+            Check(selectedDevice == "123456" && snapshotImage!.Source is not null && snapshotImage.ActualWidth > 0 &&
+                snapshotImage.Visibility == Visibility.Visible && snapshotPlaceholder!.Visibility == Visibility.Collapsed,
+                $"switching directly back restores the decoded snapshot immediately ({control})");
+        }
         shell.DeviceMetadata.SetConnected(false); DeviceMetadataChanged();
         Check(devicePresence!.Text.StartsWith("状态未知", StringComparison.Ordinal), "relay disconnect does not claim the device went offline");
     }

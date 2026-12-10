@@ -16,7 +16,7 @@ use std::mem::ManuallyDrop;
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 
-use airhand_proto::files::{FileError, FileKind};
+use airhand_proto::files::{ClipImage, FileError, FileKind};
 use std::sync::Arc;
 use windows::Win32::Foundation::{
     DV_E_FORMATETC, DV_E_LINDEX, E_FAIL, E_INVALIDARG, E_NOTIMPL, FILETIME, HGLOBAL, LPARAM,
@@ -60,6 +60,8 @@ struct Formats {
     descriptor: u16,
     contents: u16,
     effect: u16,
+    png: u16,
+    mime_png: u16,
     /// 本程序私有：剪贴板里的是自己放的
     marker: u16,
 }
@@ -71,6 +73,8 @@ fn formats() -> &'static Formats {
             descriptor: RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16,
             contents: RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16,
             effect: RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) as u16,
+            png: RegisterClipboardFormatW(w!("PNG")) as u16,
+            mime_png: RegisterClipboardFormatW(w!("image/png")) as u16,
             marker: RegisterClipboardFormatW(w!("Airhand Remote Files")) as u16,
         }
     })
@@ -210,6 +214,7 @@ struct DataObject {
     source: Arc<dyn Source>,
     /// 整棵树：第一次要文件描述时才向对方列（之后的 `FileContents` 按序号找）
     tree: Mutex<Option<std::result::Result<Vec<Local>, FileError>>>,
+    png: Mutex<Option<Vec<u8>>>,
 }
 
 impl DataObject {
@@ -217,6 +222,21 @@ impl DataObject {
         Self {
             source,
             tree: Mutex::new(None),
+            png: Mutex::new(None),
+        }
+    }
+
+    fn image_data(&self, cf: u16, image: &ClipImage) -> Result<STGMEDIUM> {
+        let mut cached = self.png.lock().unwrap();
+        if cached.is_none() {
+            *cached = Some(read_image(&*self.source, image)?);
+        }
+        let png = cached.as_deref().ok_or(windows::core::Error::from(E_FAIL))?;
+        if matches!(cf, CF_DIB | CF_DIBV5) {
+            let dib = image_dib(png, cf == CF_DIBV5).ok_or(windows::core::Error::from(E_FAIL))?;
+            hglobal(&dib)
+        } else {
+            hglobal(png)
         }
     }
 
@@ -320,14 +340,68 @@ impl DataObject {
         })
     }
 
-    fn supports(f: &FORMATETC) -> bool {
+    fn supports(&self, f: &FORMATETC) -> bool {
         let cf = formats();
         let hglobal = f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
+        if f.cfFormat == cf.marker {
+            return hglobal;
+        }
+        if self.source.image().is_some() {
+            return hglobal && (f.cfFormat == cf.png || f.cfFormat == cf.mime_png || matches!(f.cfFormat, CF_DIB | CF_DIBV5));
+        }
         (f.cfFormat == cf.descriptor && hglobal)
             || (f.cfFormat == cf.contents && f.tymed & TYMED_ISTREAM.0 as u32 != 0)
             || (f.cfFormat == cf.effect && hglobal)
-            || (f.cfFormat == cf.marker && hglobal)
     }
+}
+
+const CF_DIB: u16 = 8;
+const CF_DIBV5: u16 = 17;
+
+fn read_image(source: &dyn Source, image: &ClipImage) -> Result<Vec<u8>> {
+    if !image.valid() {
+        return Err(E_FAIL.into());
+    }
+    let entry = image.entry();
+    let mut file = source.open(entry.path, entry.size, entry.mtime);
+    let mut png = vec![0; image.size as usize];
+    let mut rest = png.as_mut_slice();
+    while !rest.is_empty() {
+        let n = file.read(rest).map_err(|_| windows::core::Error::from(E_FAIL))?;
+        if n == 0 || n > rest.len() {
+            return Err(E_FAIL.into());
+        }
+        rest = &mut rest[n..];
+    }
+    if !airhand_link::files::image_matches(&png, image) {
+        return Err(E_FAIL.into());
+    }
+    Ok(png)
+}
+
+fn image_dib(png: &[u8], v5: bool) -> Option<Vec<u8>> {
+    let image = crate::clipboard::decode_image(png)?;
+    let header = if v5 { 124u32 } else { 40u32 };
+    let mut dib = vec![0; header as usize];
+    dib[0..4].copy_from_slice(&header.to_le_bytes());
+    dib[4..8].copy_from_slice(&(image.width as i32).to_le_bytes());
+    dib[8..12].copy_from_slice(&(-(image.height as i32)).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(image.bytes.len() as u32).to_le_bytes());
+    if v5 {
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        for (offset, mask) in [(40, 0x00ff_0000u32), (44, 0x0000_ff00), (48, 0x0000_00ff), (52, 0xff00_0000)] {
+            dib[offset..offset + 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        dib[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+        dib[108..112].copy_from_slice(&4u32.to_le_bytes()); // LCS_GM_IMAGES
+    }
+    dib.reserve_exact(image.bytes.len());
+    for rgba in image.bytes.chunks_exact(4) {
+        dib.extend_from_slice(&[rgba[2], rgba[1], rgba[0], if v5 { rgba[3] } else { 0 }]);
+    }
+    Some(dib)
 }
 
 /// 一块全局内存（`STGMEDIUM`，`TYMED_HGLOBAL`），装着 `bytes`
@@ -371,17 +445,19 @@ impl IDataObject_Impl for DataObject_Impl {
     fn GetData(&self, f: *const FORMATETC) -> Result<STGMEDIUM> {
         let f = unsafe { f.as_ref() }.ok_or(windows::core::Error::from(E_INVALIDARG))?;
         let cf = formats();
-        if !DataObject::supports(f) {
+        if !self.supports(f) {
             return Err(DV_E_FORMATETC.into());
         }
-        if f.cfFormat == cf.descriptor {
+        if f.cfFormat == cf.marker {
+            hglobal(&std::process::id().to_le_bytes())
+        } else if let Some(image) = self.source.image() {
+            self.image_data(f.cfFormat, image)
+        } else if f.cfFormat == cf.descriptor {
             self.descriptor()
         } else if f.cfFormat == cf.contents {
             self.contents(f.lindex)
-        } else if f.cfFormat == cf.effect {
-            hglobal(&DROPEFFECT_COPY.0.to_le_bytes())
         } else {
-            hglobal(&std::process::id().to_le_bytes())
+            hglobal(&DROPEFFECT_COPY.0.to_le_bytes())
         }
     }
 
@@ -391,7 +467,7 @@ impl IDataObject_Impl for DataObject_Impl {
 
     fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
         match unsafe { f.as_ref() } {
-            Some(f) if DataObject::supports(f) => S_OK,
+            Some(f) if self.supports(f) => S_OK,
             _ => DV_E_FORMATETC,
         }
     }
@@ -417,6 +493,11 @@ impl IDataObject_Impl for DataObject_Impl {
             return Err(E_NOTIMPL.into());
         }
         let cf = formats();
+        if self.source.image().is_some() {
+            let all = [cf.png, cf.mime_png, CF_DIBV5, CF_DIB, cf.marker]
+                .map(|cf| formatetc(cf, TYMED_HGLOBAL.0 as u32));
+            return unsafe { SHCreateStdEnumFmtEtc(&all) };
+        }
         let all = [
             formatetc(cf.descriptor, TYMED_HGLOBAL.0 as u32),
             formatetc(cf.contents, TYMED_ISTREAM.0 as u32),
@@ -570,6 +651,8 @@ mod tests {
         files: HashMap<Vec<String>, Vec<u8>>,
         ready: Mutex<bool>,
         key: u64,
+        image: Option<ClipImage>,
+        opens: std::sync::atomic::AtomicUsize,
     }
 
     fn entry(path: &[&str], kind: FileKind, size: u64) -> FileEntry {
@@ -611,6 +694,8 @@ mod tests {
             files,
             ready: Mutex::new(false),
             key,
+            image: None,
+            opens: Default::default(),
         })
     }
 
@@ -647,6 +732,9 @@ mod tests {
         fn items(&self) -> Vec<FileEntry> {
             self.items.clone()
         }
+        fn image(&self) -> Option<&ClipImage> {
+            self.image.as_ref()
+        }
         fn list(
             &self,
             path: &[String],
@@ -655,6 +743,7 @@ mod tests {
             self.trees.get(path).cloned().ok_or(FileError::NotFound)
         }
         fn open(&self, path: Vec<String>, _: u64, _: Option<u64>) -> Box<dyn SourceFile> {
+            self.opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::new(FakeFile {
                 data: self.files.get(&path).cloned().unwrap_or_default(),
                 pos: 0,
@@ -677,6 +766,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("never ready");
+    }
+
+    #[test]
+    fn image_data_object_advertises_formats_without_fetching_the_image() {
+        use image::ImageEncoder;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::Ordering;
+
+        let pixels = [1, 2, 3, 4, 80, 110, 140, 255];
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 2, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let image = ClipImage {
+            width: 2,
+            height: 1,
+            size: png.len() as u32,
+            png_sha256: Sha256::digest(&png).into(),
+        };
+        let entry = image.entry();
+        let source = Arc::new(Fake {
+            items: vec![entry.clone()],
+            trees: HashMap::new(),
+            files: HashMap::from([(entry.path, png.clone())]),
+            key: 0,
+            ready: Mutex::new(false),
+            image: Some(image),
+            opens: Default::default(),
+        });
+        let obj: IDataObject = DataObject::new(source.clone()).into();
+        let request = |format| formatetc(format, TYMED_HGLOBAL.0 as u32);
+        unsafe {
+            assert_eq!(obj.QueryGetData(&request(CF_DIBV5)), S_OK);
+            assert_eq!(obj.QueryGetData(&request(formats().descriptor)), DV_E_FORMATETC);
+            assert_eq!(source.opens.load(Ordering::Relaxed), 0);
+
+            let data = |format, n| {
+                let medium = obj.GetData(&request(format)).unwrap();
+                let global = medium.u.hGlobal;
+                let ptr = GlobalLock(global).cast::<u8>();
+                assert!(!ptr.is_null());
+                let out = std::slice::from_raw_parts(ptr, n).to_vec();
+                let _ = GlobalUnlock(global);
+                ReleaseStgMedium(&mut { medium });
+                out
+            };
+            assert_eq!(data(formats().png, png.len()), png);
+            assert_eq!(source.opens.load(Ordering::Relaxed), 1);
+            let rendered = data(CF_DIBV5, 132);
+            assert_eq!(&rendered[124..], &[3, 2, 1, 4, 140, 110, 80, 255]);
+            assert_eq!(source.opens.load(Ordering::Relaxed), 1);
+        }
     }
 
     /// 别的程序（这里是另一个 STA 线程）从剪贴板要文件描述、每个文件的内容：名字按本机的规矩改过、

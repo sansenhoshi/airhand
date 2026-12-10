@@ -174,10 +174,60 @@ pub async fn first_stream(lane: &mut LaneStreams, wait: Duration) -> Result<Recv
     Ok(s.recv)
 }
 
-/// 读一条流开头的会话头；读不出来（超时、不是会话头）就叫对方别发了
-async fn header(mut recv: RecvStream) -> Option<(SessionHeader, RecvStream)> {
+enum FastHeader {
+    Ready(SessionHeader, RecvStream),
+    Pending([u8; SessionHeader::LEN], usize, RecvStream),
+    Rejected,
+}
+
+/// 尝试无阻塞同步读取已到达 QUIC 缓冲区的 9B 会话头；绝大多数单包到达的帧流可免去一次异步任务派发
+fn try_header(mut recv: RecvStream) -> FastHeader {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
     let mut b = [0u8; SessionHeader::LEN];
-    let read = tokio::time::timeout(HEADER_TIMEOUT, recv.read_exact(&mut b)).await;
+    let mut got = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    while got < SessionHeader::LEN {
+        let polled = {
+            let mut fut = pin!(recv.read(&mut b[got..]));
+            fut.as_mut().poll(&mut cx)
+        };
+        match polled {
+            Poll::Ready(Ok(Some(n))) if n > 0 => got += n,
+            Poll::Ready(_) => {
+                stop(recv);
+                return FastHeader::Rejected;
+            }
+            Poll::Pending => return FastHeader::Pending(b, got, recv),
+        }
+    }
+    match SessionHeader::decode(&b) {
+        Some(h) => FastHeader::Ready(h, recv),
+        None => {
+            stop(recv);
+            FastHeader::Rejected
+        }
+    }
+}
+
+/// 读一条流开头剩余的会话头；读不出来（超时、不是会话头）就叫对方别发了
+async fn header_rest(
+    mut b: [u8; SessionHeader::LEN],
+    mut got: usize,
+    mut recv: RecvStream,
+) -> Option<(SessionHeader, RecvStream)> {
+    let read = tokio::time::timeout(HEADER_TIMEOUT, async {
+        while got < SessionHeader::LEN {
+            match recv.read(&mut b[got..]).await {
+                Ok(Some(n)) if n > 0 => got += n,
+                _ => return Err(()),
+            }
+        }
+        Ok(())
+    })
+    .await;
     match read {
         Ok(Ok(())) => match SessionHeader::decode(&b) {
             Some(h) => Some((h, recv)),
@@ -286,9 +336,13 @@ impl Router {
         loop {
             tokio::select! {
                 s = conn.accept_uni() => match s {
-                    Ok(recv) => {
-                        headers.spawn(header(recv));
-                    }
+                    Ok(recv) => match try_header(recv) {
+                        FastHeader::Ready(h, recv) => self.stream(h, recv),
+                        FastHeader::Pending(b, got, recv) => {
+                            headers.spawn(header_rest(b, got, recv));
+                        }
+                        FastHeader::Rejected => {}
+                    },
                     Err(_) => break,
                 },
                 d = conn.read_datagram() => match d {
@@ -316,15 +370,32 @@ pub async fn accept_direct(
     first: Option<RecvStream>,
 ) {
     let mut headers = JoinSet::new();
+    let route_direct = |h: SessionHeader, recv: RecvStream, feed: &Feed| {
+        if h.session_id == session_id {
+            feed.stream(h.lane, recv, Via::Direct);
+        } else {
+            stop(recv);
+        }
+    };
     if let Some(recv) = first {
-        headers.spawn(header(recv));
+        match try_header(recv) {
+            FastHeader::Ready(h, recv) => route_direct(h, recv, &feed),
+            FastHeader::Pending(b, got, recv) => {
+                headers.spawn(header_rest(b, got, recv));
+            }
+            FastHeader::Rejected => {}
+        }
     }
     loop {
         tokio::select! {
             s = conn.accept_uni() => match s {
-                Ok(recv) => {
-                    headers.spawn(header(recv));
-                }
+                Ok(recv) => match try_header(recv) {
+                    FastHeader::Ready(h, recv) => route_direct(h, recv, &feed),
+                    FastHeader::Pending(b, got, recv) => {
+                        headers.spawn(header_rest(b, got, recv));
+                    }
+                    FastHeader::Rejected => {}
+                },
                 Err(_) => break,
             },
             d = conn.read_datagram() => match d {

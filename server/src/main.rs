@@ -83,6 +83,11 @@ pub fn transport_config() -> TransportConfig {
     // 多会话共享一条连接。限制声音及控制数据报的缓存，满时优先发新包。
     t.datagram_receive_buffer_size(Some(256 * 1024));
     t.datagram_send_buffer_size(256 * 1024);
+    let mut ack = quinn::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(4)))
+        .reordering_threshold(VarInt::from_u32(2));
+    t.ack_frequency_config(Some(ack));
     // BBR：在有随机丢包的网络（Wi-Fi/跨境）上比 Cubic 更能维持吞吐，且排队延迟更低
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
@@ -92,7 +97,7 @@ pub fn server_config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()

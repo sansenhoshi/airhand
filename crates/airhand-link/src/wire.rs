@@ -132,8 +132,13 @@ const FIRST_ALLOC: usize = 64 * 1024;
 
 /// `buf` 满了（或者还是空的），这一帧一共 `len` 字节：再留出空间。第一次最多 [`FIRST_ALLOC`]，之后倍增，
 /// 最后一次正好到 `len`（读完时容量就是帧长，不多占）
+#[cfg(test)]
 fn reserve_for(buf: &mut Vec<u8>, len: usize) {
-    let next = (buf.capacity() * 2).max(FIRST_ALLOC).min(len);
+    reserve_for_with_hint(buf, len, FIRST_ALLOC);
+}
+
+fn reserve_for_with_hint(buf: &mut Vec<u8>, len: usize, first_alloc: usize) {
+    let next = (buf.capacity() * 2).max(first_alloc).min(len);
     buf.reserve_exact(next.saturating_sub(buf.len()));
 }
 
@@ -142,6 +147,20 @@ fn reserve_for(buf: &mut Vec<u8>, len: usize) {
 pub async fn read_packet_watched<R, T>(
     r: &mut R,
     max: usize,
+    clock: impl FnOnce() -> T,
+    progress: impl FnMut(bool),
+) -> Result<Option<(Vec<u8>, T)>, WireError>
+where
+    R: AsyncRead + Unpin,
+{
+    read_packet_watched_with_hint(r, max, FIRST_ALLOC, clock, progress).await
+}
+
+/// 同 [`read_packet_watched`]，允许根据近期帧大小调整首次分配步长（上限受控，避免大帧多次 `64K→128K→256K` 扩容拷贝）
+pub async fn read_packet_watched_with_hint<R, T>(
+    r: &mut R,
+    max: usize,
+    first_alloc: usize,
     clock: impl FnOnce() -> T,
     mut progress: impl FnMut(bool),
 ) -> Result<Option<(Vec<u8>, T)>, WireError>
@@ -153,10 +172,11 @@ where
     };
     let at = clock();
     progress(len == 0);
+    let first = first_alloc.clamp(FIRST_ALLOC, 512 * 1024);
     let mut buf = Vec::new();
     while buf.len() < len {
         if buf.len() == buf.capacity() {
-            reserve_for(&mut buf, len);
+            reserve_for_with_hint(&mut buf, len, first);
         }
         // take 限制住这一帧剩下的长度，不会读进下一帧；容量不超过 len（见 reserve_for）
         let left = (len - buf.len()) as u64;

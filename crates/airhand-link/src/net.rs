@@ -537,6 +537,11 @@ pub fn transport_config() -> TransportConfig {
     t.send_window(64 * 1024 * 1024);
     // 限制声音和控制数据报的排队时延。
     t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    let mut ack = quinn::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(4)))
+        .reordering_threshold(VarInt::from_u32(2));
+    t.ack_frequency_config(Some(ack));
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
 }
@@ -552,7 +557,7 @@ struct Seen {
 
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
 fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()

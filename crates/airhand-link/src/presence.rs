@@ -7,7 +7,7 @@ use airhand_proto::{
 };
 use anyhow::{Context, Result, bail};
 use curve25519_dalek::MontgomeryPoint;
-use ring::{
+use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
 };

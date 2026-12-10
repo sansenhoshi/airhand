@@ -129,10 +129,6 @@ impl HostReceiver {
                     },
                     None => self.datagrams_open = false,
                 },
-                m = next_msg::<HostMsg>(&mut self.bulk, SessionLane::Bulk), if self.bulk_open => match m? {
-                    Some(m) => return Ok(FromHost::Control(m)),
-                    None => self.bulk_open = false,
-                },
                 d = self.audio.0.recv(), if self.audio_open => match d {
                     Some(d) => self.open_audio(&d),
                     None => self.audio_open = false,
@@ -151,6 +147,10 @@ impl HostReceiver {
                         None => self.video.open -= 1,
                     },
                     None => self.video.open = 0,
+                },
+                m = next_msg::<HostMsg>(&mut self.bulk, SessionLane::Bulk), if self.bulk_open => match m? {
+                    Some(m) => return Ok(FromHost::Control(m)),
+                    None => self.bulk_open = false,
                 },
             }
         }

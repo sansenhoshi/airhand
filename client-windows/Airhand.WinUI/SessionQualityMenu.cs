@@ -57,18 +57,11 @@ internal sealed partial class VideoWindow
         foreach (var preset in ConnectionQuality.Presets)
         {
             var item = Radio($"{preset.Name} · {ConnectionQuality.FormatBitrate(preset.BitrateKbps)}", "preset", "Menu.Quality.Preset." + preset.MaxShort + "." + preset.Fps + "." + preset.BitrateKbps,
-                q => q.Fps == preset.Fps && q.BitrateKbps == preset.BitrateKbps && q.MaxShort == preset.MaxShort,
+                q => q.Fps == preset.Fps && q.BitrateKbps == preset.BitrateKbps && q.MaxShort == preset.MaxShort && q.Adaptive == preset.Adaptive,
                 q => preset with { Codec = q.Codec });
             ToolTipService.SetToolTip(item, preset.Description); menu.Items.Add(item);
         }
-        var resolution = branch("quality-resolution", "传输分辨率", "arrows-expand", true);
-        ToolTipService.SetToolTip(resolution, "仅缩放传输视频流以节省带宽，不改变被控端桌面排版与系统缩放");
-        int srcW = displays.ActiveMonitor?.Width ?? 0, srcH = displays.ActiveMonitor?.Height ?? 0;
-        foreach (int size in ConnectionQuality.VisibleStreamResolutions(srcW, srcH, requestedQuality.MaxShort))
-            resolution.Items.Add(Radio(ConnectionQuality.FormatStreamResolution(size, srcW, srcH), "resolution", "Menu.Quality.Resolution." + size, q => q.MaxShort == size, q => q with { Name = "自定义", MaxShort = size }));
-        menu.Items.Add(resolution);
-        var custom = branch("quality-custom", "自定义", "gear", true);
-        AutomationProperties.SetAutomationId(custom, "Menu.Quality.Custom");
+        menu.Items.Add(new MenuFlyoutSeparator());
         var bitrate = new Slider { Minimum = 0, Maximum = 100, StepFrequency = .5, Value = ConnectionQuality.ToBitrateSlider(requestedQuality.BitrateKbps), MinWidth = 160 };
         AutomationProperties.SetName(bitrate, "自定义码率，0.5到100 Mbps"); AutomationProperties.SetAutomationId(bitrate, "Menu.Quality.Bitrate");
         var valueText = Ui.Text(ConnectionQuality.FormatBitrate(requestedQuality.BitrateKbps), 11, true); valueText.MinWidth = 65;
@@ -76,14 +69,21 @@ internal sealed partial class VideoWindow
         var label = Ui.Text("码率", 12); label.VerticalAlignment = valueText.VerticalAlignment = VerticalAlignment.Center;
         bitrateRow.Children.Add(label); Grid.SetColumn(bitrate, 1); bitrateRow.Children.Add(bitrate); Grid.SetColumn(valueText, 2); bitrateRow.Children.Add(valueText);
         bitrate.ValueChanged += (_, e) => { int kbps = ConnectionQuality.FromBitrateSlider(e.NewValue); valueText.Text = ConnectionQuality.FormatBitrate(kbps); ChangeQuality(requestedQuality with { Name = "自定义", BitrateKbps = kbps }, true); };
-        var bitrateItem = new MenuFlyoutControlItem(bitrateRow, bitrate, "自定义码率"); PrepareMenuRow(bitrateItem); custom.Items.Add(bitrateItem);
-        var adaptive = new ToggleMenuFlyoutItem { Text = "自动调整码率", IsChecked = requestedQuality.Adaptive };
-        AutomationProperties.SetAutomationId(adaptive, "Menu.Quality.Adaptive"); adaptive.Click += (_, _) => ChangeQuality(requestedQuality with { Adaptive = adaptive.IsChecked }); PrepareMenuRow(adaptive); custom.Items.Add(adaptive);
-        var fps = new NumberBox { Minimum = 1, Maximum = 120, SmallChange = 1, Value = requestedQuality.Fps };
-        AutomationProperties.SetName(fps, "自定义帧率，1到120"); AutomationProperties.SetAutomationId(fps, "Menu.Quality.CustomFps");
-        var fpsRow = Ui.Row(Ui.Text("帧率", 12), fps); fps.ValueChanged += (_, e) => { if (!double.IsNaN(e.NewValue)) ChangeQuality(requestedQuality with { Name = "自定义", Fps = (int)Math.Clamp(Math.Round(e.NewValue), 1, 120) }); };
-        var fpsEditor = new MenuFlyoutControlItem(fpsRow, fps, "自定义帧率"); PrepareMenuRow(fpsEditor); custom.Items.Add(fpsEditor); menu.Items.Add(custom); menu.Items.Add(new MenuFlyoutSeparator());
+        var bitrateItem = new MenuFlyoutControlItem(bitrateRow, bitrate, "自定义码率");
+        PrepareMenuRow(bitrateItem);
+        menu.Items.Add(bitrateItem);
         foreach (int rate in ConnectionQuality.FrameRates) menu.Items.Add(Radio(rate + " 帧", "fps", "Menu.Quality.Fps." + rate, q => q.Fps == rate, q => q with { Name = "自定义", Fps = rate }));
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var resolution = branch("quality-resolution", "传输分辨率", "arrows-expand", true);
+        ToolTipService.SetToolTip(resolution, "仅缩放传输视频流以节省带宽，不改变被控端桌面排版与系统缩放");
+        int srcW = displays.ActiveMonitor?.Width ?? 0, srcH = displays.ActiveMonitor?.Height ?? 0;
+        foreach (int size in ConnectionQuality.VisibleStreamResolutions(srcW, srcH, requestedQuality.MaxShort))
+            resolution.Items.Add(Radio(ConnectionQuality.FormatStreamResolution(size, srcW, srcH), "resolution", "Menu.Quality.Resolution." + size, q => q.MaxShort == size, q => q with { Name = "自定义", MaxShort = size }));
+        var adaptive = new ToggleMenuFlyoutItem { Text = "自适应码率", IsChecked = requestedQuality.Adaptive };
+        AutomationProperties.SetAutomationId(adaptive, "Menu.Quality.Adaptive");
+        adaptive.Click += (_, _) => ChangeQuality(requestedQuality with { Adaptive = adaptive.IsChecked });
+        PrepareMenuRow(adaptive);
         var codecs = branch("quality-codec", "编码格式", "cpu", true);
         foreach (var (codec, name) in new[] { ("av1", "AV1"), ("h265", "H.265 / HEVC"), ("h264", "H.264") })
         {
@@ -92,7 +92,9 @@ internal sealed partial class VideoWindow
             if (!item.IsEnabled) ToolTipService.SetToolTip(item, !localCodecs.Contains(codec) ? "本机没有此解码器" : "对端尚未报告支持此编码格式");
             codecs.Items.Add(item);
         }
-        menu.Items.Add(new MenuFlyoutSeparator()); menu.Items.Add(codecs);
+        menu.Items.Add(codecs);
+        menu.Items.Add(resolution);
+        menu.Items.Add(adaptive);
         return menu;
     }
 }

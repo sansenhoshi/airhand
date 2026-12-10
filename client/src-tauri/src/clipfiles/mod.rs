@@ -35,6 +35,10 @@ mod blocking {
     pub trait Source: Send + Sync + 'static {
         /// 用户在对方那里选中的那几项
         fn items(&self) -> Vec<FileEntry>;
+        #[cfg(windows)]
+        fn image(&self) -> Option<&airhand_proto::files::ClipImage> {
+            None
+        }
         /// 列出目录（见 [`RemoteOffer::list`]）
         fn list(&self, path: &[String], recursive: bool) -> Result<Vec<FileEntry>, FileError>;
         /// 打开文件（读的时候才去取）
@@ -61,6 +65,11 @@ mod blocking {
     impl Source for Offer {
         fn items(&self) -> Vec<FileEntry> {
             self.0.items().to_vec()
+        }
+
+        #[cfg(windows)]
+        fn image(&self) -> Option<&airhand_proto::files::ClipImage> {
+            self.0.image()
         }
 
         fn list(&self, path: &[String], recursive: bool) -> Result<Vec<FileEntry>, FileError> {

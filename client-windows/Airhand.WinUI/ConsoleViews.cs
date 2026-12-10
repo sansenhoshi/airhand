@@ -13,12 +13,30 @@ internal sealed partial class ConsoleWindow
     private Grid? workspaceTitlebar;
     private const int ConsoleTitleHeight = 40;
     private readonly TextBlock hostState = Ui.Text("正在连接服务器…", 11, true);
-    private readonly Button stopSharingButton = Ui.Button("停止共享");
-    private async void StopSharingClicked(object sender, RoutedEventArgs args) => await shell.StopSharingAsync();
+    private readonly Button stopSharingButton = Ui.Button("停止共享", "xmark");
+    private async void StopSharingClicked(object sender, RoutedEventArgs args)
+    {
+        if (disposed || shell.HostControllers == 0 || consoleDialogOpen) return;
+        consoleDialogOpen = true;
+        bool confirmed = false;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = root.XamlRoot,
+                Title = "停止共享本机？",
+                Content = $"当前有 {shell.HostControllers} 个控制端正在连接本机，停止共享将立即断开全部远控会话。",
+                PrimaryButtonText = "停止共享",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close
+            };
+            confirmed = await dialog.ShowAsync() == ContentDialogResult.Primary;
+        }
+        finally { consoleDialogOpen = false; }
+        if (confirmed && !disposed) await shell.StopSharingAsync();
+    }
     private readonly TextBlock qualityDescription = Ui.Text("", 11, true);
     private readonly StackPanel pairingArea = new() { Spacing = 6, Visibility = Visibility.Collapsed };
-    private readonly StackPanel importArea = new() { Spacing = 10, Visibility = Visibility.Collapsed };
-    private readonly TextBox importText = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 88, MaxLength = 8192, FontSize = 12, PlaceholderText = "粘贴对方复制的连接码文本（含控制码和配对码）" };
     private readonly TextBlock importFeedback = Ui.Text("", 11, true);
     private Border? connectCard, hostCard, setupCard;
     private InfoBar? outgoingBlockedBar;
@@ -141,17 +159,28 @@ internal sealed partial class ConsoleWindow
     {
         return new Border { Child = content, Padding = new Thickness(compact ? 20 : 26), Style = (Style)Application.Current.Resources["ConsoleCardStyle"], VerticalAlignment = VerticalAlignment.Top };
     }
+    private static Border SectionIcon(string name)
+    {
+        var icon = Ui.Icon(name, 20);
+        icon.Style = (Style)Application.Current.Resources["ConsoleSectionIconStyle"];
+        return new Border
+        {
+            Style = (Style)Application.Current.Resources["ConsoleSectionIconBadgeStyle"],
+            Child = icon,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+    }
     private static UIElement SectionHeading(string iconName, string title, string description)
     {
-        var icon = new Border { Width = 34, Height = 34, CornerRadius = new CornerRadius(7), Style = (Style)Application.Current.Resources["ConsoleInsetStyle"], Child = Ui.Icon(iconName, 18) };
         var text = new StackPanel { Spacing = 3 }; var name = Ui.Text(title, 16); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; text.Children.Add(name); text.Children.Add(Ui.Text(description, 12, true));
         var grid = new Grid { ColumnSpacing = 12 }; grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new ColumnDefinition());
-        grid.Children.Add(icon); Grid.SetColumn(text, 1); grid.Children.Add(text); return grid;
+        grid.Children.Add(SectionIcon(iconName)); Grid.SetColumn(text, 1); grid.Children.Add(text); return grid;
     }
     private void BuildConnectionCard()
     {
         var stack = new StackPanel { Spacing = 12 };
-        stack.Children.Add(SectionHeading("plug-connection", "连接到远程电脑", "输入对方的控制码，或粘贴连接邀请。"));
+        stack.Children.Add(SectionHeading("thunderbolt", "连接到远程电脑", "输入对方的控制码，或粘贴连接邀请。"));
         outgoingBlockedBar = new InfoBar { IsClosable = false, IsOpen = false, Severity = InfoBarSeverity.Warning, Visibility = Visibility.Collapsed };
         AutomationProperties.SetAutomationId(outgoingBlockedBar, "Console.OutgoingBlocked");
         stack.Children.Add(outgoingBlockedBar);
@@ -159,24 +188,17 @@ internal sealed partial class ConsoleWindow
         field.ColumnDefinitions.Add(new ColumnDefinition());
         field.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         code.PlaceholderText = "6 位控制码或连接邀请";
-        code.InputScope = new Microsoft.UI.Xaml.Input.InputScope { Names = { new Microsoft.UI.Xaml.Input.InputScopeName { NameValue = Microsoft.UI.Xaml.Input.InputScopeNameValue.Number } } };
         AutomationProperties.SetName(code, "控制码或连接邀请");
         AutomationProperties.SetHelpText(code, "输入 6 位控制码或粘贴邀请，按 Enter 连接桌面。");
-        connect.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; connect.Height = code.Height = 40;
+        connect.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; connect.Height = 40;
         Ui.SetButtonLabel(connect, "连接桌面", "display");
         field.Children.Add(code); Grid.SetColumn(connect, 1); field.Children.Add(connect); stack.Children.Add(field);
-        var manual = Ui.Button("导入邀请"); manual.Style = (Style)Application.Current.Resources["SubtleButtonStyle"];
-        manual.Click += (_, _) => { importArea.Visibility = Visibility.Visible; importText.Focus(FocusState.Programmatic); };
-        var fill = Ui.Button("填入连接信息"); fill.Click += (_, _) => TryFillInvitation(importText.Text);
-        var cancel = Ui.Button("取消"); cancel.Click += (_, _) => { importArea.Visibility = importFeedback.Visibility = Visibility.Collapsed; code.Focus(FocusState.Programmatic); };
-        draftButtons.AddRange([manual, fill, cancel]);
-        importText.Header = "连接邀请"; importArea.Children.Add(importText); importArea.Children.Add(Ui.Row(fill, cancel));
         AutomationProperties.SetLiveSetting(importFeedback, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         importFeedback.Visibility = Visibility.Collapsed;
         var expand = Ui.Button("填写配对码（可选）"); expand.FontSize = 12; expand.BorderThickness = new Thickness(0); expand.Padding = new Thickness(0, 2, 0, 2); expand.Background = new SolidColorBrush(Colors.Transparent);
         expand.Click += (_, _) => { pairingArea.Visibility = Visibility.Visible; pairing.Focus(FocusState.Programmatic); }; draftButtons.Add(expand);
-        stack.Children.Add(Ui.Row(manual, expand)); stack.Children.Add(importArea); stack.Children.Add(importFeedback);
-        pairing.Header = null; pairing.PlaceholderText = "000 000"; pairing.FontSize = 18; pairing.Height = 44; pairing.CornerRadius = new CornerRadius(8); AutomationProperties.SetName(pairing, "配对码");
+        stack.Children.Add(expand); stack.Children.Add(importFeedback);
+        pairing.Header = null; AutomationProperties.SetName(pairing, "配对码");
         pairingArea.Children.Add(Ui.Text("配对码", 12)); pairingArea.Children.Add(pairing); pairingArea.Children.Add(Ui.Text("首次连接时，填写对方提供的 6 位配对码。", 11, true)); stack.Children.Add(pairingArea);
         var quality = new StackPanel { Spacing = 8 };
         qualityChoices.ItemsSource = ConnectionQuality.Presets.Select(p => p.Name).Append("自定义").ToArray();
@@ -184,7 +206,8 @@ internal sealed partial class ConsoleWindow
         qualityChoices.SelectionChanged += (_, _) =>
         {
             int index = qualityChoices.SelectedIndex;
-            if (index < 0) return;
+            if (index < 0 || syncingQuality) return;
+            draftQualityEdited = true;
             customSelected = index == ConnectionQuality.Presets.Length;
             draftQuality = customSelected ? lastCustom : ConnectionQuality.Presets[index];
             RenderQuality();
@@ -199,7 +222,54 @@ internal sealed partial class ConsoleWindow
     private readonly Expander qualityExpander = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly UserControl customQuality = new() { Visibility = Visibility.Collapsed };
     private bool customSelected;
+    private bool draftQualityEdited;
+    /// 连接页正在按目标设备同步画质（不把程序化改动当成用户的选择）
+    private bool syncingQuality;
+    internal ConnectionQuality? SavedDeviceQuality(string targetCode)
+    {
+        string normalized = new(targetCode.Where(char.IsAsciiDigit).ToArray());
+        if (normalized.Length != 6 || deviceList.ValueKind != JsonValueKind.Array) return null;
+        foreach (var item in deviceList.EnumerateArray())
+        {
+            if (String(item, "code") == normalized) return ConnectionQuality.FromSavedDevice(item);
+        }
+        return null;
+    }
+    /// 连接页要显示真正会发出去的画质：控制码指向已保存设备时用设备的记忆值，新设备用全局默认；
+    /// 用户动过预设 / 自定义后以这次的选择为准，不再随控制码变化。
+    private (ConnectionQuality Quality, bool PreserveCodec) CurrentDraft() =>
+        ConnectionQuality.ResolveDraft(SavedDeviceQuality(code.Text), UserPreferences.Current.DefaultQuality, draftQuality, draftQualityEdited);
+
+    private void SyncDraftToTargetDevice()
+    {
+        if (draftQualityEdited) return;
+        var target = CurrentDraft().Quality;
+        if (target == draftQuality) return;
+        bool custom = ConnectionQuality.MatchPreset(target) < 0;
+        draftQuality = target;
+        if (custom) lastCustom = target;
+        syncingQuality = true;
+        try
+        {
+            customSelected = custom;
+            if (custom) LoadCustomQuality(lastCustom);
+            qualityChoices.SelectedIndex = custom ? ConnectionQuality.Presets.Length : ConnectionQuality.MatchPreset(target);
+            RenderQuality();
+        }
+        finally { syncingQuality = false; }
+    }
     private ConnectionQuality lastCustom = new("自定义", 60, 8000, 1080, "1080p · 60fps · 8 Mbps");
+    private ComboBox? customResolution;
+    private NumberBox? customFps;
+    private NumberBox? customBitrate;
+    private ToggleSwitch? customAdaptive;
+    private void LoadCustomQuality(ConnectionQuality value)
+    {
+        if (customResolution is not null) customResolution.SelectedIndex = Array.IndexOf(ConnectionQuality.Resolutions, value.MaxShort);
+        if (customFps is not null) customFps.Value = value.Fps;
+        if (customBitrate is not null) customBitrate.Value = value.BitrateKbps / 1000d;
+        if (customAdaptive is not null) customAdaptive.IsOn = value.Adaptive;
+    }
     private void BuildCustomQuality()
     {
         var body = new StackPanel { Spacing = 10 };
@@ -208,12 +278,13 @@ internal sealed partial class ConsoleWindow
         var fps = new NumberBox { Header = "帧率 (fps)", Minimum = 1, Maximum = 120, Value = lastCustom.Fps, SmallChange = 1 };
         var bitrate = new NumberBox { Header = "码率上限 (Mbps)", Minimum = .1, Maximum = 100, Value = lastCustom.BitrateKbps / 1000d, SmallChange = .1 };
         var adaptive = new ToggleSwitch { Header = "自适应码率", IsOn = lastCustom.Adaptive };
+        customResolution = resolution; customFps = fps; customBitrate = bitrate; customAdaptive = adaptive;
         void Update()
         {
-            if (resolution.SelectedIndex < 0 || double.IsNaN(fps.Value) || double.IsNaN(bitrate.Value)) return;
+            if (syncingQuality || resolution.SelectedIndex < 0 || double.IsNaN(fps.Value) || double.IsNaN(bitrate.Value)) return;
             int f = (int)Math.Clamp(Math.Round(fps.Value), 1, 120), kbps = (int)Math.Round(Math.Clamp(bitrate.Value, .1, 100) * 10) * 100, max = dimensions[resolution.SelectedIndex];
             lastCustom = new ConnectionQuality("自定义", f, kbps, max, $"{(max == 0 ? "原始分辨率" : max + "p")} · {f}fps · {kbps / 1000.0:0.0} Mbps", adaptive.IsOn);
-            if (customSelected) { draftQuality = lastCustom; RenderQuality(); }
+            if (customSelected) { draftQualityEdited = true; draftQuality = lastCustom; RenderQuality(); }
         }
         resolution.SelectionChanged += (_, _) => Update(); fps.ValueChanged += (_, _) => Update(); bitrate.ValueChanged += (_, _) => Update(); adaptive.Toggled += (_, _) => Update();
         body.Children.Add(resolution); body.Children.Add(fps); body.Children.Add(bitrate); body.Children.Add(adaptive); customQuality.Content = body; customQuality.Visibility = customSelected ? Visibility.Visible : Visibility.Collapsed;
@@ -222,7 +293,9 @@ internal sealed partial class ConsoleWindow
     {
         qualityExpander.Header = "画质：" + draftQuality.Name;
         customQuality.Visibility = customSelected ? Visibility.Visible : Visibility.Collapsed;
-        qualityDescription.Text = draftQuality.Description + (shell.IsReady ? " · 首选 " + CodecPolicy.Label(shell.PreferredCodec) : "");
+        var (quality, preserveCodec) = CurrentDraft();
+        var effective = CodecPolicy.ForConnection(quality, shell.Decoders, preserveCodec);
+        qualityDescription.Text = draftQuality.Description + (shell.IsReady ? " · 首选 " + CodecPolicy.Label(effective.Codec) : "");
     }
     internal void OpenWithInvitation(string invitation)
     {
@@ -237,16 +310,20 @@ internal sealed partial class ConsoleWindow
         if (disposed) return;
         ConnectionShare parsed;
         try { parsed = ConnectionShare.Parse(text.Trim()); }
-        catch (FormatException error) { ShowInvitationError(text, error.Message); return; }
+        catch (FormatException error) { ShowInvitationError(error.Message); return; }
         code.Text = parsed.Code; pairing.Text = parsed.Pairing ?? "";
         if (pairing.Text.Length != 0) pairingArea.Visibility = Visibility.Visible;
-        importText.Text = ""; importArea.Visibility = Visibility.Collapsed; importFeedback.Text = "已填入控制码和配对信息，确认后点击连接。"; importFeedback.Visibility = Visibility.Visible; if (!offscreenConsolePreview) code.Focus(FocusState.Programmatic);
+        importFeedback.Text = "已填入控制码和配对信息，确认后点击连接。"; importFeedback.Visibility = Visibility.Visible; if (!offscreenConsolePreview) code.Focus(FocusState.Programmatic);
     }
-    private void ShowInvitationError(string original, string reason)
+    private void ShowInvitationError(string reason)
     {
-        importArea.Visibility = importFeedback.Visibility = Visibility.Visible;
-        importText.Text = original; importFeedback.Text = reason;
-        if (!offscreenConsolePreview) importText.Focus(FocusState.Programmatic);
+        importFeedback.Text = reason;
+        importFeedback.Visibility = Visibility.Visible;
+    }
+    private void ClearInvitationError()
+    {
+        importFeedback.Text = "";
+        importFeedback.Visibility = Visibility.Collapsed;
     }
     private void BuildHostCard()
     {
@@ -262,8 +339,22 @@ internal sealed partial class ConsoleWindow
         var copyPairing = Ui.Button("复制", "copy"); copyPairing.Click += async (_, _) => await CopyPairingAsync(copyPairing, false);
         stack.Children.Add(Number("本机控制码", localCode, copy)); stack.Children.Add(Number("配对码", localPairing, show, copyPairing));
         stopSharingButton.Visibility = shell.HostControllers > 0 ? Visibility.Visible : Visibility.Collapsed;
+        stopSharingButton.FontSize = 11; stopSharingButton.Padding = new Thickness(10, 4, 10, 4); stopSharingButton.MinHeight = 28;
         stopSharingButton.Click -= StopSharingClicked; stopSharingButton.Click += StopSharingClicked;
-        stack.Children.Add(hostState); stack.Children.Add(stopSharingButton); stack.Children.Add(Ui.Divider());
+        var sharingRow = new Grid { ColumnSpacing = 10 };
+        sharingRow.ColumnDefinitions.Add(new ColumnDefinition());
+        sharingRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        hostState.VerticalAlignment = VerticalAlignment.Center;
+        sharingRow.Children.Add(hostState);
+        Grid.SetColumn(stopSharingButton, 1); sharingRow.Children.Add(stopSharingButton);
+        var sharingBanner = new Border
+        {
+            Child = sharingRow,
+            Padding = new Thickness(12, 8, 12, 8),
+            CornerRadius = new CornerRadius(8),
+            Style = (Style)Application.Current.Resources["ConsoleInsetStyle"]
+        };
+        stack.Children.Add(sharingBanner); stack.Children.Add(Ui.Divider());
         var share = Ui.Button("复制连接码", "link"); hostButtons.Add(share); share.Click += async (_, _) => await CopyPairingAsync(share, true); stack.Children.Add(share); stack.Children.Add(Ui.Text("仅向你信任的人分享控制码和配对码。", 11, true));
         hostCard = Surface(stack, true);
     }
@@ -309,7 +400,7 @@ internal sealed partial class ConsoleWindow
         string title = selectedDevice is not null ? DeviceName(SelectedDevice()) : selectedPage == "settings" ? "设置" : "远程连接";
         var heading = new StackPanel { Spacing = 9, Margin = new Thickness(0, 0, 0, 6) }; var headingText = Ui.Text(title, selectedPage == "settings" ? 24 : 27); headingText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; heading.Children.Add(headingText);
         if (selectedDevice is null) heading.Children.Add(Ui.Text( selectedPage == "settings" ? "管理 Airhand 的外观与本机设置。" : "连接你的设备，或让其他设备连接本机。", 13, true)); page.Children.Add(heading);
-        if (!uiPreview && !shell.Development && (!shell.IsReady || selectedPage == "settings")) page.Children.Add(BuildSetupCard());
+        if (!uiPreview && !shell.Development && !shell.IsReady) page.Children.Add(BuildSetupCard());
         if (selectedDevice is not null) RenderDeviceDetail(heading, headingText);
         else if (selectedPage == "connect")
         {
@@ -521,14 +612,15 @@ internal sealed partial class ConsoleWindow
         body.Children.Add(Ui.Text(string.Join(" · ", new[] { String(item, "name"), String(item, "os"), number.Length == 6 ? number[..3] + " " + number[3..] : number }.Where(x => x.Length > 0)), 13, true));
         body.Children.Add(BuildDeviceSnapshot(item));
         var term = deviceTerminal = new MenuFlyoutItem { Text = "远程终端", Icon = Ui.Icon("terminal") }; term.Click += async (_, _) => await OpenMetadataDeviceAsync(true);
-        RefreshDeviceMetadataView();
         var more = new Button { Content = Ui.Icon("ellipsis-vertical") };
         more.Flyout = BuildDeviceManagementMenu(number, more, Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom, sidebarMenu: false, leadingItem: term);
         ToolTipService.SetToolTip(more, "更多操作");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "更多操作");
         heading.Children.Remove(title);
-        heading.Children.Insert(0, Ui.Row(title, more));
+        title.VerticalAlignment = VerticalAlignment.Center;
+        heading.Children.Insert(0, Ui.Row(SectionIcon(DevicePlatformIcon(String(item, "os"))), title, more));
         page.Children.Add(Surface(body));
+        RefreshDeviceMetadataView();
     }
     private ContentDialog RemovalDialog(string name) => new() { XamlRoot = root.XamlRoot, Title = "移除设备？", Content = $"将“{name}”从我的设备中移除。", PrimaryButtonText = "移除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
 

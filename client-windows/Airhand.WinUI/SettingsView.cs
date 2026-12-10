@@ -98,16 +98,49 @@ internal sealed partial class ConsoleWindow
         BuildDefaultQualitySettings(generation);
         var network = SettingsCard("globe", "网络", "服务器变更会同时影响本机被控端与此控制台；强制中转影响当前及之后的连接");
         network.Children.Add(Ui.Text(shell.IsReady ? "正在读取网络设置…" : "启动所选模式后可配置服务器和强制中转。", 12, true));
-        var help = SettingsCard("circle-info", "帮助与配置", shell.Development ? "WinUI 源码测试版" : "当前配置与快捷键说明");
-        var version = Ui.Text("版本：正在读取…", 12, true); help.Children.Add(version);
-        help.Children.Add(Ui.Text("收起控制台不会断开桌面或终端会话，可从托盘重新打开。断开我的远程会话不会停止本机被控服务。", 12, true));
-        string path = shell.ConfigPath.Length > 0 ? shell.ConfigPath : shell.Development ? SourceRuntimeChoice.Snapshot : config.Text;
-        if (!string.IsNullOrWhiteSpace(path))
+        var about = SettingsCard("circle-info", "版本与更新", "点击按钮手动检查 GitHub 新版本，不会在后台自动检测");
+        var version = Ui.Text(shell.Development ? "Airhand · WinUI 源码测试版" : "版本：正在读取…", 13);
+        var checkUpdate = Ui.Button("检查更新", "arrows-rotate-right"); checkUpdate.IsEnabled = false;
+        var updateStatus = Ui.Text("尚未检查更新。", 12, true);
+        var openDownload = Ui.Button("前往下载", null, true); openDownload.Visibility = Visibility.Collapsed;
+        string? currentVersion = null;
+        string updateRepo = "sansenhoshi/airhand";
+        Uri? pendingDownload = null;
+        about.Children.Add(version); about.Children.Add(Ui.Row(checkUpdate, openDownload)); about.Children.Add(updateStatus);
+        openDownload.Click += async (_, _) =>
         {
-            help.Children.Add(new TextBox { Header = "配置文件", Text = path, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true });
-            var copyPath = Ui.Button("复制配置路径", "copy"); copyPath.Click += async (_, _) => await CopyFeedbackAsync(copyPath, () => path); help.Children.Add(copyPath);
-        }
-        help.Children.Add(new Expander { Header = "快捷键", HorizontalAlignment = HorizontalAlignment.Stretch, Content = Ui.Text("桌面 / 自动模式：鼠标滑入远程画面即自动接管键鼠，滑出画面即释放回本机（键盘聚焦画面时也可按 Enter 接管）\n游戏模式（相对鼠标）：点击远程画面锁定鼠标；按释放组合键（见上方“将远程键鼠释放到本机”）解锁返回本机\nEsc 键：直接发送到远端应用\n远程终端：有选区 Ctrl+C 复制，无选区发送中断；Ctrl+Shift+C 仅复制；Ctrl+V / Ctrl+Shift+V 粘贴（多行先预览确认）", 12, true) });
+            if (pendingDownload is null || !SettingsAlive(generation)) return;
+            try
+            {
+                if (!await Windows.System.Launcher.LaunchUriAsync(pendingDownload) && SettingsAlive(generation))
+                    updateStatus.Text = "无法打开浏览器。";
+            }
+            catch (Exception error)
+            {
+                if (SettingsAlive(generation)) updateStatus.Text = "无法打开浏览器：" + error.Message;
+            }
+        };
+        checkUpdate.Click += async (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(currentVersion) || shell.Development || uiPreview || !SettingsAlive(generation)) return;
+            checkUpdate.IsEnabled = false; openDownload.Visibility = Visibility.Collapsed; updateStatus.Text = "正在检查更新…";
+            pendingDownload = null;
+            try
+            {
+                var result = await UpdateChecker.CheckLatestAsync(updateRepo, currentVersion);
+                if (!SettingsAlive(generation)) return;
+                if (result.HasUpdate)
+                {
+                    pendingDownload = result.DownloadUri;
+                    updateStatus.Text = $"发现新版本 {result.LatestTag}，点击“前往下载”查看。";
+                    openDownload.Visibility = Visibility.Visible;
+                }
+                else updateStatus.Text = $"未发现比当前版本更新的发布（最新发布 {result.LatestTag}）。";
+            }
+            catch (OperationCanceledException) { if (SettingsAlive(generation)) updateStatus.Text = "检查更新超时，请重试。"; }
+            catch (Exception error) { if (SettingsAlive(generation)) updateStatus.Text = "检查更新失败：" + error.Message; }
+            finally { if (SettingsAlive(generation)) checkUpdate.IsEnabled = !shell.Development && !uiPreview; }
+        };
         if (uiPreview)
         {
             Apply(JsonSerializer.SerializeToElement(new { version = "UI fixture", hostName = "UI-PREVIEW", lockOnEnd = true, remoteTerminal = false, forceRelay = false, server = new { server = "127.0.0.1:4433", fingerprint = "", remembered = (string?)null, defaultServer = "127.0.0.1:4433", defaultFingerprint = "" } }));
@@ -116,11 +149,20 @@ internal sealed partial class ConsoleWindow
         async Task Load()
         {
             try { var value = await shell.ReadSettingsAsync(); if (SettingsAlive(generation)) Apply(value); }
-            catch (Exception error) { if (SettingsAlive(generation)) { network.Children.Clear(); network.Children.Add(Ui.Text("设置读取失败：" + error.Message, 12, true)); } }
+            catch (Exception error)
+            {
+                if (!SettingsAlive(generation)) return;
+                while (network.Children.Count > 1) network.Children.RemoveAt(1);
+                network.Children.Add(Ui.Text("设置读取失败：" + error.Message, 12, true));
+            }
         }
         void Apply(JsonElement value)
         {
-            hostName.Text = value.GetProperty("hostName").GetString() is { Length: > 0 } name ? name : "本机"; version.Text = "Airhand " + value.GetProperty("version").GetString();
+            hostName.Text = value.GetProperty("hostName").GetString() is { Length: > 0 } name ? name : "本机";
+            currentVersion = value.GetProperty("version").GetString(); version.Text = "Airhand " + currentVersion;
+            if (value.TryGetProperty("updateRepo", out var repo) && repo.ValueKind == JsonValueKind.String)
+                updateRepo = repo.GetString() ?? updateRepo;
+            checkUpdate.IsEnabled = !shell.Development && !uiPreview && !string.IsNullOrWhiteSpace(currentVersion);
             updatingSettings = true;
             if (autostartSetting is not null) autostartSetting.IsOn = NullableBool(value, "autostart") == true;
             lockOnEndSetting.IsOn = NullableBool(value, "lockOnEnd") == true; terminalSetting.IsOn = NullableBool(value, "remoteTerminal") == true; updatingSettings = false;

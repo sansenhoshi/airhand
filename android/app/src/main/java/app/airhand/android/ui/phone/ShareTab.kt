@@ -77,6 +77,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.core.Code
+import app.airhand.android.core.ConnectionShare
 import app.airhand.android.core.ServerState
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
@@ -197,10 +198,11 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                     st.code?.let { c ->
                         // 配对码也一起发：对方第一次连接时要用（之后只要控制码）
                         val p = pairing?.takeIf { !it.locked }?.code
+                        val link = ConnectionShare.formatUri(c, p)
                         val text = if (p != null) {
-                            ctx.getString(R.string.share_codes_message, Code.format(c), Code.format(p))
+                            ctx.getString(R.string.share_codes_message, Code.format(c), Code.format(p), link)
                         } else {
-                            ctx.getString(R.string.share_code_message, Code.format(c))
+                            ctx.getString(R.string.share_code_message, Code.format(c), link)
                         }
                         ctx.startActivity(
                             Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null),

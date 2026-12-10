@@ -303,6 +303,7 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 - **桌面模式与自动模式（远端光标可见）**：解耦 Win32 `ForegroundWindow` 与远端输入所有权（`SessionInputPolicy` + `awi_owner(..., hover)`）。指针滑入有效映射画面区即激活悬停接管（移动、滚轮、远端光标与 `WH_KEYBOARD_LL` 键盘同步生效，不置顶窗口 Z-order）；滑入黑边、顶部栏、菜单或滑出窗口外立即 `releaseAll` 释放（按住鼠标键拖拽跨界除外，松开后若在画面外再释放，保留按键抬起与 `releaseAll` 因果顺序）。
 - **原生防竞态护栏**：`WH_KEYBOARD_LL` 与后台 50ms 守护按需校验 `GetAncestor(WindowFromPoint(pt), GA_ROOT) == root` 与前台窗口变化（静止悬停时主控端弹出新前台窗口自动暂停键盘接管，直到指针再次在画面内移动）；进程内全局唯一 `activeOwner` 保证多操控窗并排滑过时原子释放旧窗并交接新窗。
 - **游戏模式与相对锁定**：`ViewportTransform.TryClipBounds` 将 `ClipCursor` 精确裁剪在可见实际画面矩形内部（排除黑边并内收像素），相对锁定期间屏蔽 `PointerExited` 与黑边移动导致的误掉锁；激活锁定的首下点击完整吞噬（按下至全部抬起不发往对端）；`Ctrl+Alt+<ReleaseKey>` 释放后置 `HoverSuppressed` 防原地回吸，仅在进入相对锁定时展示释放快捷键提示。
+- **2026-12-10 自动鼠标回归修复**：Windows 被控端结合光标显隐、单点约束和绝对移动后回到前台窗口中心的迹象报告游戏捕获。WinUI 收到游戏捕获后立即停止绝对移动，前台画面自动接入 Raw Input。远端光标恢复后，等最后一个按住的鼠标键松开再回到绝对定位。后台悬停保留本机前台窗口，点击画面即可获得相对输入。
 - **验证与候选**：C# 模型测试 492 项断言通过（exit 0），原生 `input-models.exe` 策略测试通过（exit 0，无 OS 输入注入），隔离候选 `stage-20261208-062928-896Z/app-Release` 构建零错误（`presenterHash=81FEFD4C33B48C1732B521C22A529AC41136584A2AB1F2E676D8665A4234F0C2`、`assemblyHash=246215C76C3EF035FD21CBE682E5AA066C1764B52D0E6BB163718CB2CD0C2FB4`）；双机实体键鼠与 UIPI 管理员前台边界仍待实机核验。
 
 ## D23 CON06/CON08/SET01 控制台设备列表对齐、右键菜单与设置底部精简（2026-12-08）
@@ -319,6 +320,8 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 2. **移除重复详情按钮并按宽度渐进展示指标**：移除右侧冗余的 `circle-info` 详情按钮（连接详情面板统一由点击左侧设备名打开），改为无按钮外框的只读等宽数字（`Tabular`）指标条（`SessionChromeLayout`），按可用宽度从高到低依次展开：宽裕时显示**帧率 + 带宽 + 延迟**（`Full`）→ 中等宽度收起帧率保留**带宽 + 延迟**（`RateAndRtt`）→ 窄窗（含 480 DIP 最小窗口及 8 屏标签滚动场景）保底保留**延迟**（`RttOnly`）。
 3. **右侧指标悬浮关键信息卡片**：指标区保留 `Passthrough`（`HTCLIENT`）以响应指针悬停，挂载原生持久化 `ToolTip` 实时原地刷新六项关键信息：**设备**（有别名且与对端主机名不同时显示 `别名（原设备名）`）、**连接码**、**连接方式**（直连/中转/协商中）、**性能**（帧率/带宽/延迟）、**编码方式**（实际编码与硬/软编）及**丢包影响**（接入核心 `SessionEvent::Stats` 已有的 `stallPct` 受丢包影响帧占比，双屏预热 `WarmStats` 与完整连接详情面板同步透出，不伪造底层 QUIC 原始包丢包率）。
 4. **验证与候选**：`ModelTests` 454 项断言通过（exit 0），隔离候选 `stage-20261208-073333-794Z/app-Release` 构建 0 警告、0 错误；`SessionHeaderPreview` / `SessionCaptionPreview` 已同步更新 32 DIP 高度、无重复详情按钮、三档渐进指标、悬浮六项信息及 `16 DIP` 中心 `WM_NCHITTEST` 断言，本轮 `test-session-chrome.ps1` 因桌面活跃保护（`desktop is in use`）暂停建窗，待空闲或手动退出旧实例后可由启动脚本加载该候选实机核验。
+
+2026-12-10 根据截图反馈简化性能行。悬浮卡片及其无障碍摘要使用标题栏的帧率、总接收码率和延迟。点击左侧设备名打开的连接详情继续显示已上报的视频码率、音频码率和统计窗口。
 
 ## D25 CON01/CON02/CON06/CON07 控制台操控状态归并、断开确认与被控期间禁止反向远控（2026-12-08）
 
@@ -337,6 +340,15 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
    - 嵌入 `RequestExecutionLevel admin`（PE `RT_MANIFEST` 标记 `requireAdministrator` + `PerMonitorV2`），并在 `.onInit` / `un.onInit` 运行时二次校验 `UserInfo::GetAccountType == "Admin"`（即使通过 `RunAsInvoker` 绕过 UAC 清单亦拒绝安装并返回退出码 `740` `ERROR_ELEVATION_REQUIRED`，零文件副作用），限定安装路径位于 `Program Files` 下以保护 `LOCAL SYSTEM` 服务安全。
    - 自动检测 `.NET 10 (x64)` 共享运行时与 `WebView2 Runtime`（缺失时自动下载官方安装包静默补齐），升级时平滑停止旧版 WinUI 或 Tauri `airhand.exe` 服务/托盘并保留 `config.toml`（身份密钥、控制码、配对与设备列表不丢失），自动解压完整 WinUI 3 运行组件、注册并启动 `Airhand` 系统服务与开机托盘自启、注册 `airhand://` URL 协议、配置 Windows 防火墙 UDP/TCP 入站直连规则、创建开始菜单/桌面快捷方式与“已安装的应用”卸载项，并按需引导安装随包虚拟显示器驱动（`MttVDD`）与虚拟手柄驱动（`usbip-win2`），完成后通过 `RunAsUser` 以普通登录用户身份打开托盘/控制台。
 4. **验证与产物**：C# `ModelTests` 482 项、编译期 `--verify-service-cli` / `--verify-diagnostics`、嵌入终端双主题测试、双容器 1440p60 H.264/HEVC 解码切换、PE 清单 `requireAdministrator` 校验及 `RunAsInvoker` 防绕过拦截测试（exit `740`）、Rust 核心 158 项单测均通过；生成 Windows 安装包 `releases/Airhand_0.4.4_winui_20261208-170205_windows-x64-setup.exe`（`50,058,827` 字节，SHA256=`14C8B28C4F964A0E1C76C9CFF7845425F9BC7A71FB203EE21A943C3045275520`）及同步绿色包 `releases/Airhand-WinUI-Candidate-20261208-170245-x64.zip`。
+
+## D27 CON06/CON07 设备快照持久化：hostKey为唯一缓存键、可重复恢复与降级列表保护（2026-12-09）
+
+按用户“把第四波做完”的指令落地`问题修复规划/11-设备快照卡片图像持久化修复.md`（问题`#030`）。本条细化CON06–CON07的持久化语义，不改变用户已确认的“打开详情不自动建桌面会话/不自动连接”、不改网络协议、身份密钥、配对或安装升级语义：
+1. **唯一绑定键**：磁盘缓存只按设备端到端身份`hostKey`命名（SHA256("device-snapshot\n"+小写hostKey)），重命名、控制码变化与重连都不改变缓存键；内存仍按控制码索引。旧版扁平目录中的`code:hostKey`文件与HEAD按配置文件哈希子目录的缓存，启动时best-effort迁移到新键，失败忽略并在下次连接重建。
+2. **恢复语义**：删除`snapshotOwners.TryAdd`的一次性闩锁；内存无图且身份存在即可读盘，按code做在途标记与2秒冷却防读风暴，失败可重试。详情页采用“盘上有图只读盘、盘上无图且online+preview才请求网络”，取代旧“打开详情完全不请求网络快照”的表述。连接成功与hostOnline恢复时刷新一次快照。
+3. **降级保护与删除边界**：设备列表为空、条目缺失或hostKey为null/空时保留旧身份与快照并标记stale；`devices`读取失败或核心未就绪显示错误而不是空列表。仅显式移除、hostKey确实变化、服务端连续两次确认`unpaired`时删除磁盘缓存；正常offline/暂时缺席永不删图。
+4. **健壮性**：缓存串行链异常兜底不毒化；空预览按5s→10s→20s→40s→60s退避重试；watch重订阅后重发被丢弃的在途请求；解码失败不抑制网络请求，下一次刷新可重试。Rust `try_read_text`重试耗尽返回错误（不再退化为“文件不存在”），`devices::try_load`对瞬时读失败与非法TOML向上传播。
+5. **验证**：C# `ModelTests` 497项断言通过（含缓存键/读写/大小上限/旧布局迁移/降级列表保护）；WinUI `Debug x64`构建0警告0错误；Rust `cargo check --lib`通过、`devices::`5项单测通过。真实重启恢复、改名/切换设备与限流自愈仍需实机或隔离候选验证。
 
 ## 平台事实的官方依据
 

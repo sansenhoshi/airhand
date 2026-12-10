@@ -42,7 +42,7 @@ impl Pacer {
     /// 处理了时间戳为 `stamp` 的一帧（采集的时刻；重新编码的旧画面用现在）
     pub fn done(&mut self, stamp: Instant) {
         let base = match self.next {
-            Some(next) => stamp.max(next.checked_sub(self.period / 64).unwrap_or(next)),
+            Some(next) => stamp.max(next),
             None => stamp,
         };
         self.next = Some(base + self.period);
@@ -51,6 +51,69 @@ impl Pacer {
 
 fn period(fps: u8) -> Duration {
     Duration::from_secs(1) / fps.max(1) as u32
+}
+
+/// 高精度帧率节流睡眠：Windows 端复用线程局部 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 定时器，
+/// 在默认 15.6ms 系统时钟粒度下仍能获得 ~0.5ms 唤醒精度，且无需全局 `timeBeginPeriod(1)` 增加整机功耗。
+pub fn sleep(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if windows_high_res_sleep(wait) {
+            return;
+        }
+    }
+    std::thread::sleep(wait);
+}
+
+#[cfg(windows)]
+fn windows_high_res_sleep(wait: Duration) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct HighResTimer(HANDLE);
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    std::thread_local! {
+        static TIMER: Option<HighResTimer> = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .map(HighResTimer)
+        };
+    }
+
+    TIMER.with(|slot| {
+        let Some(timer) = slot else {
+            return false;
+        };
+        let ticks_100ns = (wait.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due = -ticks_100ns;
+        unsafe {
+            if SetWaitableTimer(timer.0, &due, 0, None, None, false).is_err() {
+                return false;
+            }
+            let timeout_ms = (wait.as_millis() as u32).saturating_add(50);
+            WaitForSingleObject(timer.0, timeout_ms) == WAIT_OBJECT_0
+        }
+    })
 }
 
 #[cfg(test)]

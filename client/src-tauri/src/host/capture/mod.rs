@@ -611,9 +611,7 @@ fn capture_loop(shared: Arc<CaptureShared>) {
             pacer.set_fps(fps);
         }
         let wait = pacer.wait(Instant::now());
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
+        super::pace::sleep(wait);
         let draw = shared.wants_drawn();
         if !draw {
             shared.slot.clear_drawn();

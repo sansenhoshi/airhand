@@ -18,12 +18,22 @@ internal sealed partial class ConsoleWindow : Window
     private readonly TextBlock server = new() { FontSize = 12, TextWrapping = TextWrapping.NoWrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly StatusNotice notice = new() { Margin = new Thickness(24, 8, 24, 0) };
     private readonly TextBox config = new() { Header = "现有 Airhand 配置文件", PlaceholderText = "选择已有安装目录中的 config.toml" };
-    private readonly TextBox code = new()
+    private readonly TextBox code = CreateNumberInput();
+    private readonly TextBox pairing = CreateNumberInput("000 000");
+    private static TextBox CreateNumberInput(string placeholder = "") => new()
     {
-        MaxLength = 6, FontSize = 18, Padding = new Thickness(12, 6, 12, 6),
-        VerticalContentAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap
+        MaxLength = 6,
+        FontSize = 18,
+        Height = 40,
+        Padding = new Thickness(12, 6, 12, 6),
+        VerticalContentAlignment = VerticalAlignment.Center,
+        TextWrapping = TextWrapping.NoWrap,
+        PlaceholderText = placeholder,
+        InputScope = new Microsoft.UI.Xaml.Input.InputScope
+        {
+            Names = { new Microsoft.UI.Xaml.Input.InputScopeName { NameValue = Microsoft.UI.Xaml.Input.InputScopeNameValue.Number } }
+        }
     };
-    private readonly TextBox pairing = new() { Header = "配对码（需要时填写）", PlaceholderText = "六位配对码", MaxLength = 6 };
     private readonly Button connect = new() { Content = "远程桌面", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly MenuFlyoutItem terminal = new() { Text = "远程终端", Icon = Ui.Icon("terminal") };
     private readonly Grid terminalHost = new() { Visibility = Visibility.Collapsed };
@@ -38,9 +48,12 @@ internal sealed partial class ConsoleWindow : Window
     private bool lastReady;
     private int draftRevision;
 
-    internal ConsoleWindow(ClientShell shell)
+    internal ConsoleWindow(ClientShell shell, bool startupProbe = false)
     {
+        uiPreview |= startupProbe;
+        allowClose = startupProbe;
         this.shell = shell; Title = "Airhand";
+        Ui.ApplyWindowIcon(this);
         draftQuality = UserPreferences.Current.DefaultQuality;
         customSelected = ConnectionQuality.MatchPreset(draftQuality) < 0;
         if (customSelected) lastCustom = draftQuality;
@@ -50,19 +63,18 @@ internal sealed partial class ConsoleWindow : Window
         root.ColumnDefinitions.Add(new ColumnDefinition());
         BuildWorkspace();
         ConfigureConsoleFrame();
-        Ui.Resize(this, 950, 650);
+        Ui.Resize(this, 1000, 725);
         code.BeforeTextChanging += (_, args) => args.Cancel = args.NewText.Length > 6 || args.NewText.Any(c => !char.IsAsciiDigit(c));
-        code.TextChanged += (_, _) => { ++draftRevision; UpdateState(); };
+        code.TextChanged += (_, _) => { ++draftRevision; ClearInvitationError(); UpdateState(); };
         code.Paste += async (_, args) =>
         {
             args.Handled = true;
             int revision = draftRevision;
-            string original = "";
             try
             {
                 var clipboard = Clipboard.GetContent();
                 if (!clipboard.Contains(StandardDataFormats.Text)) return;
-                string text = original = await clipboard.GetTextAsync();
+                string text = await clipboard.GetTextAsync();
                 if (disposed || revision != draftRevision) return;
                 if (text.Length > 8192) throw new FormatException("连接信息过长");
                 string partial = new(text.Where(char.IsAsciiDigit).ToArray());
@@ -70,14 +82,55 @@ internal sealed partial class ConsoleWindow : Window
                 {
                     if (code.Text.Length - code.SelectionLength + partial.Length > code.MaxLength)
                         throw new FormatException("控制码最多为 6 位数字。");
-                    int start = code.SelectionStart; code.SelectedText = partial; code.SelectionStart = Math.Min(start + partial.Length, code.Text.Length); return;
+                    int start = code.SelectionStart; code.SelectedText = partial; code.SelectionStart = Math.Min(start + partial.Length, code.Text.Length); ClearInvitationError(); return;
                 }
                 TryFillInvitation(text);
             }
-            catch (Exception error) { if (!disposed && revision == draftRevision) ShowInvitationError(original, error.Message); }
+            catch (Exception error) { if (!disposed && revision == draftRevision) ShowInvitationError(error.Message); }
         };
-        pairing.TextChanged += (_, _) => { ++draftRevision; UpdateState(); };
-        pairing.BeforeTextChanging += (_, args) => args.Cancel = args.NewText.Any(c => !char.IsAsciiDigit(c));
+        pairing.TextChanged += (_, _) => { ++draftRevision; ClearInvitationError(); UpdateState(); };
+        pairing.BeforeTextChanging += (_, args) => args.Cancel = args.NewText.Length > 6 || args.NewText.Any(c => !char.IsAsciiDigit(c));
+        pairing.Paste += async (_, args) =>
+        {
+            args.Handled = true;
+            int revision = draftRevision;
+            try
+            {
+                var clipboard = Clipboard.GetContent();
+                if (!clipboard.Contains(StandardDataFormats.Text)) return;
+                string text = await clipboard.GetTextAsync();
+                if (disposed || revision != draftRevision) return;
+                if (text.Length > 8192) throw new FormatException("连接信息过长");
+                string trimmed = text.Trim();
+                if (trimmed.Contains("airhand://", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryFillInvitation(trimmed);
+                    return;
+                }
+                string digits = new(trimmed.Where(char.IsAsciiDigit).ToArray());
+                if (digits.Length == 0 || !trimmed.All(c => char.IsAsciiDigit(c) || char.IsWhiteSpace(c) || c == '-'))
+                    throw new FormatException("配对码应为 6 位数字。");
+                if (digits.Length == 6)
+                {
+                    pairing.Text = digits;
+                    pairing.SelectionStart = digits.Length;
+                    ClearInvitationError();
+                    return;
+                }
+                if (digits.Length > 6)
+                {
+                    TryFillInvitation(trimmed);
+                    return;
+                }
+                if (pairing.Text.Length - pairing.SelectionLength + digits.Length > pairing.MaxLength)
+                    throw new FormatException("配对码最多为 6 位数字。");
+                int start = pairing.SelectionStart;
+                pairing.SelectedText = digits;
+                pairing.SelectionStart = Math.Min(start + digits.Length, pairing.Text.Length);
+                ClearInvitationError();
+            }
+            catch (Exception error) { if (!disposed && revision == draftRevision) ShowInvitationError(error.Message); }
+        };
         connect.Click += async (_, _) => await ConnectAsync();
         terminal.Click += async (_, _) => { await ConnectDraftAsync(true); };
         code.KeyDown += async (_, args) => { if (args.Key == Windows.System.VirtualKey.Enter) { args.Handled = true; await ConnectAsync(); } };
@@ -160,6 +213,7 @@ internal sealed partial class ConsoleWindow : Window
         server.Text = shell.IsReady ? shell.ServerStatus.Caption : "尚未启动连接核心";
         if (!uiPreview && selectedPage == "settings" && settingsNetworkState is not null) settingsNetworkState.Text = server.Text;
         string? draftTarget = code.Text.Length == 6 ? code.Text : null;
+        SyncDraftToTargetDevice();
         string? blockReason = shell.OutgoingBlockReason(draftTarget);
         if (outgoingBlockedBar is not null)
         {
@@ -172,7 +226,7 @@ internal sealed partial class ConsoleWindow : Window
         bool existingDesktop = code.Text.Length == 6 && shell.HasDesktopWindow(code.Text);
         connect.IsEnabled = validDraft && shell.IsReady && (existingDesktop || (blockReason is null && shell.ServerConnected));
         terminal.IsEnabled = validDraft && shell.IsReady && blockReason is null && shell.ServerConnected;
-        code.IsEnabled = pairing.IsEnabled = importText.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
+        code.IsEnabled = pairing.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         qualityChoices.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         customQuality.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         foreach (var button in draftButtons) button.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
@@ -192,22 +246,35 @@ internal sealed partial class ConsoleWindow : Window
         try
         {
             if (isTerminal) await shell.ConnectTerminalAsync(code.Text, pairing.Text);
-            else await shell.ConnectAsync(code.Text, pairing.Text, draftQuality);
+            else
+            {
+                var (quality, preserveCodec) = CurrentDraft();
+                await shell.ConnectAsync(code.Text, pairing.Text, quality, preserveCodec);
+            }
         }
         catch (Exception error) { if (!disposed) OnError(error.Message); }
         finally { connectingDraft = false; if (!disposed) { connect.Content = original; UpdateState(); } }
     }
     private int deviceListRevision;
-    internal async Task RefreshDevicesAsync()
+    internal async Task RefreshDevicesAsync(string? forgottenCode = null)
     {
         int revision = ++deviceListRevision;
+        if (forgottenCode is not null)
+        {
+            deviceList = DeviceMetadata.MergeDevices(deviceList, JsonSerializer.SerializeToElement(Array.Empty<object>()), forgottenCode);
+            SyncDraftToTargetDevice();
+            RenderDevices();
+        }
         try
         {
             var loaded = await shell.DevicesAsync();
             if (disposed || revision != deviceListRevision) return;
-            deviceList = loaded; RenderDevices(); shell.UpdateDeviceWatch(loaded);
+            deviceList = DeviceMetadata.MergeDevices(deviceList, loaded);
+            SyncDraftToTargetDevice();
+            shell.UpdateDeviceWatch(deviceList, loaded);
+            RenderDevices();
         }
-        catch (Exception error) { notice.Text = "设备读取失败：" + error.Message; }
+        catch (Exception error) { if (!disposed) notice.Text = "设备读取失败：" + error.Message; }
     }
     private void HostChanged(JsonElement value)
     {
@@ -219,7 +286,15 @@ internal sealed partial class ConsoleWindow : Window
         RefreshAuthorizedDevices(value);
         UpdateState();
     }
-    private void OnError(string error) { notice.Text = error; notice.Visibility = Visibility.Visible; if (error.Contains("pairing", StringComparison.OrdinalIgnoreCase) || error.Contains("hostkey", StringComparison.OrdinalIgnoreCase)) pairingArea.Visibility = Visibility.Visible; }
+    private void OnError(string error)
+    {
+        string text = error.StartsWith('{') || error.StartsWith("nonRetryable ", StringComparison.OrdinalIgnoreCase)
+            ? DesktopRetryPolicy.Describe(error).Message
+            : error;
+        notice.Text = text;
+        notice.Visibility = Visibility.Visible;
+        if (error.Contains("pairing", StringComparison.OrdinalIgnoreCase) || error.Contains("hostkey", StringComparison.OrdinalIgnoreCase)) pairingArea.Visibility = Visibility.Visible;
+    }
     internal void ShowTerminal(TerminalPane pane)
     {
         if (disposed) return;

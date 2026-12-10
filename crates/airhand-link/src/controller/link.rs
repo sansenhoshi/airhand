@@ -17,6 +17,7 @@ use crate::secure::{FileKeys, Initiator, STEP_TIMEOUT, Sealer};
 /// 握手做完了、本端的通道开好了的会话（见模块说明）
 pub struct Established {
     pub session_id: u64,
+    pub capabilities: u32,
     /// 被控端的公钥、安全码（见 `airhand_proto::handshake`）
     pub peer: PublicKey,
     pub safety: String,
@@ -77,6 +78,7 @@ pub async fn establish(
     );
     Ok(Established {
         session_id,
+        capabilities: secured.capabilities,
         peer: secured.peer,
         safety: secured.safety,
         control: (control, done.sealer),

@@ -29,6 +29,22 @@ internal static class CoreNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern int awc_poll(CoreHandle handle, byte[] buffer, nuint capacity, out ulong window, out uint kind, out nuint length);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern void awc_wait(CoreHandle handle, uint milliseconds);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern void awc_close(ulong handle);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern int awc_bind_presenter(CoreHandle handle, ulong window, byte stream, nuint presenter, nuint pushFn, ulong epoch);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern int awc_input(CoreHandle handle, ulong window, byte kind, int a, int b, float fx, float fy, nint code, nuint codeLen);
+
+    private static nint inputFunction;
+    internal static nint InputFunctionPointer
+    {
+        get
+        {
+            nint cached = Volatile.Read(ref inputFunction);
+            if (cached != 0) return cached;
+            nint handle = NativeLibrary.Load(Dll, typeof(CoreNative).Assembly, null);
+            nint exported = NativeLibrary.GetExport(handle, "awc_input");
+            Volatile.Write(ref inputFunction, exported);
+            return exported;
+        }
+    }
 }
 internal sealed class CoreClient : IAsyncDisposable
 {
@@ -40,7 +56,21 @@ internal sealed class CoreClient : IAsyncDisposable
     internal event Action<ulong, JsonElement>? Event;
     internal Func<ulong, JsonElement, Task>? OrderedDisplayEvent { get; set; }
     internal event Action<ulong, ReadOnlyMemory<byte>>? Frame;
+    internal event Action<ulong, ReadOnlyMemory<byte>>? DirectFrameMeta;
+    internal ulong RawId => handle is { IsClosed: false, IsInvalid: false } ? (ulong)handle.DangerousGetHandle() : 0;
     private CoreClient(CoreHandle handle) => this.handle = handle;
+    internal void BindPresenter(ulong window, uint stream, nint presenter, ulong epoch)
+    {
+        if (stop.IsCancellationRequested || handle.IsClosed || handle.IsInvalid || stream > 7) return;
+        nuint fn = presenter != 0 ? (nuint)NativePresenter.PushFunctionPointer : 0;
+        CoreNative.awc_bind_presenter(handle, window, (byte)stream, (nuint)presenter, fn, epoch);
+    }
+    internal void SendReleaseAll(ulong window)
+    {
+        if (AutomationLease.Active) throw new InvalidOperationException("Remote actions are disabled in automated validation.");
+        if (stop.IsCancellationRequested || handle.IsClosed || handle.IsInvalid || window == 0) return;
+        CoreNative.awc_input(handle, window, 6, 0, 0, 0f, 0f, 0, 0);
+    }
     internal static async Task<CoreClient> StartAsync(string config, bool isolated = false, bool openConsole = true, bool development = false, string? hostMode = null)
     {
         var owned = await Task.Run(() =>
@@ -106,6 +136,7 @@ internal sealed class CoreClient : IAsyncDisposable
                 }
                 if (result < 0) throw new InvalidOperationException("Core handle closed");
                 if (kind == 2) { Frame?.Invoke(window, buffer.AsMemory(0, (int)size)); continue; }
+                if (kind == 3) { DirectFrameMeta?.Invoke(window, buffer.AsMemory(0, (int)size)); continue; }
                 using var document = JsonDocument.Parse(buffer.AsMemory(0, (int)size));
                 var value = document.RootElement.Clone();
                 if (value.GetProperty("type").GetString() == "reply")

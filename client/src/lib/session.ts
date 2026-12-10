@@ -74,7 +74,10 @@ const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 
 export interface Stats {
   fps: number;
+  /** 画面 + 声音的应用层接收总速率 */
   kbps: number;
+  /** 只算视频包的应用层速率（旧版核心没有时为 null） */
+  videoKbps: number | null;
   rttMs: number | null;
   width: number;
   height: number;
@@ -149,7 +152,7 @@ export class RemoteSession implements GamepadTarget {
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
   hostActions: SystemAction[] = [];
   encoder: EncoderState | null = null;
-  stats: Stats = { fps: 0, kbps: 0, rttMs: null, width: 0, height: 0, decodeMs: 0, direct: false };
+  stats: Stats = { fps: 0, kbps: 0, videoKbps: null, rttMs: null, width: 0, height: 0, decodeMs: 0, direct: false };
   /** 画面上方的提示（显示时才变成文字，见 messages.ts） */
   notice: SessionNotice | null = null;
   /** 关掉过的建议（对方 Mac 走 Wi-Fi、对方电脑被标记成 Windows To Go）：这个标签页里不再提示（重连之后对方会再说一遍） */
@@ -727,6 +730,7 @@ export class RemoteSession implements GamepadTarget {
         this.stats = {
           fps: ev.fps,
           kbps: ev.kbps,
+          videoKbps: ev.videoRxKbps ?? ev.videoKbps ?? null,
           rttMs: ev.rttMs,
           width: ev.width,
           height: ev.height,

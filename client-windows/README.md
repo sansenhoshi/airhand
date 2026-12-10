@@ -4,6 +4,8 @@
 
 ## 构建与验证
 
+需要构建 Windows x64 安装包时，请按 [Windows 安装包构建指南](Windows安装包构建指南.md) 操作。
+
 要求 Windows x64、PowerShell 7.4+、`global.json` 对应 .NET SDK、MSVC x64/Windows SDK、可用于 D3D11/MF 的 GPU；运行 GUI 测试需要交互桌面。不需要安装 WinUI 模板或改变机器上已装的 Windows App Runtime。
 
 从仓库根执行：
@@ -20,7 +22,7 @@ dotnet run --project client-windows/tests/ModelTests/ModelTests.csproj -c Releas
 ./client-windows/tests/capture-preview.ps1 -Fixture E:/path/test-1440p60.h264
 ```
 
-`build.ps1` 默认锁定NuGet/Cargo，复用现有缓存；`-Core`构建独立C ABI库，Release使用优化和静态C运行时。终端资产复用原client锁定的xterm依赖，需已有client/node_modules，首次按原package-lock进行npm ci，不另行升级依赖。输出默认在仓库外 `../.airhand-build/winui3/app-Release/`，Windows App SDK app-local，.NET依赖本机10.x x64运行时。未改NSIS/服务/驱动安装方案。
+`build.ps1` 默认锁定 NuGet/Cargo，复用现有缓存。 `-Core` 构建独立 C ABI 库。Release 输出默认在仓库外的 `../.airhand-build/winui3/app-Release/`，包含 Windows App SDK 和 .NET 10 x64 运行时。终端资产复用 `client` 锁定的 xterm 依赖，首次构建前运行 `npm ci --prefix ./client`。
 
 普通运行exe定位原安装配置并后台托盘启动；`--console`显式打开控制台。也可 `--console --config <原config.toml>`。同进程只选择一次安装上下文；与原托盘单实例互斥，不在新目录自动创建第二套身份。打开控制台、关闭一会话、关闭控制台与托盘退出遵守不同清理路径。
 

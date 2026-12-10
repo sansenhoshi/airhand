@@ -50,7 +50,12 @@ pub fn encode<T: Encode<()>>(msg: &T) -> Vec<u8> {
 
 /// 同 [`encode`]，多留 `spare` 字节的容量：加密时在后面追加标签和计数（[`crate::handshake::SEAL_OVERHEAD`]）不用重新分配
 pub fn encode_with_spare<T: Encode<()>>(msg: &T, spare: usize) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64 + spare);
+    encode_with_capacity(msg, 64, spare)
+}
+
+/// 同 [`encode_with_spare`]，可指定初始负载容量，避免大块消息多次扩容
+pub fn encode_with_capacity<T: Encode<()>>(msg: &T, capacity: usize, spare: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(PREFIX + capacity + spare);
     append_msg(&mut buf, msg);
     buf
 }

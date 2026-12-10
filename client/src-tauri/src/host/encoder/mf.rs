@@ -9,18 +9,19 @@
 //!   * **内存**：BGRA 直接转换进 MF 缓冲区（NV12），编码器自己再传到显卡上。
 
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{Codec, EncoderInfo};
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{CloseHandle, E_NOTIMPL, HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{GUID, IUnknown, Interface, PWSTR, Ref, implement};
 use yuvutils_rs::{YuvBiPlanarImageMut, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
 use super::{EncodedFrame, LtrControl, LtrReport, VideoEncoder, annexb_nal_types};
@@ -427,10 +428,54 @@ fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D
 /// 长期参考帧要几个槽位（见 `airhand_link::refs`）：一个是控制端确认收到了的，另一个轮流标最近的帧
 const LTR_SLOTS: u8 = 2;
 
+struct MftWakeState {
+    signal: HANDLE,
+    result: Mutex<Option<IMFAsyncResult>>,
+}
+
+unsafe impl Send for MftWakeState {}
+unsafe impl Sync for MftWakeState {}
+
+impl MftWakeState {
+    fn new() -> Result<Arc<Self>> {
+        let signal = unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW")?;
+        Ok(Arc::new(Self {
+            signal,
+            result: Mutex::new(None),
+        }))
+    }
+}
+
+impl Drop for MftWakeState {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.signal);
+        }
+    }
+}
+
+#[implement(IMFAsyncCallback)]
+struct MftWakeCallback(Arc<MftWakeState>);
+
+impl IMFAsyncCallback_Impl for MftWakeCallback_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+        *self.0.result.lock().unwrap() = result.cloned();
+        unsafe {
+            let _ = SetEvent(self.0.signal);
+        }
+        Ok(())
+    }
+}
+
 pub struct MfEncoder {
     activate: IMFActivate,
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
+    wake: Option<(Arc<MftWakeState>, IMFAsyncCallback, bool)>,
     codec_api: Option<ICodecAPI>,
     info: EncoderInfo,
     seq_header: Vec<u8>,
@@ -439,6 +484,8 @@ pub struct MfEncoder {
     provides_samples: bool,
     out_size: u32,
     kbps: u32,
+    /// `CODECAPI_AVEncCommonMaxBitRate`（kbps）：固定码率时等于 `kbps`，自适应时不超过画质设置的上限
+    peak_kbps: u32,
     fps: u8,
     epoch: Instant,
     /// GPU 零拷贝（编码器关掉之后才释放，见 Drop）
@@ -452,17 +499,19 @@ pub struct MfEncoder {
 
 impl MfEncoder {
     /// `gpu`：采集的画面在 GPU 上时，先试 GPU 零拷贝（同一块显卡上的编码器），不行再用内存里的画面
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         codec: Codec,
         w: u32,
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         ensure_init()?;
         if let Some(g) = gpu {
-            match Self::open_any(codec, w, h, fps, kbps, Some(g)) {
+            match Self::open_any(codec, w, h, fps, kbps, peak_kbps, Some(g)) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     tracing::warn!(
@@ -472,7 +521,7 @@ impl MfEncoder {
                 }
             }
         }
-        Self::open_any(codec, w, h, fps, kbps, None)
+        Self::open_any(codec, w, h, fps, kbps, peak_kbps, None)
     }
 
     fn open_any(
@@ -481,6 +530,7 @@ impl MfEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         let mut last_err = anyhow!("no hardware encoder available");
@@ -499,7 +549,20 @@ impl MfEncoder {
                 // 视频处理器不行，换哪个编码器都一样
                 Err(e) => return Err(e.context("the GPU can't scale and convert the frames")),
             };
-            match unsafe { Self::open(activate.clone(), &name, codec, w, h, fps, kbps, input, gpu) }
+            match unsafe {
+                Self::open(
+                    activate.clone(),
+                    &name,
+                    codec,
+                    w,
+                    h,
+                    fps,
+                    kbps,
+                    peak_kbps,
+                    input,
+                    gpu,
+                )
+            }
             {
                 Ok(e) => return Ok(e),
                 Err(e) => {
@@ -522,6 +585,7 @@ impl MfEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        peak_kbps: u32,
         gpu: Option<GpuInput>,
         first: Option<&GpuFrame>,
     ) -> Result<Self> {
@@ -561,9 +625,12 @@ impl MfEncoder {
                     );
                 }
                 set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bps));
+                // 峰值上限：固定码率时等于目标（界面的“码率上限”是硬约束），自适应时不超过用户设置的上限。
+                // MF 只提供平均 / 最大码率，没有 VBV 时间窗参数；最大码率是编码器自行判断的约束，
+                // 关键帧仍可能在一秒内超出，实测口径见 `pipeline` 的视频码率日志
                 set(
                     &CODECAPI_AVEncCommonMaxBitRate,
-                    VARIANT::from(bps.saturating_mul(3) / 2),
+                    VARIANT::from(peak_kbps.saturating_mul(1000)),
                 );
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
                 // 超长 GOP：画面静止时不编码，关键帧只在控制端请求或分辨率变化时产生
@@ -642,10 +709,18 @@ impl MfEncoder {
             } else {
                 None
             };
+            let wake = if events.is_some() {
+                let state = MftWakeState::new()?;
+                let cb: IMFAsyncCallback = MftWakeCallback(state.clone()).into();
+                Some((state, cb, false))
+            } else {
+                None
+            };
             let mut enc = Self {
                 activate,
                 transform,
                 events,
+                wake,
                 codec_api,
                 info: EncoderInfo {
                     codec,
@@ -662,6 +737,7 @@ impl MfEncoder {
                 provides_samples,
                 out_size: osi.cbSize.max(w * h * 3 / 2),
                 kbps,
+                peak_kbps,
                 fps,
                 epoch: Instant::now(),
                 gpu,
@@ -745,31 +821,54 @@ impl MfEncoder {
         }
     }
 
-    fn pump(&mut self, deadline: Instant) -> Result<()> {
-        let ev = self.events.as_ref().expect("async");
-        match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-            Ok(e) => {
-                let t = unsafe { e.GetType()? } as i32;
-                if t == METransformNeedInput.0 {
-                    self.need_input += 1;
-                } else if t == METransformHaveOutput.0 {
-                    self.have_output += 1;
-                } else if let Ok(status) = unsafe { e.GetStatus() }
-                    && status.is_err()
-                {
-                    bail!("the hardware encoder reported an error: {status:?}");
-                }
-                Ok(())
-            }
-            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                if Instant::now() > deadline {
-                    bail!("the hardware encoder didn't respond in time");
-                }
-                std::thread::sleep(Duration::from_micros(250));
-                Ok(())
-            }
-            Err(e) => Err(anyhow!("GetEvent: {e}")),
+    fn record_event(&mut self, e: IMFMediaEvent) -> Result<()> {
+        let t = unsafe { e.GetType()? } as i32;
+        if t == METransformNeedInput.0 {
+            self.need_input += 1;
+        } else if t == METransformHaveOutput.0 {
+            self.have_output += 1;
+        } else if let Ok(status) = unsafe { e.GetStatus() }
+            && status.is_err()
+        {
+            bail!("the hardware encoder reported an error: {status:?}");
         }
+        Ok(())
+    }
+
+    fn pump(&mut self, deadline: Instant) -> Result<()> {
+        let ev = self.events.as_ref().expect("async").clone();
+        let waiting = self.wake.as_ref().is_some_and(|(_, _, w)| *w);
+        if !waiting {
+            match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(e) => return self.record_event(e),
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {}
+                Err(e) => return Err(anyhow!("GetEvent: {e}")),
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("the hardware encoder didn't respond in time");
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, u32::MAX as u128) as u32;
+        let (state, cb, is_waiting) = self.wake.as_mut().expect("async wake");
+        if !*is_waiting {
+            unsafe { ev.BeginGetEvent(&*cb, None::<&IUnknown>) }.context("BeginGetEvent")?;
+            *is_waiting = true;
+        }
+        let waited = unsafe { WaitForSingleObject(state.signal, wait_ms) };
+        let res = state.result.lock().unwrap().take();
+        if let Some(res) = res {
+            *is_waiting = false;
+            let e = unsafe { ev.EndGetEvent(&res) }.context("EndGetEvent")?;
+            return self.record_event(e);
+        }
+        if waited != WAIT_OBJECT_0 && Instant::now() >= deadline {
+            bail!("the hardware encoder didn't respond in time");
+        }
+        Ok(())
     }
 
     /// 带上时间戳的输入样本
@@ -982,21 +1081,26 @@ impl VideoEncoder for MfEncoder {
         self.next_ltr = ctl;
     }
 
-    fn set_bitrate(&mut self, kbps: u32) {
-        if kbps == self.kbps {
+    fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32) {
+        if kbps == self.kbps && peak_kbps == self.peak_kbps {
             return;
         }
-        self.kbps = kbps;
         if let Some(api) = &self.codec_api {
-            let bps = kbps.saturating_mul(1000);
+            let mean = VARIANT::from(kbps.saturating_mul(1000));
+            let peak = VARIANT::from(peak_kbps.saturating_mul(1000));
             unsafe {
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    &VARIANT::from(bps.saturating_mul(3) / 2),
-                );
+                // Keep the intermediate pair valid for MFTs that validate each write.
+                if peak_kbps > self.peak_kbps {
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean);
+                } else {
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak);
+                }
             }
         }
+        self.kbps = kbps;
+        self.peak_kbps = peak_kbps;
     }
 
     fn encode(&mut self, bgra: &[u8], force_key: bool) -> Result<Option<EncodedFrame>> {
@@ -1066,6 +1170,7 @@ mod tests {
                         256,
                         256,
                         30,
+                        3000,
                         3000,
                         None,
                         None,
@@ -1295,7 +1400,7 @@ mod tests {
             for activate in enum_hardware(codec) {
                 let name = friendly_name(&activate);
                 let mut e = match unsafe {
-                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, None, None)
+                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, 2000, None, None)
                 } {
                     Ok(e) => e,
                     Err(err) => {
@@ -1408,7 +1513,7 @@ mod tests {
         for (codec, activate) in encoders {
             let name = format!("{} ({codec:?})", friendly_name(&activate));
             let Ok(mut e) = (unsafe {
-                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, None, None)
+                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, 3000, None, None)
             }) else {
                 continue;
             };
@@ -1472,7 +1577,7 @@ mod tests {
         for (name, src) in sources() {
             for codec in [Codec::H264, Codec::H265, Codec::AV1] {
                 let g = two_colors(&src, 1920, 1080, Rotation::None);
-                let mut e = match MfEncoder::open_any(codec, 1280, 720, 30, 4000, Some(&g)) {
+                let mut e = match MfEncoder::open_any(codec, 1280, 720, 30, 4000, 4000, Some(&g)) {
                     Ok(e) => e,
                     Err(e) => {
                         println!("{name} {codec:?}: {e:#}");

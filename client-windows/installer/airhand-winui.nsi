@@ -87,6 +87,7 @@ Var AirhandRemoveVdd
 Var AirhandVddCheckbox
 Var DeleteUserPrefsCheckbox
 Var DeleteUserPrefsState
+Var ConfigUpgradeBackup
 
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$(DirPageTop)"
 
@@ -141,15 +142,6 @@ LangString CreateDesktopText ${LANG_ENGLISH} "Create desktop shortcut"
 
 LangString LaunchAppText ${LANG_SIMPCHINESE} "打开 Airhand 控制台"
 LangString LaunchAppText ${LANG_ENGLISH} "Open Airhand Console"
-
-LangString DownloadingDotNet ${LANG_SIMPCHINESE} "检测到本机未安装 .NET 10 (x64) 运行时，正在下载官方安装包…"
-LangString DownloadingDotNet ${LANG_ENGLISH} ".NET 10 (x64) Runtime not detected; downloading official Microsoft installer..."
-
-LangString InstallingDotNet ${LANG_SIMPCHINESE} "正在静默安装 .NET 10 (x64) 运行时…"
-LangString InstallingDotNet ${LANG_ENGLISH} "Installing .NET 10 (x64) Runtime..."
-
-LangString DotNetFailed ${LANG_SIMPCHINESE} "未能自动下载或安装 .NET 10 (x64) 运行时（代码：$0）。请检查网络或手动安装 Microsoft .NET 10 Runtime (x64) 后重试。"
-LangString DotNetFailed ${LANG_ENGLISH} "Failed to download or install .NET 10 (x64) Runtime (code: $0). Please install Microsoft .NET 10 Runtime (x64) and retry."
 
 LangString DownloadingWebView2 ${LANG_SIMPCHINESE} "正在下载 Microsoft Edge WebView2 运行时引导程序…"
 LangString DownloadingWebView2 ${LANG_ENGLISH} "Downloading Microsoft Edge WebView2 Runtime bootstrapper..."
@@ -357,59 +349,7 @@ FunctionEnd
 Section "-Prerequisites"
   SetRegView 64
 
-  ; 1. Ensure .NET 10 (x64) Runtime is installed globally (needed by SYSTEM service & WinUI host)
-  StrCpy $0 0
-  IfFileExists "$PROGRAMFILES64\dotnet\shared\Microsoft.NETCore.App\10.*" 0 +2
-    StrCpy $0 1
-  ${If} $0 == 0
-    StrCpy $1 0
-    dotnet_reg_loop:
-      EnumRegValue $2 HKLM "SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.NETCore.App" $1
-      ${If} $2 != ""
-        StrCpy $3 $2 3
-        ${If} $3 == "10."
-          StrCpy $0 1
-          Goto dotnet_reg_done
-        ${EndIf}
-        IntOp $1 $1 + 1
-        Goto dotnet_reg_loop
-      ${EndIf}
-    dotnet_reg_done:
-  ${EndIf}
-
-  ${If} $0 == 0
-    DetailPrint "$(DownloadingDotNet)"
-    Delete "$TEMP\airhand-dotnet10-runtime-x64.exe"
-    NSISdl::download "https://aka.ms/dotnet/10.0/dotnet-runtime-win-x64.exe" "$TEMP\airhand-dotnet10-runtime-x64.exe"
-    Pop $0
-    ${If} $0 != "success"
-      Delete "$TEMP\airhand-dotnet10-runtime-x64.exe"
-      ${If} ${Silent}
-      ${OrIf} $PassiveMode == 1
-        SetErrorLevel 1603
-        Abort
-      ${EndIf}
-      MessageBox MB_ICONSTOP "$(DotNetFailed)"
-      Abort
-    ${EndIf}
-    DetailPrint "$(InstallingDotNet)"
-    ExecWait '"$TEMP\airhand-dotnet10-runtime-x64.exe" /install /quiet /norestart' $0
-    Delete "$TEMP\airhand-dotnet10-runtime-x64.exe"
-    ; 0 = success, 3010 = success (reboot optional), 1638 = newer patch already installed
-    ${If} $0 != 0
-    ${AndIf} $0 != 3010
-    ${AndIf} $0 != 1638
-      ${If} ${Silent}
-      ${OrIf} $PassiveMode == 1
-        SetErrorLevel $0
-        Abort
-      ${EndIf}
-      MessageBox MB_ICONSTOP "$(DotNetFailed)"
-      Abort
-    ${EndIf}
-  ${EndIf}
-
-  ; 2. Ensure WebView2 Runtime is installed (used for embedded Remote Terminal)
+  ; .NET is bundled by the Release self-contained publish. Only WebView2 remains external.
   ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${If} $4 == ""
     ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
@@ -474,10 +414,22 @@ Section "Install"
   ${EndIf}
 
   ; 2. Extract full WinUI 3 Release payload (never overwrites existing config.toml)
+  ; Keep an installer-level copy as a second guard. The packaging script excludes
+  ; config.toml, but restoring here also protects upgrades if a future payload
+  ; accidentally contains one.
+  StrCpy $ConfigUpgradeBackup "$TEMP\Airhand-config-upgrade.toml.bak"
+  Delete "$ConfigUpgradeBackup"
+  ${If} ${FileExists} "$INSTDIR\config.toml"
+    CopyFiles /SILENT "$INSTDIR\config.toml" "$ConfigUpgradeBackup"
+  ${EndIf}
   SetOutPath "$INSTDIR"
   ClearErrors
   File /r "${PAYLOAD_DIR}\*.*"
   ${If} ${Errors}
+    IfFileExists "$ConfigUpgradeBackup" 0 +3
+      Delete "$INSTDIR\config.toml"
+      CopyFiles /SILENT "$ConfigUpgradeBackup" "$INSTDIR\config.toml"
+      Delete "$ConfigUpgradeBackup"
     ${If} ${Silent}
     ${OrIf} $PassiveMode == 1
       SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
@@ -486,6 +438,10 @@ Section "Install"
     MessageBox MB_ICONSTOP "$(StillRunningAbort)"
     Abort
   ${EndIf}
+  IfFileExists "$ConfigUpgradeBackup" 0 +3
+    Delete "$INSTDIR\config.toml"
+    CopyFiles /SILENT "$ConfigUpgradeBackup" "$INSTDIR\config.toml"
+    Delete "$ConfigUpgradeBackup"
 
   ; 3. Generate Uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"

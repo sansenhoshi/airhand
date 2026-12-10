@@ -103,7 +103,7 @@ internal sealed partial class ClientShell
     private async Task ReopenControllerAsync()
     {
         try { await core!.RequestAsync(new { op = "openConsole" }); Changed?.Invoke(); await RefreshDevicesAsync(); }
-        catch (Exception error) { Error?.Invoke(error.Message); }
+        catch (Exception error) { Error?.Invoke(DesktopRetryPolicy.Describe(error.Message).Message); }
     }
     internal async Task LoadAsync(string path, bool isolated = false)
     {
@@ -113,11 +113,11 @@ internal sealed partial class ClientShell
         try
         {
             var created = await CoreClient.StartAsync(path, isolated, console is not null, Development, SourceChoice?.Mode);
-            created.Event += CoreEvent; created.Frame += Frame;
+            created.Event += CoreEvent; created.Frame += Frame; created.DirectFrameMeta += DirectFrameMeta;
             created.OrderedDisplayEvent = ApplyDisplayEventAsync;
             core = created; ConfigPath = Path.GetFullPath(path);
             if (!Isolated && !AutomationLease.Active)
-                snapshotCache = new DeviceSnapshotCache(ConfigPath, message => Error?.Invoke(message));
+                snapshotCache = new DeviceSnapshotCache(message => Error?.Invoke(message), Path.Combine(UserPreferences.DirectoryPath, "device-previews"));
             ServerStatus = new("connecting");
             created.StartPump();
             if (console is null) await created.RequestAsync(new { op = "closeConsole" });
@@ -194,7 +194,14 @@ internal sealed partial class ClientShell
             if (DeviceMetadata.ApplyStatus(status))
             {
                 string code = status.GetProperty("code").ToString();
-                if (DeviceMetadata.Status(code).State == "unpaired") ForgetDeviceSnapshot(code);
+                if (DeviceMetadata.Status(code).State == "unpaired")
+                {
+                    // One unpaired push only marks the device unavailable; disk image is deleted after a repeated confirmation.
+                    int confirmations = unpairedConfirmations.GetValueOrDefault(code) + 1;
+                    unpairedConfirmations[code] = confirmations;
+                    if (confirmations >= 2) ForgetDeviceSnapshot(code);
+                }
+                else unpairedConfirmations.Remove(code);
                 RequestConnectedSnapshots(); DeviceMetadataChanged?.Invoke();
             }
             return;
@@ -206,7 +213,9 @@ internal sealed partial class ClientShell
         {
             if (OutgoingControlBlocked) return;
             string code = value.GetProperty("code").ToString();
-            if (sessions.TryGetValue(code, out var waiting) && waiting.RetryScheduled && !waiting.Connecting && waiting.Window.SessionId == 0) _ = ConnectSessionAsync(waiting);
+            if (sessions.TryGetValue(code, out var waiting) && waiting.RetryScheduled && !waiting.Connecting && waiting.Window.SessionId == 0) _ = ConnectSessionAsync(waiting, autoRetry: true);
+            foreach (var target in sessions.Values.Where(s => s.Code == code && !s.Closed)) target.NeedsSnapshot = true;
+            RestoreDeviceSnapshot(code); RequestConnectedSnapshots();
             foreach (var terminal in terminals.Where(t => t.Code == code)) terminal.ServerConnected();
             return;
         }
@@ -273,6 +282,27 @@ internal sealed partial class ClientShell
         core?.Send(new { op = "ackWindow", window = route, stream, seq });
         if (!accepted && !fenced && session.Window.SessionId != 0 && session.Window.TryRequestVideoKeyframe(stream)) core?.Send(new { op = "command", command = new { cmd = "keyframe", sid = session.Window.SessionId, stream } });
     }
+    private void DirectFrameMeta(ulong route, ReadOnlyMemory<byte> memory)
+    {
+        if (!routes.TryGetValue(route, out var session) || session.Closed) return;
+        var data = memory.Span;
+        if (data.Length < 40) return;
+        uint seq = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        uint width = BinaryPrimitives.ReadUInt16LittleEndian(data[4..]);
+        uint height = BinaryPrimitives.ReadUInt16LittleEndian(data[6..]);
+        uint stream = data[8], codec = data[9];
+        byte flags = data[10];
+        bool key = (flags & 1) != 0, accepted = (flags & 2) != 0, fenced = (flags & 4) != 0;
+        int lastPacketBytes = (int)BinaryPrimitives.ReadUInt32LittleEndian(data[12..]);
+        ulong epoch = BinaryPrimitives.ReadUInt64LittleEndian(data[16..]);
+        long batchBytes = (long)BinaryPrimitives.ReadUInt64LittleEndian(data[24..]);
+        uint batchPackets = BinaryPrimitives.ReadUInt32LittleEndian(data[32..]);
+        uint batchKeys = BinaryPrimitives.ReadUInt32LittleEndian(data[36..]);
+        session.Window.NoteCursorTraceBatch(route, stream, batchPackets, batchKeys, fenced ? batchPackets : 0u);
+        session.Window.ReceiveDirectVideoMeta(stream, codec, width, height, key, accepted, epoch, route, lastPacketBytes, batchBytes, batchPackets);
+        session.Window.NoteVideoProgressBatch(route, stream, seq, batchPackets, accepted ? batchPackets : 0u, fenced ? batchPackets : 0u);
+        if (accepted) Volatile.Read(ref session.CursorProbe)?.Note(route, stream, key || batchKeys != 0, Environment.TickCount64);
+    }
     internal async Task ConnectAsync(string code, string? pairing, ConnectionQuality? quality = null, bool preserveCodec = false)
     {
         if (core is null) throw new InvalidOperationException("请先加载现有配置");
@@ -287,13 +317,35 @@ internal sealed partial class ClientShell
             return;
         }
         if (OutgoingBlockReason(code) is { } blocked) throw new InvalidOperationException(blocked);
-        var window = new VideoWindow(() => throw new NotSupportedException(), false, remote: true, captureInput: !Isolated, reportPreferenceError: message => Error?.Invoke(message));
+        var window = new VideoWindow(() => throw new NotSupportedException(), false, remote: true, captureInput: !Isolated, reportPreferenceError: message => Error?.Invoke(message))
+        {
+            CoreInputId = !Isolated ? core.RawId : 0
+        };
         window.SetIdentity(code, null); window.SetLocalCodecs(decoders);
-        var session = new Session(code, pairing, window) { Quality = CodecPolicy.ForConnection(quality, decoders, preserveCodec) }; sessions.Add(code, session);
+        ConnectionQuality? effectiveQuality = quality;
+        bool effectivePreserveCodec = preserveCodec;
+        if (effectiveQuality is null)
+        {
+            var savedQuality = console?.SavedDeviceQuality(code);
+            if (savedQuality is not null)
+            {
+                effectiveQuality = savedQuality;
+                effectivePreserveCodec = true;
+            }
+            else if (!Isolated)
+            {
+                effectiveQuality = UserPreferences.Current.DefaultQuality;
+            }
+        }
+        var session = new Session(code, pairing, window) { Quality = CodecPolicy.ForConnection(effectiveQuality, decoders, effectivePreserveCodec) }; sessions.Add(code, session);
         window.ControlSettingsChanged += () =>
         {
             if (!session.Closed && !Isolated && !AutomationLease.Active && !string.IsNullOrWhiteSpace(session.HostKey))
                 controlPreferences.Remember(WindowSizePreferences.KeyForDevice(session.HostKey), window.ControlSettings);
+        };
+        window.BindCorePresenter = (route, stream, presenterPtr, epoch) =>
+        {
+            if (!session.Closed && core is not null) core.BindPresenter(route, stream, presenterPtr, epoch);
         };
         window.RequestCore = (expectedRoute, payload) =>
         {
@@ -304,11 +356,6 @@ internal sealed partial class ClientShell
         {
             if (!session.Closed && window.SessionId != 0)
                 core?.Send(new { op = "command", command = new { cmd = "view", sid = window.SessionId, streams } });
-        };
-        window.RemoteInput += (route, json) =>
-        {
-            using var input = JsonDocument.Parse(json);
-            core?.Send(new { op = "input", window = route, @event = input.RootElement });
         };
         window.RemoteAction += action =>
         {
@@ -351,7 +398,7 @@ internal sealed partial class ClientShell
                 core?.Send(new { op = "command", command = new { cmd = "keyframe", sid = window.SessionId, stream = requestedStream } });
             if (action.StartsWith("display:", StringComparison.Ordinal) && byte.TryParse(action[8..], out byte display) && window.SessionId != 0)
             {
-                core?.Send(new { op = "input", window = session.Route, @event = new { type = "releaseAll" } });
+                core?.SendReleaseAll(session.Route);
                 core?.Send(new { op = "command", command = new { cmd = "display", sid = window.SessionId, index = display } });
             }
             if (action.StartsWith("configureDisplay:", StringComparison.Ordinal) && window.SessionId != 0)
@@ -362,7 +409,7 @@ internal sealed partial class ClientShell
                 int? width = cfg.TryGetProperty("width", out var wProp) && wProp.ValueKind == JsonValueKind.Number ? wProp.GetInt32() : null;
                 int? height = cfg.TryGetProperty("height", out var hProp) && hProp.ValueKind == JsonValueKind.Number ? hProp.GetInt32() : null;
                 int? scalePercent = cfg.TryGetProperty("scalePercent", out var sProp) && sProp.ValueKind == JsonValueKind.Number ? sProp.GetInt32() : null;
-                core?.Send(new { op = "input", window = session.Route, @event = new { type = "releaseAll" } });
+                core?.SendReleaseAll(session.Route);
                 core?.Send(new { op = "command", command = new { cmd = "configureDisplay", sid = window.SessionId, index = targetIndex, width, height, scalePercent } });
             }
             if (action.StartsWith("audio:", StringComparison.Ordinal) || action.StartsWith("volume:", StringComparison.Ordinal))
@@ -380,7 +427,7 @@ internal sealed partial class ClientShell
         window.Closed += (_, _) => CloseSession(session);
         window.Activate(); Changed?.Invoke();
         try { await window.Ready; session.Preparing = false; await ConnectSessionAsync(session); }
-        catch (Exception error) { if (!session.Closed) { window.SetSessionStatus(error.Message); Error?.Invoke(error.Message); } }
+        catch (Exception error) { if (!session.Closed) { window.SetSessionStatus(DesktopRetryPolicy.Describe(error.Message).Message); } }
         finally { session.Preparing = false; }
     }
     private void QueueQualitySave(Session session)
@@ -392,7 +439,11 @@ internal sealed partial class ClientShell
         async Task SaveAfterAsync(Task previous)
         {
             try { await previous; } catch { /* The previous error was already reported. */ }
-            try { await client.RequestAsync(new { op = "saveQuality", code, hostKey, quality = new { fps = q.Fps, bitrateKbps = q.BitrateKbps, maxShort = q.MaxShort, adaptive = q.Adaptive, codec = q.Codec } }); }
+            try
+            {
+                await client.RequestAsync(new { op = "saveQuality", code, hostKey, quality = new { fps = q.Fps, bitrateKbps = q.BitrateKbps, maxShort = q.MaxShort, adaptive = q.Adaptive, codec = q.Codec } });
+                await RefreshDevicesAsync();
+            }
             catch (Exception error) { Error?.Invoke("画质已发送，但保存失败：" + error.Message); throw; }
         }
     }
@@ -463,7 +514,7 @@ internal sealed partial class ClientShell
         foreach (var terminal in terminals.ToArray()) terminal.StopPendingByIncomingControl();
         if (changed) Changed?.Invoke();
     }
-    private async Task ConnectSessionAsync(Session session)
+    private async Task ConnectSessionAsync(Session session, bool autoRetry = false)
     {
         if (session.Closed || session.Preparing || session.Connecting || core is null) return;
         if (OutgoingBlockReason(session.Code) is { } blocked)
@@ -484,7 +535,7 @@ internal sealed partial class ClientShell
             session.Window.SetRequestedQuality(session.Quality);
             session.Window.ResetRemoteMetadata();
             session.Window.BeginStream(route);
-            await core.RequestAsync(new { op = "connect", window = route, code = session.Code, fresh = session.Fresh, options = new
+            await core.RequestAsync(new { op = "connect", window = route, code = session.Code, fresh = session.Fresh, autoRetry, options = new
             {
                 pairing = string.IsNullOrWhiteSpace(session.Pairing) ? null : session.Pairing,
                 settings = session.Quality.StreamSettings(session.CursorSource.Draw), audio = false,
@@ -495,7 +546,6 @@ internal sealed partial class ClientShell
         {
             if (!session.Closed && session.Route == route && session.ClosedRoute != route)
             {
-                Error?.Invoke(error.Message);
                 ScheduleRetry(session, error.Message);
             }
         }
@@ -523,7 +573,7 @@ internal sealed partial class ClientShell
                 while (!session.Closed && session.RetryScheduled && generation == session.RetryGeneration)
                 {
                     long remaining = deadline - Environment.TickCount64;
-                    if (remaining <= 0) { await ConnectSessionAsync(session); return; }
+                    if (remaining <= 0) { await ConnectSessionAsync(session, autoRetry: true); return; }
                     session.Window.SetRetryCountdown(problem.Message, (int)((remaining + 999) / 1000));
                     await Task.Delay((int)Math.Min(remaining, 1000), session.Stop.Token);
                 }
@@ -534,6 +584,7 @@ internal sealed partial class ClientShell
     private void CloseSession(Session session)
     {
         if (session.Closed) return;
+        session.Window.FlushQuality();
         session.Closed = true; session.Stop.Cancel(); sessions.Remove(session.Code); routes.TryRemove(session.Route, out _);
         core?.Send(new { op = "closeWindow", window = session.Route }); Changed?.Invoke();
     }
@@ -557,6 +608,7 @@ internal sealed partial class ClientShell
             await CloseTerminalAsync(terminal);
         if (sessions.TryGetValue(code, out var session) && !session.Closed)
         {
+            session.Window.FlushQuality();
             session.Window.CloseWithoutConfirmation();
             await session.Window.Released;
         }
@@ -574,7 +626,7 @@ internal sealed partial class ClientShell
         terminal.FullscreenRequested += () => console?.ToggleTerminalFullscreen();
         console?.ShowTerminal(terminal); Changed?.Invoke();
         try { await terminal.Ready; await terminal.ConnectAsync(); }
-        catch (Exception error) { Error?.Invoke(error.Message); }
+        catch (Exception error) { Error?.Invoke(DesktopRetryPolicy.Describe(error.Message).Message); }
         return terminal;
     }
     private void TerminalConnected() => _ = RefreshDevicesAsync();
@@ -596,8 +648,10 @@ internal sealed partial class ClientShell
         if (!Isolated) throw new InvalidOperationException("Terminal probe is isolated only");
         return CloseTerminalAsync(terminal);
     }
-    internal async Task<JsonElement> DevicesAsync() => core is null ? JsonSerializer.SerializeToElement(Array.Empty<object>()) : await core.RequestAsync(new { op = "devices" });
-    internal async Task RefreshDevicesAsync() { if (console is not null) await console.RefreshDevicesAsync(); }
+    internal async Task<JsonElement> DevicesAsync() => core is null
+        ? throw new InvalidOperationException("核心尚未就绪，无法读取设备列表")
+        : await core.RequestAsync(new { op = "devices" });
+    internal async Task RefreshDevicesAsync(string? forgottenCode = null) { if (console is not null) await console.RefreshDevicesAsync(forgottenCode); }
     internal async Task VerifyDeviceEditForTestAsync(string code, bool forget = false)
     {
         if (!Isolated) throw new InvalidOperationException("Device edit test is isolated only");
@@ -622,6 +676,7 @@ internal sealed partial class ClientShell
     {
         if (core is null) throw new InvalidOperationException("设备服务尚未就绪");
         await core.RequestAsync(new { op = "editDevice", code, hostKey, alias, forget });
+        if (forget) ForgetDeviceSnapshot(code);
         if (forget && !Isolated && !AutomationLease.Active)
         {
             string pinKey = UserPreferences.PinKey(ConfigPath, code, hostKey);
@@ -631,7 +686,7 @@ internal sealed partial class ClientShell
                 catch (Exception error) { Error?.Invoke("设备已移除，但置顶记录清理失败：" + error.Message); }
             }
         }
-        await RefreshDevicesAsync();
+        await RefreshDevicesAsync(forget ? code : null);
     }
     internal async Task<(string Code, string Pairing)> ReadPairingAsync(bool keepVisible)
     {

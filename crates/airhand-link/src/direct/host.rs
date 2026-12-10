@@ -567,31 +567,56 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream, trace: Trac
     let mut relay_echoes = 0u32;
     let mut direct_echoes = 0u32;
     let mut next_report = Instant::now() + Duration::from_secs(5);
-    // 往这条直连上写画面失败了（之前报告的都是别的直连的）
     let mut broken = s.paths.broken();
-    let mut tick = tokio::time::interval(PROBE_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut fast_probes = 0u8;
+    let mut next_probe = Instant::now();
+    let mut next_relay_probe = Instant::now();
     loop {
         let switch = tokio::select! {
-            _ = tick.tick() => {
-                // 两条路上各发一个探测，控制端从同一条路弹回来
+            _ = tokio::time::sleep_until(next_probe) => {
+                let now = Instant::now();
                 let probe = HostDatagram::Probe { t: now_us() };
-                s.datagrams.send_on(Via::Relay, &probe);
                 s.datagrams.send_on(Via::Direct, &probe);
-                if Instant::now() >= next_report {
+                sel.probed(Via::Direct);
+                let relay_interval = if sel.media() == Via::Direct {
+                    if sel.rtt(Via::Direct).is_some_and(|r| r < 10.0) {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_secs(2)
+                    }
+                } else {
+                    PROBE_EVERY
+                };
+                if now >= next_relay_probe || sel.media() != Via::Direct {
+                    s.datagrams.send_on(Via::Relay, &probe);
+                    sel.probed(Via::Relay);
+                    next_relay_probe = now + relay_interval;
+                }
+                if fast_probes < 3 && sel.media() != Via::Direct {
+                    fast_probes += 1;
+                    next_probe = now + Duration::from_millis(20);
+                } else {
+                    next_probe = now + PROBE_EVERY;
+                }
+                if now >= next_report {
                     trace.emit(|| Event::Probes { relay_echoes, direct_echoes, direct: sel.media() == Via::Direct });
                     relay_echoes = 0;
                     direct_echoes = 0;
-                    next_report = Instant::now() + Duration::from_secs(10);
+                    next_report = now + Duration::from_secs(10);
                 }
-                sel.decide(Instant::now())
+                sel.decide(now)
             }
             e = s.echoes.recv() => {
                 let Some((via, t)) = e else { break };
                 match via { Via::Relay => relay_echoes += 1, Via::Direct => direct_echoes += 1 }
                 let rtt = now_us().saturating_sub(t) as f64 / 1000.0;
-                sel.sample(via, rtt, Instant::now());
-                None
+                let now = Instant::now();
+                sel.sample(via, rtt, now);
+                if sel.media() != Via::Direct {
+                    sel.decide(now)
+                } else {
+                    None
+                }
             }
             r = broken.changed() => {
                 if r.is_err() {

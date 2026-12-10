@@ -48,6 +48,50 @@ pub(crate) fn observe_isolated_input(events:&[airhand_proto::session::InputEvent
     if let Some(mailbox)=INPUT_OBSERVER.get().and_then(Weak::upgrade){mailbox.event(0,json!({"type":"isolatedInput","events":events}));}true
 }
 
+pub type AvwPushFn = unsafe extern "C" fn(
+    handle: *mut std::ffi::c_void,
+    data: *const u8,
+    len: usize,
+    codec: u32,
+    width: u32,
+    height: u32,
+    key: bool,
+    timestamp: u64,
+    epoch: u64,
+) -> bool;
+
+struct DirectPresenter {
+    presenter: usize,
+    push_fn: Option<AvwPushFn>,
+    epoch: u64,
+    first_reported: bool,
+    last_width: u16,
+    last_height: u16,
+    last_meta_at: Instant,
+    last_keyframe_req: Option<Instant>,
+    batch_bytes: u64,
+    batch_packets: u32,
+    batch_keys: u32,
+}
+
+impl Default for DirectPresenter {
+    fn default() -> Self {
+        Self {
+            presenter: 0,
+            push_fn: None,
+            epoch: 0,
+            first_reported: false,
+            last_width: 0,
+            last_height: 0,
+            last_meta_at: Instant::now(),
+            last_keyframe_req: None,
+            batch_bytes: 0,
+            batch_packets: 0,
+            batch_keys: 0,
+        }
+    }
+}
+
 pub struct Message { pub window: u64, pub kind: u32, pub stream: u8, pub data: Vec<u8> }
 #[derive(Default)]
 struct Queue { events: VecDeque<Message>, frames: VecDeque<Message>, bytes: usize, waiting_keyframe: HashSet<(u64, u8)> }
@@ -82,6 +126,38 @@ impl Mailbox {
         }
         if key { q.waiting_keyframe.remove(&(window, stream)); }
         q.bytes += data.len(); q.frames.push_back(Message { window, kind: 2, stream, data }); self.wake.notify_one(); true
+    }
+    fn has_frames_for(&self, window: u64, stream: u8) -> bool {
+        let q = self.queue.lock().unwrap();
+        q.frames.iter().any(|m| m.window == window && m.kind == 2 && m.stream == stream)
+    }
+    fn frame_meta(&self, window: u64, stream: u8, meta: [u8; 40]) {
+        let mut q = self.queue.lock().unwrap();
+        let is_key = (meta[10] & 1) != 0;
+        let epoch = u64::from_le_bytes(meta[16..24].try_into().unwrap());
+        if !is_key {
+            if let Some(existing) = q.frames.iter_mut().rev().find(|m| m.window == window && m.kind == 3 && m.stream == stream && m.data.len() == 40) {
+                let existing_flags = existing.data[10];
+                let existing_epoch = u64::from_le_bytes(existing.data[16..24].try_into().unwrap());
+                if (existing_flags & 1) == 0 && existing_epoch == epoch && (existing_flags & 2) == (meta[10] & 2) {
+                    let prev_bytes = u64::from_le_bytes(existing.data[24..32].try_into().unwrap());
+                    let prev_packets = u32::from_le_bytes(existing.data[32..36].try_into().unwrap());
+                    let prev_keys = u32::from_le_bytes(existing.data[36..40].try_into().unwrap());
+                    let add_bytes = u64::from_le_bytes(meta[24..32].try_into().unwrap());
+                    let add_packets = u32::from_le_bytes(meta[32..36].try_into().unwrap());
+                    let add_keys = u32::from_le_bytes(meta[36..40].try_into().unwrap());
+                    existing.data[..24].copy_from_slice(&meta[..24]);
+                    existing.data[24..32].copy_from_slice(&prev_bytes.saturating_add(add_bytes).to_le_bytes());
+                    existing.data[32..36].copy_from_slice(&prev_packets.saturating_add(add_packets).to_le_bytes());
+                    existing.data[36..40].copy_from_slice(&prev_keys.saturating_add(add_keys).to_le_bytes());
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+        }
+        q.bytes += meta.len();
+        q.frames.push_back(Message { window, kind: 3, stream, data: meta.to_vec() });
+        self.wake.notify_one();
     }
     fn clear_window(&self, window: u64) {
         let mut q = self.queue.lock().unwrap();
@@ -132,7 +208,7 @@ impl airhand_link::files::Provider for ObservedOffer {
     }
 }
 struct Binding { live: Arc<AtomicBool>, sid: Arc<AtomicU32>, code: String, terminal:bool, cancel: Arc<tokio::sync::Notify>, audio:Option<Arc<audio::AudioPlayer>>,mic:Option<Arc<audio::Microphone>> }
-struct Ui { window: u64, mailbox: Arc<Mailbox>, live: Arc<AtomicBool>, sid: Arc<AtomicU32>, service: Weak<ControllerService>, ended:Arc<Mutex<Option<(airhand_link::Problem,bool)>>>,audio:Option<Arc<audio::AudioPlayer>>,mic:Option<Arc<audio::Microphone>> }
+struct Ui { window: u64, code: String, client: Weak<WindowsClient>, mailbox: Arc<Mailbox>, live: Arc<AtomicBool>, sid: Arc<AtomicU32>, service: Weak<ControllerService>, ended:Arc<Mutex<Option<(airhand_link::Problem,bool)>>>,audio:Option<Arc<audio::AudioPlayer>>,mic:Option<Arc<audio::Microphone>> }
 impl SessionUi for Ui {
     fn connected(&self, sid: u32) { self.sid.store(sid, Ordering::Release); }
     fn packet(&self, data: Vec<u8>) -> Result<(),UiClosed> {
@@ -143,6 +219,80 @@ impl SessionUi for Ui {
         }
         if let Some(header)=media::VideoHeader::decode_any(&data) {
             let (stream,seq,key)=(header.stream,header.seq,header.key);
+            if let Some(client)=self.client.upgrade() {
+                if let Some(slot_arc)=client.direct_presenter(self.window,stream) {
+                    let mut slot=slot_arc.lock().unwrap();
+                    if slot.presenter!=0 {
+                        if let Some(push_fn)=slot.push_fn {
+                            if !self.mailbox.has_frames_for(self.window,stream) {
+                                let payload=media::payload(&data).unwrap_or(&[]);
+                                let codec_code=header.codec.code();
+                                let accepted=header.codec.is_known()&&!payload.is_empty()&&unsafe {
+                                    push_fn(
+                                        slot.presenter as *mut std::ffi::c_void,
+                                        payload.as_ptr(),
+                                        payload.len(),
+                                        codec_code,
+                                        u32::from(header.width),
+                                        u32::from(header.height),
+                                        key,
+                                        header.capture_us,
+                                        slot.epoch,
+                                    )
+                                };
+                                let epoch=slot.epoch;
+                                slot.batch_bytes=slot.batch_bytes.saturating_add(data.len() as u64);
+                                slot.batch_packets=slot.batch_packets.saturating_add(1);
+                                if key { slot.batch_keys=slot.batch_keys.saturating_add(1); }
+                                let now=Instant::now();
+                                let geom_changed=accepted&&(!slot.first_reported||slot.last_width!=header.width||slot.last_height!=header.height);
+                                let should_emit=geom_changed||key||!accepted||now.duration_since(slot.last_meta_at)>=Duration::from_millis(100);
+                                let mut meta_to_send=None;
+                                if should_emit {
+                                    if accepted {
+                                        slot.first_reported=true;
+                                        slot.last_width=header.width;
+                                        slot.last_height=header.height;
+                                    }
+                                    slot.last_meta_at=now;
+                                    let mut meta=[0u8;40];
+                                    meta[0..4].copy_from_slice(&seq.to_le_bytes());
+                                    meta[4..6].copy_from_slice(&header.width.to_le_bytes());
+                                    meta[6..8].copy_from_slice(&header.height.to_le_bytes());
+                                    meta[8]=stream;
+                                    meta[9]=codec_code as u8;
+                                    meta[10]=u8::from(key)|(u8::from(accepted)<<1);
+                                    meta[12..16].copy_from_slice(&(payload.len().min(u32::MAX as usize) as u32).to_le_bytes());
+                                    meta[16..24].copy_from_slice(&epoch.to_le_bytes());
+                                    meta[24..32].copy_from_slice(&slot.batch_bytes.to_le_bytes());
+                                    meta[32..36].copy_from_slice(&slot.batch_packets.to_le_bytes());
+                                    meta[36..40].copy_from_slice(&slot.batch_keys.to_le_bytes());
+                                    slot.batch_bytes=0;
+                                    slot.batch_packets=0;
+                                    slot.batch_keys=0;
+                                    meta_to_send=Some(meta);
+                                }
+                                let request_kf=!accepted&&slot.last_keyframe_req.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(150));
+                                if request_kf { slot.last_keyframe_req=Some(now); }
+                                drop(slot);
+                                if let Some(s)=self.service.upgrade() {
+                                    let sid=self.sid.load(Ordering::Acquire);
+                                    if sid!=0 {
+                                        if accepted {
+                                            let _=s.ack(sid,stream,seq);
+                                        }
+                                        if request_kf { let _=s.command(Command::Keyframe { sid,stream }); }
+                                    }
+                                }
+                                if let Some(meta)=meta_to_send {
+                                    self.mailbox.frame_meta(self.window,stream,meta);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             if !self.mailbox.frame(self.window,stream,key,data) {
                 if let Some(s)=self.service.upgrade() {
                     let sid=self.sid.load(Ordering::Acquire); let _=s.ack(sid,stream,seq);
@@ -156,7 +306,19 @@ impl SessionUi for Ui {
     fn event(&self, event: SessionEvent) -> Result<(),UiClosed> {
         if !self.live.load(Ordering::Acquire) { return Err(UiClosed); }
         if let SessionEvent::Mic{state,..}=&event {if let Some(mic)=&self.mic{mic.remote_ready(*state==airhand_proto::session::MicState::Ready);}}
-        if let SessionEvent::Closed {reason,retry}=&event {*self.ended.lock().unwrap()=Some((reason.clone(),*retry));self.live.store(false,Ordering::Release);if let Some(player)=&self.audio{player.stop();}if let Some(mic)=&self.mic{mic.stop();}}
+        if let SessionEvent::Closed {reason,retry}=&event {
+            *self.ended.lock().unwrap()=Some((reason.clone(),*retry));
+            self.live.store(false,Ordering::Release);
+            if let Some(player)=&self.audio{player.stop();}
+            if let Some(mic)=&self.mic{mic.stop();}
+            if matches!(reason, airhand_link::Problem::Kicked | airhand_link::Problem::CodeChanged) {
+                if let Some(c) = self.client.upgrade() {
+                    let code = self.code.clone();
+                    let rt = c.rt.clone();
+                    rt.spawn_blocking(move || c.clear_device_resume(&code));
+                }
+            }
+        }
         self.mailbox.event(self.window, json!({"type":"session","event":event})); Ok(())
     }
 }
@@ -166,6 +328,7 @@ enum Host { Local(HostService), Service(winsvc::ipc::AgentLink) }
 pub struct WindowsClient {
     pub mailbox: Arc<Mailbox>, rt: Handle, hub: status::StatusHub,
     controller: Mutex<Option<Arc<ControllerService>>>, windows: Mutex<HashMap<u64,Binding>>,
+    direct_presenters: Mutex<HashMap<(u64,u8),Arc<Mutex<DirectPresenter>>>>,
     saves: Mutex<()>,
     cancelled: Mutex<HashSet<u64>>,
     host: Mutex<Option<Host>>, service_mode: bool, _instance: Instance,
@@ -211,7 +374,7 @@ impl WindowsClient {
             let events=mailbox.clone();
             Some(Host::Service(winsvc::ipc::AgentLink::start(hub.clone(),move||events.event(0,json!({"type":"hostStopped"})))))
         } else { Some(Host::Local(HostService::start(hub.clone(),HostCode::default()))) };
-        let client=Arc::new(Self { mailbox,rt,hub,controller:Mutex::new(None),windows:Mutex::new(HashMap::new()),saves:Mutex::new(()),cancelled:Mutex::new(HashSet::new()),host:Mutex::new(host),service_mode,_instance:instance,isolated });
+        let client=Arc::new(Self { mailbox,rt,hub,controller:Mutex::new(None),windows:Mutex::new(HashMap::new()),direct_presenters:Mutex::new(HashMap::new()),saves:Mutex::new(()),cancelled:Mutex::new(HashSet::new()),host:Mutex::new(host),service_mode,_instance:instance,isolated });
         let weak=Arc::downgrade(&client); let mut status=client.hub.subscribe();
         client.rt.spawn(async move {
             while status.changed().await.is_ok() {
@@ -261,8 +424,92 @@ impl WindowsClient {
             }
         }));
     }
+    fn direct_presenter(&self, window: u64, stream: u8) -> Option<Arc<Mutex<DirectPresenter>>> {
+        self.direct_presenters.lock().unwrap().get(&(window, stream)).cloned()
+    }
+    pub fn bind_presenter(&self, window: u64, stream: u8, presenter: usize, push_fn: Option<AvwPushFn>, epoch: u64) {
+        if window == 0 || stream > 7 { return; }
+        if presenter == 0 || push_fn.is_none() {
+            let existing = self.direct_presenters.lock().unwrap().remove(&(window, stream));
+            if let Some(slot_arc) = existing {
+                let mut slot = slot_arc.lock().unwrap();
+                slot.presenter = 0;
+                slot.push_fn = None;
+                slot.epoch = 0;
+            }
+            return;
+        }
+        let slot_arc = {
+            let mut map = self.direct_presenters.lock().unwrap();
+            map.entry((window, stream)).or_insert_with(|| Arc::new(Mutex::new(DirectPresenter::default()))).clone()
+        };
+        let mut slot = slot_arc.lock().unwrap();
+        if slot.presenter != presenter || slot.epoch != epoch {
+            slot.first_reported = false;
+            slot.last_width = 0;
+            slot.last_height = 0;
+            slot.batch_bytes = 0;
+            slot.batch_packets = 0;
+            slot.batch_keys = 0;
+            slot.last_keyframe_req = None;
+            slot.last_meta_at = Instant::now();
+        }
+        slot.presenter = presenter;
+        slot.push_fn = push_fn;
+        slot.epoch = epoch;
+    }
+    fn clear_direct_presenters(&self, window: u64) {
+        let removed: Vec<Arc<Mutex<DirectPresenter>>> = {
+            let mut map = self.direct_presenters.lock().unwrap();
+            let keys: Vec<(u64, u8)> = map.keys().copied().filter(|&(w, _)| w == window).collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for slot_arc in removed {
+            let mut slot = slot_arc.lock().unwrap();
+            slot.presenter = 0;
+            slot.push_fn = None;
+            slot.epoch = 0;
+        }
+    }
+    pub fn submit_binary_input(&self, window: u64, kind: u8, a: i32, b: i32, fx: f32, fy: f32, code: &[u8]) -> Result<()> {
+        use airhand_proto::session::{InputEvent, MouseButton, TouchPhase};
+        let sid = self.window_sid(window)?;
+        let event = match kind {
+            1 => {
+                ensure!(fx.is_finite() && fy.is_finite(), "non-finite mouse coordinates");
+                let stream = u8::try_from(a).map_err(|_| anyhow::anyhow!("invalid stream"))?;
+                InputEvent::MouseMove { x: fx, y: fy, stream }
+            }
+            2 => InputEvent::MouseDelta { dx: a, dy: b },
+            3 => {
+                let button = MouseButton::from_code(u32::try_from(a).map_err(|_| anyhow::anyhow!("invalid button"))?);
+                ensure!(button.is_known(), "unknown mouse button");
+                InputEvent::MouseButton { button, down: b != 0 }
+            }
+            4 => InputEvent::Wheel {
+                dx: a.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                dy: b.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            },
+            5 => {
+                ensure!(!code.is_empty() && code.len() <= 64, "invalid key code length");
+                let key_code = std::str::from_utf8(code)?.to_owned();
+                InputEvent::Key { code: key_code, down: b != 0 }
+            }
+            6 => InputEvent::ReleaseAll,
+            7 => {
+                ensure!(fx.is_finite() && fy.is_finite(), "non-finite touch coordinates");
+                let id = u8::try_from(a).map_err(|_| anyhow::anyhow!("invalid touch id"))?;
+                let phase = TouchPhase::from_code(u32::try_from(b).map_err(|_| anyhow::anyhow!("invalid touch phase"))?);
+                ensure!(phase.is_known(), "unknown touch phase");
+                InputEvent::Touch { id, phase, x: fx, y: fy }
+            }
+            _ => bail!("invalid binary input kind"),
+        };
+        self.service()?.command(Command::Input { sid, events: vec![event] }).map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
     fn service(&self) -> Result<Arc<ControllerService>> { self.controller.lock().unwrap().clone().ok_or_else(||anyhow::anyhow!("console is closed")) }
     pub fn close_window(&self, window:u64) {
+        self.clear_direct_presenters(window);
         self.mailbox.clear_window(window);
         let binding={let mut windows=self.windows.lock().unwrap();self.cancelled.lock().unwrap().insert(window);windows.remove(&window)};
         if let Some(b)=binding {
@@ -344,7 +591,7 @@ impl WindowsClient {
                     let host_present=c.host.lock().unwrap().is_some();
                     let s=c.hub.borrow();let reachable=host_present&&!s.service.is_some_and(|v|!v.connected);
                     let autostart=if c.service_mode{s.service.and_then(|v|v.connected.then_some(v.autostart))}else if !development_mode()&&!c.isolated&&host_present{Some(config::settings().autostart)}else{None};
-                    Ok(json!({"version":config::VERSION,"hostName":std::env::var("COMPUTERNAME").unwrap_or_default(),"forceRelay":config::force_relay(),"server":config::server_config(),
+                    Ok(json!({"version":config::VERSION,"updateRepo":crate::update::REPO,"hostName":std::env::var("COMPUTERNAME").unwrap_or_default(),"forceRelay":config::force_relay(),"server":config::server_config(),
                         "autostart":autostart,"lockOnEnd":if reachable{s.host.lock_on_end}else{None},"remoteTerminal":if reachable{s.host.remote_terminal}else{None}}))
                 }).await?
             }
@@ -423,7 +670,7 @@ impl WindowsClient {
             "capabilities"=>{
                 let decoders=tokio::task::spawn_blocking(crate::native::native_decoders).await?;Ok(json!({"decoders":decoders,"development":development_mode()}))
             }
-            "devices"=>Ok(serde_json::to_value(tokio::task::spawn_blocking(devices::load).await?)?),
+            "devices"=>Ok(serde_json::to_value(tokio::task::spawn_blocking(devices::try_load).await??)?),
             "watchDevices"=>{
                 ensure!(!self.isolated,"isolated validation cannot subscribe real device metadata");
                 let devices:Vec<airhand_link::controller::WatchedDevice>=serde_json::from_value(r["devices"].clone())?;
@@ -523,6 +770,14 @@ impl WindowsClient {
         }
     }
     fn window_sid(&self, window:u64)->Result<u32>{let windows=self.windows.lock().unwrap();let b=windows.get(&window).ok_or_else(||anyhow::anyhow!("window is closed"))?;let sid=b.sid.load(Ordering::Acquire);ensure!(sid!=0&&b.live.load(Ordering::Acquire),"session is not connected");Ok(sid)}
+    fn clear_device_resume(&self, code: &str) {
+        let _save = self.saves.lock().unwrap();
+        let mut list = devices::load();
+        let Some(device) = list.iter_mut().find(|d| d.code == code) else { return };
+        if device.resume.is_none() { return; }
+        device.resume = None;
+        let _ = self.save_devices(list);
+    }
     fn save_devices(&self, list:Vec<devices::Device>)->Result<()> {
         let expected=devices::normalize(list);let stored=devices::for_file(expected.clone())?;
         if self.service_mode {
@@ -544,7 +799,16 @@ impl WindowsClient {
         let service=self.service()?; let mut options:ConnectOptions=serde_json::from_value(r["options"].clone())?;
         options.force_relay=tokio::task::spawn_blocking(config::force_relay).await?;
         let saved=tokio::task::spawn_blocking(devices::load).await?;
-        if let Some(device)=saved.iter().find(|d|d.code==code) { if options.host_key.is_none(){options.host_key=device.host_key.clone();}if options.pairing.is_none()&&r["fresh"].as_bool()!=Some(true){options.resume=device.resume;} }
+        let auto_retry = r["autoRetry"].as_bool().unwrap_or(false);
+        let fresh = r["fresh"].as_bool() == Some(true);
+        let mut used_resume = false;
+        if let Some(device)=saved.iter().find(|d|d.code==code) {
+            if options.host_key.is_none(){options.host_key=device.host_key.clone();}
+            if options.pairing.is_none()&&!fresh&&device.resume.is_some(){
+                options.resume=device.resume;
+                used_resume=true;
+            }
+        }
         let quality=options.settings;
         let player=if self.isolated||options.terminal{None}else{let mailbox=self.mailbox.clone();Some(audio::AudioPlayer::new(options.audio,Arc::new(move|state|mailbox.event(window,state)))?)};
         let live=Arc::new(AtomicBool::new(true)); let sid=Arc::new(AtomicU32::new(0)); let cancel=Arc::new(tokio::sync::Notify::new());
@@ -556,11 +820,29 @@ impl WindowsClient {
         }
         let ended=Arc::new(Mutex::new(None));
         let cancel_reason=||{ended.lock().unwrap().as_ref().map(|(reason,retry)|format!("{} {reason:?}",if *retry {""}else{"nonRetryable"})).unwrap_or_else(||"connection cancelled by window close".into())};
-        let ui=Arc::new(Ui { window,mailbox:self.mailbox.clone(),live:live.clone(),sid,service:Arc::downgrade(&service),ended:ended.clone(),audio:player,mic:microphone });
+        let ui=Arc::new(Ui { window,code:code.clone(),client:Arc::downgrade(self),mailbox:self.mailbox.clone(),live:live.clone(),sid,service:Arc::downgrade(&service),ended:ended.clone(),audio:player,mic:microphone });
         let terminal=options.terminal;
-        let frontend=Frontend::Desktop { clipboard:Box::new(crate::clipboard::ClipSync::new()),sync:!self.isolated&&!terminal };
-        let result=tokio::select! { result=service.connect(&code,options,ui,frontend)=>result,
+        let retry_options=options.clone();
+        let make_frontend=||Frontend::Desktop { clipboard:Box::new(crate::clipboard::ClipSync::new()),sync:!self.isolated&&!terminal };
+        let result=tokio::select! { result=service.connect(&code,options,ui.clone(),make_frontend())=>result,
             _=cancel.notified()=>{bail!("connection cancelled by window close");} };
+        let result=match result {
+            Err(e) if used_resume && matches!(e, airhand_link::Problem::Kicked | airhand_link::Problem::CodeChanged) => {
+                let c=self.clone(); let device_code=code.clone();
+                let _=tokio::task::spawn_blocking(move||c.clear_device_resume(&device_code)).await;
+                if !auto_retry && matches!(e, airhand_link::Problem::Kicked) && live.load(Ordering::Acquire) {
+                    let mut fallback=retry_options;
+                    fallback.resume=None;
+                    tokio::select! {
+                        retry_res=service.connect(&code,fallback,ui,make_frontend())=>retry_res,
+                        _=cancel.notified()=>{bail!("connection cancelled by window close");}
+                    }
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        };
         match result {
             Ok(info)=>{
                 if !live.load(Ordering::Acquire) { service.disconnect(info.sid);self.close_window(window);bail!("{}",cancel_reason()); }
@@ -652,5 +934,38 @@ mod tests {
         assert!(mailbox.frame(1, 0, false, vec![43; 32]));
         mailbox.clear_window(1);
         assert!(mailbox.read(&mut out).is_none());
+    }
+
+    #[test]
+    fn frame_meta_coalesces_steady_state_deltas_and_preserves_keyframes() {
+        let mailbox = Mailbox::default();
+        let make_meta = |seq: u32, key: bool, bytes: u64, packets: u32| {
+            let mut m = [0u8; 40];
+            m[0..4].copy_from_slice(&seq.to_le_bytes());
+            m[4..6].copy_from_slice(&1920u16.to_le_bytes());
+            m[6..8].copy_from_slice(&1080u16.to_le_bytes());
+            m[10] = u8::from(key) | 2;
+            m[16..24].copy_from_slice(&7u64.to_le_bytes());
+            m[24..32].copy_from_slice(&bytes.to_le_bytes());
+            m[32..36].copy_from_slice(&packets.to_le_bytes());
+            m[36..40].copy_from_slice(&u32::from(key).to_le_bytes());
+            m
+        };
+        mailbox.frame_meta(1, 0, make_meta(10, false, 1000, 2));
+        mailbox.frame_meta(1, 0, make_meta(12, false, 1500, 3));
+        let mut out = [0u8; 64];
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 12);
+        assert_eq!(u64::from_le_bytes(out[24..32].try_into().unwrap()), 2500);
+        assert_eq!(u32::from_le_bytes(out[32..36].try_into().unwrap()), 5);
+        assert!(mailbox.read(&mut out).is_none());
+
+        // Keyframe meta is never overwritten by subsequent delta rollup:
+        mailbox.frame_meta(1, 0, make_meta(20, true, 50_000, 1));
+        mailbox.frame_meta(1, 0, make_meta(21, false, 2_000, 1));
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        assert_eq!(out[10] & 1, 1);
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        assert_eq!(out[10] & 1, 0);
     }
 }

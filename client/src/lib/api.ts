@@ -413,7 +413,13 @@ export type SessionEvent =
   | {
       type: "stats";
       fps: number;
+      /** 所有画面和声音的应用层接收总速率（kbps，含音频、不含底层传输开销） */
       kbps: number;
+      /** 只算视频包（多路相加，含画面包头）的应用层速率（kbps）；旧版核心没有这个字段 */
+      videoKbps?: number;
+      videoRxKbps?: number;
+      audioKbps?: number;
+      statsWindowMs?: number;
       rttMs: number | null;
       /** 往返时延前后两次相差多少（平滑过），还没量过两次时为 null */
       jitterMs: number | null;

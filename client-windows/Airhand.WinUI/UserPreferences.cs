@@ -53,23 +53,11 @@ internal sealed record UserPreferences
         }
         catch (Exception e) { LoadError = "偏好未载入，原文件已保留：" + e.Message; return new(); }
     }
-    internal static void EnsureRegularPath(string path)
-    {
-        for (string? p = Path.GetFullPath(path); p is not null; p = Path.GetDirectoryName(p))
-            if ((File.Exists(p) || Directory.Exists(p)) && File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("设置路径不能包含符号链接或重解析点");
-    }
+    internal static void EnsureRegularPath(string path) => LocalFileStore.EnsureRegularPath(path);
     internal static async Task WriteAtomicAsync<T>(string path, T value)
     {
         if (AutomationLease.Active) throw new InvalidOperationException("只读 UI 验证不保存偏好");
-        EnsureRegularPath(path); Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
-            { await JsonSerializer.SerializeAsync(stream, value, new JsonSerializerOptions { WriteIndented = true }); await stream.FlushAsync(); stream.Flush(true); }
-            File.Move(temp, path, true);
-        }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        await LocalFileStore.WriteAtomicAsync(path, value);
     }
     internal static async Task SaveAsync(Func<UserPreferences, UserPreferences> update)
     {

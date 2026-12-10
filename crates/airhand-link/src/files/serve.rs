@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use airhand_proto::SessionLane;
 use airhand_proto::files::{
-    CHUNK, FileEntry, FileError, FileKind, FileMsg, MAX_OFFER, MAX_SERVING, MAX_TREE, PAGE, reset,
+    CHUNK, ClipImage, FileEntry, FileError, FileKind, FileMsg, MAX_OFFER, MAX_SERVING, MAX_TREE, PAGE, reset,
     valid_path,
 };
 use airhand_proto::framing::PREFIX;
@@ -47,6 +47,7 @@ pub(super) struct Local {
 /// 本端的一个公告
 pub(super) struct Offer {
     clip: u32,
+    image: bool,
     provider: Arc<dyn Provider>,
     items: Vec<FileEntry>,
     /// 整个公告不超过中转的上限（第一次要经中转发时才算，见模块说明）
@@ -60,6 +61,7 @@ type Tree = (Vec<String>, bool, Arc<Vec<FileEntry>>);
 
 /// 正在给的一次取用
 struct Serving {
+    clip: u32,
     credit: watch::Sender<u64>,
     cancel: watch::Sender<bool>,
     task: AbortHandle,
@@ -76,7 +78,7 @@ pub(super) struct Request {
     pub until: u64,
 }
 
-pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
+pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, image: Option<ClipImage>) -> Option<u32> {
     let mut items = provider.items();
     items.truncate(MAX_OFFER);
     // 文件清单最多 1 MiB：太长的（成千上万个很长的名字）去掉后面的。
@@ -87,25 +89,33 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u
     if items.is_empty() {
         return None;
     }
-    let clip = {
-        let mut l = inner.local.lock().unwrap();
-        l.next_clip = l.next_clip.wrapping_add(1).max(1);
-        let clip = l.next_clip;
-        l.offers.push_back(Arc::new(Offer {
-            clip,
-            provider,
-            items: items.clone(),
-            relay_ok: OnceLock::new(),
-            trees: Mutex::default(),
-        }));
-        while l.offers.len() > KEEP_OFFERS {
-            l.offers.pop_front();
-        }
-        clip
-    };
-    debug!(clip, items = items.len(), "offering clipboard files");
+    let mut local = inner.local.lock().unwrap();
+    let clip = local.next_clip.wrapping_add(1).max(1);
     inner.pending.send_replace(Some(clip));
-    inner.send(FileMsg::Offer { clip, items });
+    let is_image = image.is_some();
+    if let Some(image) = image {
+        // A retried old screenshot must not overtake a more recent clipboard update.
+        if !inner.peer.send(FileMsg::ImageOffer { clip, image }) {
+            inner.pending.send_replace(None);
+            return None;
+        }
+    } else {
+        inner.send(FileMsg::Offer { clip, items: items.clone() });
+    }
+    local.withdraw_image();
+    local.next_clip = clip;
+    local.offers.push_back(Arc::new(Offer {
+        clip,
+        image: is_image,
+        provider,
+        items,
+        relay_ok: OnceLock::new(),
+        trees: Mutex::default(),
+    }));
+    while local.offers.len() > KEEP_OFFERS {
+        local.offers.pop_front();
+    }
+    debug!(clip, is_image, "offering clipboard item");
     Some(clip)
 }
 
@@ -117,7 +127,19 @@ fn encoded_len(items: &[FileEntry]) -> usize {
 }
 
 pub(super) fn withdraw(inner: &Arc<Inner>) {
+    inner.local.lock().unwrap().withdraw_image();
     inner.pending.send_replace(None);
+}
+
+impl Local {
+    fn withdraw_image(&mut self) {
+        let Some(offer) = self.offers.back().filter(|offer| offer.image) else { return };
+        let clip = offer.clip;
+        self.offers.pop_back();
+        for serving in self.serving.values().filter(|serving| serving.clip == clip) {
+            serving.cancel.send_replace(true);
+        }
+    }
 }
 
 /// 公告 `clip` 里的东西（最新的和之前的）；路径不合规矩、第一段不是公告里的一项的不行
@@ -307,12 +329,17 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
         let (cancel, cancel_rx) = watch::channel(false);
         // 拿着锁开任务、登记：任务结束时才删得掉自己（很快就结束的任务不会留下一个删不掉的登记）
         let mut l = inner.local.lock().unwrap();
+        if offer.image && !l.offers.iter().any(|current| current.clip == offer.clip) {
+            return Err(FileError::Expired);
+        }
+        let clip = req.clip;
         let task = inner
             .rt
             .spawn(serve_one(inner.clone(), offer, req, credit_rx, cancel_rx));
         l.serving.insert(
             fetch,
             Serving {
+                clip,
                 credit,
                 cancel,
                 task: task.abort_handle(),
@@ -455,7 +482,9 @@ async fn send_file(
         return Err(FileError::Changed.into());
     }
     // 直连通着就走直连；只能走中转时整个公告不能超过服务器的上限
-    let conn = match inner.paths.direct() {
+    let direct = inner.paths.direct();
+    let on_direct = direct.is_some();
+    let conn = match direct {
         Some(direct) => direct,
         None => {
             if let Some(limit) = inner.limit {
@@ -478,34 +507,75 @@ async fn send_file(
     write(s, Bytes::copy_from_slice(&req.fetch.to_le_bytes())).await?;
     let mut sealer = inner.keys.sealer(req.fetch);
     let mut pos = req.offset;
+    let total_rem = req.size.saturating_sub(req.offset);
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, FileError>>(4);
+    if total_rem > 0 {
+        tokio::task::spawn_blocking(move || {
+            let mut rem = total_rem;
+            while rem > 0 {
+                let want = rem.min(CHUNK as u64) as usize;
+                let mut frame = Vec::with_capacity(PREFIX + want + SEAL_OVERHEAD);
+                frame.extend_from_slice(&[0u8; PREFIX]);
+                match (&mut reader).take(want as u64).read_to_end(&mut frame) {
+                    Ok(got) if got == want => {
+                        rem -= want as u64;
+                        if chunk_tx.blocking_send(Ok(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = chunk_tx.blocking_send(Err(FileError::Changed));
+                        break;
+                    }
+                    Err(e) => {
+                        let err = match e.kind() {
+                            std::io::ErrorKind::UnexpectedEof => FileError::Changed,
+                            std::io::ErrorKind::PermissionDenied => FileError::Denied,
+                            _ => FileError::Io,
+                        };
+                        let _ = chunk_tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    let mut pending_frame: Option<(Vec<u8>, usize)> = None;
     while pos < req.size {
         // 取的一方给了额度才发（见 airhand_proto::files 的"额度"）
         let until = *credit
             .wait_for(|u| *u > pos)
             .await
             .map_err(|_| Stop::Broken)?;
-        let n = (until - pos).min(CHUNK as u64).min(req.size - pos) as usize;
-        let (r, frame) = tokio::task::spawn_blocking(move || {
-            let mut frame = Vec::with_capacity(PREFIX + n + SEAL_OVERHEAD);
-            frame.resize(PREFIX + n, 0);
-            let r = reader.read_exact(&mut frame[PREFIX..]);
-            (r.map(|()| reader), frame)
-        })
-        .await
-        .map_err(|_| Stop::Failed(FileError::Io))?;
-        reader = r.map_err(|e| {
-            Stop::Failed(match e.kind() {
-                // 比复制时短了
-                std::io::ErrorKind::UnexpectedEof => FileError::Changed,
-                std::io::ErrorKind::PermissionDenied => FileError::Denied,
-                _ => FileError::Io,
-            })
-        })?;
-        let mut frame = frame;
+        let budget = (until - pos).min(CHUNK as u64).min(req.size - pos) as usize;
+        let (raw, start) = match pending_frame.take() {
+            Some(p) => p,
+            None => {
+                let frame = chunk_rx
+                    .recv()
+                    .await
+                    .ok_or(Stop::Failed(FileError::Io))?
+                    .map_err(Stop::Failed)?;
+                (frame, PREFIX)
+            }
+        };
+        let avail = raw.len() - start;
+        let (mut out_frame, n) = if start == PREFIX && avail <= budget {
+            (raw, avail)
+        } else {
+            let take = avail.min(budget);
+            let mut part = Vec::with_capacity(PREFIX + take + SEAL_OVERHEAD);
+            part.extend_from_slice(&[0u8; PREFIX]);
+            part.extend_from_slice(&raw[start..start + take]);
+            if start + take < raw.len() {
+                pending_frame = Some((raw, start + take));
+            }
+            (part, take)
+        };
         sealer
-            .seal_frame(&mut frame)
+            .encode_file_frame(&mut out_frame, on_direct)
             .map_err(|_| Stop::Failed(FileError::Io))?;
-        write(s, Bytes::from(frame)).await?;
+        write(s, Bytes::from(out_frame)).await?;
         pos += n as u64;
     }
     s.finish().map_err(|_| Stop::Broken)?;

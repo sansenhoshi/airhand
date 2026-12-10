@@ -15,6 +15,8 @@
 //! 被控端丢掉晚到太久的（见 `airhand_proto::session` 的"过时的输入"）。
 use crate::Problem;
 use crate::clock::now_us;
+use crate::paths::DatagramSender;
+use crate::pointer::SendState;
 use crate::queue::{Item, Limit, Mail, Mailbox};
 use crate::transport::Frames;
 use airhand_proto::{
@@ -152,7 +154,13 @@ struct Shared {
 
 #[derive(Clone)]
 pub(super) struct Sender(Arc<Shared>);
-pub(super) struct Receiver(Arc<Shared>);
+pub(super) struct Receiver(Arc<Shared>, Option<PointerWriter>);
+
+struct PointerWriter {
+    datagrams: DatagramSender,
+    state: SendState,
+    display_fence: Option<Bytes>,
+}
 
 pub(super) fn channel() -> (Sender, Receiver) {
     let shared = Arc::new(Shared {
@@ -160,7 +168,7 @@ pub(super) fn channel() -> (Sender, Receiver) {
         failed: AtomicBool::new(false),
         pads: Mutex::default(),
     });
-    (Sender(shared.clone()), Receiver(shared))
+    (Sender(shared.clone()), Receiver(shared, None))
 }
 
 /// 编码（明文，带长度前缀）；写任务加密时在后面追加认证标签，这里先留好位置
@@ -411,6 +419,14 @@ impl Sender {
 }
 
 impl Receiver {
+    pub(super) fn enable_pointer_datagrams(&mut self, datagrams: DatagramSender) {
+        self.1 = Some(PointerWriter {
+            datagrams,
+            state: SendState::default(),
+            display_fence: None,
+        });
+    }
+
     /// 写任务要发的下一帧；队列失败了、会话结束了时为 `None`
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.0
@@ -434,7 +450,41 @@ impl Receiver {
 
 impl Frames for Receiver {
     async fn next(&mut self) -> Option<Bytes> {
-        self.recv().await
+        if let Some(writer) = &mut self.1
+            && let Some(fence) = writer.display_fence.take()
+        {
+            return Some(fence);
+        }
+        loop {
+            let bytes = self.recv().await?;
+            let Some(writer) = &mut self.1 else {
+                return Some(bytes);
+            };
+            match framing::decode_known(&bytes[framing::PREFIX..])
+                .expect("the controller queue only holds encoded messages")
+            {
+                ControllerMsg::Input { t, events } => {
+                    if let Some(datagram) = writer.state.movement(t, &events) {
+                        writer.datagrams.send(&datagram);
+                        continue;
+                    }
+                    let checkpoint = !matches!(events.first(), Some(InputEvent::ReleaseAll));
+                    let input = writer.state.fence(t, events, checkpoint);
+                    return Some(encode(&input).expect("pointer checkpoint fits the input budget"));
+                }
+                // The host pauses the old interval as soon as it processes the display change.
+                // The following fence opens the new interval, even if its datagrams arrive first.
+                ControllerMsg::SelectDisplay { .. }
+                | ControllerMsg::View { .. }
+                | ControllerMsg::ConfigureDisplay { .. } => {
+                    let fence = writer.state.fence(now_us(), Vec::new(), false);
+                    writer.display_fence =
+                        Some(encode(&fence).expect("display fence fits the input budget"));
+                }
+                _ => {}
+            }
+            return Some(bytes);
+        }
     }
 }
 
@@ -449,6 +499,47 @@ mod tests {
     use super::*;
     use airhand_proto::session::{MouseButton, QualitySettings};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn negotiated_pointer_uses_datagrams_and_unnegotiated_pointer_uses_control() {
+        use airhand_proto::session::ControllerDatagram;
+        let move_to = InputEvent::MouseMove {
+            x: 0.25,
+            y: 0.5,
+            stream: 1,
+        };
+        let click = InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+        };
+
+        let (tx, mut rx) = channel();
+        tx.send(input(vec![move_to.clone()])).unwrap();
+        assert_eq!(events(&decode(&rx.next().await.unwrap())), [move_to.clone()]);
+
+        let (client, server) = crate::tests::quic_pair().await;
+        let (sealer, mut opener) = crate::secure::test_lane(false);
+        rx.enable_pointer_datagrams(DatagramSender::new(
+            5,
+            crate::paths::Paths::new(client),
+            sealer,
+        ));
+        tx.send(input(vec![move_to])).unwrap();
+        tx.send(input(vec![click.clone()])).unwrap();
+        let ControllerMsg::PointerInput { epoch, position, events, .. } =
+            decode(&rx.next().await.unwrap())
+        else {
+            panic!("expected a reliable pointer checkpoint");
+        };
+        assert_eq!(events, [click]);
+        let packet = tokio::time::timeout(Duration::from_secs(2), server.read_datagram())
+            .await.unwrap().unwrap();
+        assert!(matches!(
+            crate::transport::open_datagram(&mut opener, &packet),
+            Some(ControllerDatagram::Pointer { epoch: previous, position: sent, .. })
+                if previous + 1 == epoch && Some(sent) == position
+        ));
+    }
 
     fn decode(b: &Bytes) -> ControllerMsg {
         framing::decode_known(&b[4..]).unwrap()

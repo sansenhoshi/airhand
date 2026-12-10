@@ -295,6 +295,7 @@ internal sealed partial class VideoWindow
         var measurement = new DisplaySwitchMeasurement(index);
         Volatile.Write(ref displaySwitchMeasurement, measurement);
         SessionInputGeneration.Invalidate(ref inputEpoch); ReleaseInput(); allowInput = false; videoReady = false; displayFrameFence = true;
+        SyncCorePresenters();
         measurement.Emit("input-released");
         statsTimer.Interval = TimeSpan.FromMilliseconds(16);
         int version = ++displayRequestVersion; RefreshDisplayChrome(); RefreshStreamOverlay();
@@ -339,6 +340,7 @@ internal sealed partial class VideoWindow
                 measurement.End("request-failed", error.HResult);
                 if (closed || version != displayRequestVersion) return;
                 AbortSurfaceCandidate(); statsTimer.Interval = TimeSpan.FromMilliseconds(250); displays.Cancel(); displayFrameFence = true;
+                SyncCorePresenters();
                 FailDisplaySwitch(index, "切换请求失败");
             }
             finally { if (ReferenceEquals(displayPreparationCancel, preparation)) displayPreparationCancel = null; preparation.Dispose(); }
@@ -384,7 +386,7 @@ internal sealed partial class VideoWindow
         // fresh keyframe AFTER the new container is attached.
         if (!displayPreparationTask.IsCompleted)
         {
-            displayFrameFence = true; allowInput = false; RefreshDisplayChrome(); return;
+            displayFrameFence = true; SyncCorePresenters(); allowInput = false; RefreshDisplayChrome(); return;
         }
         if (Volatile.Read(ref displaySwitchMeasurement) is { } timing && displays.Current == timing.Display && displays.Pending is null) timing.UiConfirmed();
         // A superseded remote confirmation is not permission to flush the old
@@ -398,15 +400,15 @@ internal sealed partial class VideoWindow
                 if (Volatile.Read(ref displaySwitchMeasurement) is { } activeSwitch) ActivatePreparedDisplay(activeSwitch);
                 else { BeginStream((ulong)Interlocked.Read(ref inputRoute)); RemoteAction?.Invoke("keyframe"); }
             }
-            catch (Exception error) { Volatile.Read(ref displaySwitchMeasurement)?.End("stream-reset-failed", error.HResult); displayFrameFence = true; SetSessionStatus("显示器画面恢复失败：" + error.Message); return; }
+            catch (Exception error) { Volatile.Read(ref displaySwitchMeasurement)?.End("stream-reset-failed", error.HResult); displayFrameFence = true; SyncCorePresenters(); SetSessionStatus("显示器画面恢复失败：" + error.Message); return; }
         }
-        displayFrameFence = displays.Pending.HasValue; allowInput = captureInput && SessionId != 0 && displays.Current.HasValue && !displayFrameFence;
+        displayFrameFence = displays.Pending.HasValue; SyncCorePresenters(); allowInput = captureInput && SessionId != 0 && displays.Current.HasValue && !displayFrameFence;
         UpdateCursorVisual();
         RefreshDisplayChrome();
     }
     internal void ResetRemoteMetadata()
     {
-        ReleaseInput(); remoteCursor.Reset(); inputLayer.ClearCursorShapes(); touchSupported = false; pointerInside = false;
+        ReleaseInput(); remoteCursor.Reset(); ResetPointerMode(); inputLayer.ClearCursorShapes(); touchSupported = false; pointerInside = false;
         peerFeedbackItems.Clear(); RenderPeerFeedback();
         ResetPrivacyMetadata();
         StopWarmVideo(restoreSingle: false);
@@ -417,7 +419,7 @@ internal sealed partial class VideoWindow
         displayPreparationCancel?.Cancel(); AbortSurfaceCandidate();
         Volatile.Write(ref displaySwitchMeasurement, null); statsTimer.Interval = TimeSpan.FromMilliseconds(250);
         ++displayRequestVersion; failedDisplay = null; displayFailureReason = null; lastVisibleDisplay = null;
-        displays.Reset(); preferredLocalDisplay.Clear(); displayFrameFence = false; telemetry.Reset(); peerCodecs.Clear(); reportedDeviceName = null;
+        displays.Reset(); preferredLocalDisplay.Clear(); displayFrameFence = false; SyncCorePresenters(); telemetry.Reset(); peerCodecs.Clear(); reportedDeviceName = null;
         linkText.Text = telemetry.Link; encoderTag.Text = ""; UpdateStatisticsDescription(); RefreshDisplayChrome();
     }
     internal void NoteDisplayMetadata(JsonElement value)

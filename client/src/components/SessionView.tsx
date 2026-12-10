@@ -403,7 +403,7 @@ export function SessionView({ s, sessionWindow, captionFrame }: { s: RemoteSessi
             {live ? (
               <>
                 <span>{Math.round(st.fps)} fps</span>
-                <span className="stat-bandwidth">{fmtKbps(st.kbps)}</span>
+                <span className="stat-bandwidth" title={`${t("session.statsTotalRate")}${st.videoKbps != null ? ` · ${t("session.statsVideoRate")} ${fmtKbps(st.videoKbps)}` : ""}`}>{fmtKbps(st.kbps)}</span>
                 <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
                 {st.width > 0 && (
                   <span className="muted stat-path" title={t("session.pathTitle")}>

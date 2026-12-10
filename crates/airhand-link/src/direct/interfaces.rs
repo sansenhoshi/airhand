@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::MAX_DIRECT_ADDRS;
 use if_addrs::Interface;
@@ -26,12 +27,28 @@ pub fn set_platform_interfaces(mut list: Vec<PlatformInterface>) {
     *PLATFORM_INTERFACES.lock().unwrap() = list;
 }
 
-/// 系统枚举可能阻塞。枚举失败（或 Android 11+ Netlink 受限）时自动合并平台同步的活动网卡快照。
-pub(super) async fn add(out: &mut Vec<SocketAddr>, local: SocketAddr, round: u32) {
-    let interfaces = tokio::task::spawn_blocking(if_addrs::get_if_addrs)
+const IF_CACHE_TTL: Duration = Duration::from_secs(4);
+static IF_CACHE: LazyLock<Mutex<Option<(Instant, Vec<Interface>)>>> =
+    LazyLock::new(Mutex::default);
+
+async fn cached_interfaces() -> std::io::Result<Vec<Interface>> {
+    let now = Instant::now();
+    if let Some((at, list)) = IF_CACHE.lock().unwrap().as_ref()
+        && now.saturating_duration_since(*at) < IF_CACHE_TTL
+    {
+        return Ok(list.clone());
+    }
+    let fresh = tokio::task::spawn_blocking(if_addrs::get_if_addrs)
         .await
         .map_err(std::io::Error::other)
-        .and_then(|r| r);
+        .and_then(|r| r)?;
+    *IF_CACHE.lock().unwrap() = Some((Instant::now(), fresh.clone()));
+    Ok(fresh)
+}
+
+/// 系统枚举可能阻塞。枚举失败（或 Android 11+ Netlink 受限）时自动合并平台同步的活动网卡快照。
+pub(super) async fn add(out: &mut Vec<SocketAddr>, local: SocketAddr, round: u32) {
+    let interfaces = cached_interfaces().await;
     let platform = PLATFORM_INTERFACES.lock().unwrap().clone();
     match interfaces {
         Ok(interfaces) => append_with_platform(out, local, round, &interfaces, &platform),

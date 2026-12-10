@@ -12,7 +12,7 @@
 //! 两端的控制通道一直没都到的会话由 [`Broker::janitor`] 清掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::files::{self, reset};
@@ -42,8 +42,8 @@ pub(super) struct Session {
     created: Instant,
     /// 每一端开过哪些通道（第 i 位是 i 号通道），`[被控端, 控制端]`
     opened: [u8; 2],
-    /// 每一端同时开着几条帧流（见模块说明），`[被控端, 控制端]`
-    frames: [u16; 2],
+    /// 每一端同时开着几条帧流（见模块说明），`[被控端, 控制端]`（原子计数，免除每帧加解全局 sessions 锁）
+    frames: [Arc<AtomicU16>; 2],
     /// 每一端同时开着几条文件流
     files: [u16; 2],
     /// 这个会话的文件流一共转发了多少字节（会话结束时记进日志）
@@ -69,7 +69,7 @@ impl Session {
             ctrl,
             created: Instant::now(),
             opened: [0; 2],
-            frames: [0; 2],
+            frames: [Arc::default(), Arc::default()],
             files: [0; 2],
             file_bytes: Arc::default(),
             ended: watch::Sender::new(false),
@@ -123,21 +123,88 @@ enum Stop {
     Other,
 }
 
+/// 连接级本地视频会话缓存项：视频帧流热路径无需每帧抢占全局 `Broker.sessions` 锁
+#[derive(Clone)]
+struct CachedVideo {
+    side: usize,
+    peer: quinn::Connection,
+    ended: watch::Receiver<bool>,
+    frames: Arc<AtomicU16>,
+}
+
+struct FrameGuard(Arc<AtomicU16>);
+
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_take_frame(counter: &Arc<AtomicU16>) -> Option<FrameGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < MAX_FRAME_STREAMS {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(FrameGuard(counter.clone())),
+            Err(actual) => cur = actual,
+        }
+    }
+    None
+}
+
 /// 把 `rx` 转进 `tx`，直到 `rx` 结束（之后结束 `tx`）、出错或者会话结束（之后两头都断开）。
-/// 一头 reset / 叫停了，另一头用同一个错误码；有 `budget` 时超过了就两头都用 [`reset::RELAY_LIMIT`]
+/// `initial_hdr`：若首包数据已就绪，将 9B 会话头与首批数据块合并为单次 `write_all_chunks` 提交
 async fn pipe(
     mut rx: RecvStream,
     mut tx: SendStream,
     mut ended: watch::Receiver<bool>,
     mut budget: Option<Budget>,
+    initial_hdr: Option<[u8; SessionHeader::LEN]>,
 ) {
     // 文件接收方可能在发送方等额度时取消，不能等下一次写入才叫停源流。
     let stopped = budget.is_some().then(|| tx.stopped());
     let copy = async {
-        let mut chunks = [const { Bytes::new() }; 16];
+        let mut chunks = [const { Bytes::new() }; 17];
+        if let Some(hdr) = initial_hdr {
+            use std::future::Future;
+            use std::pin::pin;
+            use std::task::{Context, Poll, Waker};
+
+            chunks[0] = Bytes::copy_from_slice(&hdr);
+            let first_poll = {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut fut = pin!(rx.read_chunks(&mut chunks[1..]));
+                fut.as_mut().poll(&mut cx)
+            };
+            match first_poll {
+                Poll::Ready(Ok(Some(n))) => {
+                    let batch = &mut chunks[..1 + n];
+                    match tx.write_all_chunks(batch).await {
+                        Ok(()) => {}
+                        Err(WriteError::Stopped(code)) => return Err(Stop::Stopped(code)),
+                        Err(_) => return Err(Stop::Other),
+                    }
+                }
+                Poll::Ready(Ok(None)) => {
+                    match tx.write_all_chunks(&mut chunks[..1]).await {
+                        Ok(()) => return Ok(()),
+                        Err(WriteError::Stopped(code)) => return Err(Stop::Stopped(code)),
+                        Err(_) => return Err(Stop::Other),
+                    }
+                }
+                Poll::Ready(Err(ReadError::Reset(code))) => return Err(Stop::Reset(code)),
+                Poll::Ready(Err(_)) => return Err(Stop::Other),
+                Poll::Pending => {
+                    match tx.write_all_chunks(&mut chunks[..1]).await {
+                        Ok(()) => {}
+                        Err(WriteError::Stopped(code)) => return Err(Stop::Stopped(code)),
+                        Err(_) => return Err(Stop::Other),
+                    }
+                }
+            }
+        }
         loop {
             // 只批量处理已经可读的块，不等凑满。两端 QUIC 每批各拿一次连接锁。
-            let n = match rx.read_chunks(&mut chunks).await {
+            let n = match rx.read_chunks(&mut chunks[..16]).await {
                 Ok(Some(n)) => n,
                 Ok(None) => return Ok(()),
                 Err(ReadError::Reset(code)) => return Err(Stop::Reset(code)),
@@ -285,13 +352,15 @@ impl Broker {
         role: Role,
     ) {
         let mut tasks = tokio::task::JoinSet::new();
+        let cache: Arc<std::sync::Mutex<HashMap<u64, CachedVideo>>> = Arc::default();
         loop {
             tokio::select! {
                 stream = conn.accept_uni() => {
                     let Ok(recv) = stream else { break };
                     let me = self.clone();
+                    let cache = cache.clone();
                     tasks.spawn(async move {
-                        if let Err(e) = me.forward(conn_id, role, recv).await {
+                        if let Err(e) = me.forward(conn_id, role, recv, cache).await {
                             debug!(conn_id, "session lane rejected: {e:#}");
                         }
                     });
@@ -307,18 +376,13 @@ impl Broker {
         self.sessions
             .lock()
             .get(&session_id)
-            .map_or(0, |s| s.frames[0])
+            .map_or(0, |s| s.frames[0].load(Ordering::Acquire))
     }
 
-    /// 一条帧流转发完了（或者没转成）：会话 `session_id` 第 `side` 端开着的帧流（`file`：文件流）少了一条
-    fn frame_done(&self, session_id: u64, side: usize, file: bool) {
+    /// 一条文件流转发完了（或者没转成）：会话 `session_id` 第 `side` 端开着的文件流少了一条
+    fn file_done(&self, session_id: u64, side: usize) {
         if let Some(s) = self.sessions.lock().get_mut(&session_id) {
-            let n = if file {
-                &mut s.files[side]
-            } else {
-                &mut s.frames[side]
-            };
-            *n = n.saturating_sub(1);
+            s.files[side] = s.files[side].saturating_sub(1);
         }
     }
 
@@ -338,6 +402,7 @@ impl Broker {
         conn_id: u64,
         role: Role,
         mut recv: RecvStream,
+        cache: Arc<std::sync::Mutex<HashMap<u64, CachedVideo>>>,
     ) -> Result<()> {
         let mut hdr = [0u8; SessionHeader::LEN];
         timeout(HANDSHAKE_TIMEOUT, recv.read_exact(&mut hdr))
@@ -350,47 +415,81 @@ impl Broker {
         let session_id = h.session_id;
         let lane = h.lane;
         let file = lane == SessionLane::File;
+        let is_video = matches!(lane, SessionLane::Video(_));
         // 文件流的上限（会话头之后的字节，见模块说明）：上限是 0 的服务器不转文件
         let file_budget = file.then(|| self.cfg.file_limit.map(files::wire_size));
         if file && self.cfg.file_limit == Some(0) {
             reject_with(recv, reset::RELAY_LIMIT);
             bail!("this server doesn't relay files");
         }
-        let found = {
-            let mut sessions = self.sessions.lock();
-            sessions.get_mut(&session_id).and_then(|s| {
-                let side = match role {
-                    Role::Host if s.host.0 == conn_id => 0,
-                    Role::Controller if s.ctrl.0 == conn_id => 1,
-                    _ => return None,
-                };
-                if file {
-                    // 文件流：另外数，上限小得多
-                    if s.files[side] >= MAX_FILE_STREAMS {
-                        return Some(Err("too many file streams are open"));
-                    }
-                    s.files[side] += 1;
-                } else if matches!(lane, SessionLane::Video(_)) {
-                    if s.frames[side] >= MAX_FRAME_STREAMS {
-                        return Some(Err("too many frame streams are open"));
-                    }
-                    s.frames[side] += 1;
+        let mut cached_hit = None;
+        if is_video {
+            let mut map = cache.lock().unwrap();
+            if let Some(entry) = map.get(&session_id) {
+                if matches!(entry.ended.has_changed(), Ok(false)) {
+                    cached_hit = Some(entry.clone());
                 } else {
-                    let bit = 1 << lane.number();
-                    if s.opened[side] & bit != 0 {
-                        return Some(Err("the lane was opened twice"));
-                    }
-                    s.opened[side] |= bit;
+                    map.remove(&session_id);
                 }
-                let peer = s.peer_of(conn_id).expect("one of the two ends").clone();
-                let budget = file_budget.map(|left| Budget {
-                    left,
-                    counted: [s.file_bytes.clone(), self.file_bytes.clone()],
-                });
-                Some(Ok((peer, s.ended.subscribe(), side, budget)))
-            })
-        };
-        let (peer, ended, side, budget) = match found {
+            }
+        }
+        let mut newly_cached = None;
+        let found: Option<std::result::Result<(_, _, usize, Option<Budget>, Option<FrameGuard>), &'static str>> =
+            if let Some(entry) = cached_hit {
+                match try_take_frame(&entry.frames) {
+                    Some(guard) => Some(Ok((entry.peer, entry.ended, entry.side, None, Some(guard)))),
+                    None => Some(Err("too many frame streams are open")),
+                }
+            } else {
+                let mut sessions = self.sessions.lock();
+                sessions.get_mut(&session_id).and_then(|s| {
+                    let side = match role {
+                        Role::Host if s.host.0 == conn_id => 0,
+                        Role::Controller if s.ctrl.0 == conn_id => 1,
+                        _ => return None,
+                    };
+                    let mut frame_guard = None;
+                    if file {
+                        // 文件流：另外数，上限小得多
+                        if s.files[side] >= MAX_FILE_STREAMS {
+                            return Some(Err("too many file streams are open"));
+                        }
+                        s.files[side] += 1;
+                    } else if is_video {
+                        let Some(guard) = try_take_frame(&s.frames[side]) else {
+                            return Some(Err("too many frame streams are open"));
+                        };
+                        frame_guard = Some(guard);
+                    } else {
+                        let bit = 1 << lane.number();
+                        if s.opened[side] & bit != 0 {
+                            return Some(Err("the lane was opened twice"));
+                        }
+                        s.opened[side] |= bit;
+                    }
+                    let peer = s.peer_of(conn_id).expect("one of the two ends").clone();
+                    let ended = s.ended.subscribe();
+                    if is_video {
+                        newly_cached = Some(CachedVideo {
+                            side,
+                            peer: peer.clone(),
+                            ended: ended.clone(),
+                            frames: s.frames[side].clone(),
+                        });
+                    }
+                    let budget = file_budget.map(|left| Budget {
+                        left,
+                        counted: [s.file_bytes.clone(), self.file_bytes.clone()],
+                    });
+                    Some(Ok((peer, ended, side, budget, frame_guard)))
+                })
+            };
+        if let Some(entry) = newly_cached {
+            let mut map = cache.lock().unwrap();
+            map.retain(|_, v| matches!(v.ended.has_changed(), Ok(false)));
+            map.insert(session_id, entry);
+        }
+        let (peer, ended, side, budget, _frame_guard) = match found {
             Some(Ok(found)) => found,
             Some(Err(why)) => {
                 reject(recv);
@@ -404,12 +503,14 @@ impl Broker {
         let open = async {
             let mut send = peer.open_uni().await?;
             send.set_priority(lane.priority())?;
-            send.write_all(&h.encode()).await?;
+            if !is_video {
+                send.write_all(&hdr).await?;
+            }
             anyhow::Ok(send)
         };
         let piped = match timeout(HANDSHAKE_TIMEOUT, open).await {
             Ok(Ok(send)) => {
-                pipe(recv, send, ended, budget).await;
+                pipe(recv, send, ended, budget, is_video.then_some(hdr)).await;
                 Ok(())
             }
             r => {
@@ -418,9 +519,9 @@ impl Broker {
             }
         };
         match lane {
-            SessionLane::Video(_) | SessionLane::File => self.frame_done(session_id, side, file),
+            SessionLane::File => self.file_done(session_id, side),
             SessionLane::Control => self.end_session(session_id),
-            SessionLane::Bulk => {}
+            SessionLane::Video(_) | SessionLane::Bulk => {}
         }
         piped
     }

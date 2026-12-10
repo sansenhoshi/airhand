@@ -50,8 +50,8 @@ const SLOTS: usize = RUMBLE + MAX_GAMEPADS as usize;
 /// 一条消息在队列里怎么放
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
-    /// 控制通道上的一个槽位：只留最新的一个
-    Latest(usize),
+    /// 只留最新值的槽位
+    Latest { lane: usize, slot: usize },
     /// 按顺序排队。`before`：这个槽位里的状态它也带着，槽位要等它发出去之后才轮到（见模块说明）
     Queued { lane: usize, before: Option<usize> },
 }
@@ -64,16 +64,20 @@ impl Place {
             SessionLane::Control | SessionLane::Video(_) | SessionLane::File => CONTROL,
         };
         let queued = |before| Place::Queued { lane, before };
+        let latest = |slot| Place::Latest {
+            lane: CONTROL,
+            slot,
+        };
         match msg {
-            HostMsg::Displays { .. } => Place::Latest(DISPLAYS),
+            HostMsg::Displays { .. } => latest(DISPLAYS),
             HostMsg::Hello(_) => queued(Some(DISPLAYS)),
-            HostMsg::Cursor { .. } => Place::Latest(CURSOR),
+            HostMsg::Cursor { .. } => latest(CURSOR),
+            HostMsg::CursorImage { .. } => Place::Latest { lane: BULK, slot: 0 },
             // 震动：游戏一秒钟可能改几十次，控制端只要照着最新的震
-            HostMsg::Rumble { pad, .. } if *pad < MAX_GAMEPADS => Place::Latest(RUMBLE + *pad as usize),
+            HostMsg::Rumble { pad, .. } if *pad < MAX_GAMEPADS => latest(RUMBLE + *pad as usize),
             HostMsg::Rumble { .. } => queued(None),
             HostMsg::Notice(_)
             | HostMsg::Encoder(_)
-            | HostMsg::CursorImage { .. }
             | HostMsg::Clipboard { .. }
             | HostMsg::ClipboardImage { .. }
             | HostMsg::Bye(_)
@@ -90,8 +94,7 @@ impl Place {
 
     fn lane(self) -> usize {
         match self {
-            Place::Latest(_) => CONTROL,
-            Place::Queued { lane, .. } => lane,
+            Place::Latest { lane, .. } | Place::Queued { lane, .. } => lane,
         }
     }
 }
@@ -162,7 +165,7 @@ pub struct LaneReceiver {
 /// 一个会话的消息队列：发送端，控制通道、大块通道各自的接收端
 pub fn channel() -> (Outbox, LaneReceiver, LaneReceiver) {
     let shared = Arc::new(Shared {
-        lanes: [Mailbox::new(SLOTS), Mailbox::new(0)],
+        lanes: [Mailbox::new(SLOTS), Mailbox::new(1)],
     });
     let receiver = |lane| LaneReceiver {
         shared: shared.clone(),
@@ -181,9 +184,15 @@ pub fn channel() -> (Outbox, LaneReceiver, LaneReceiver) {
 impl Outbox {
     /// 编码一条消息。同一条消息发给多个会话时只编码一次，每个会话 [`Outbox::send_encoded`]
     pub fn encode(msg: &HostMsg) -> Encoded {
+        let bytes = match msg {
+            HostMsg::ClipboardImage { png } => {
+                framing::encode_with_capacity(msg, png.len() + 32, SEAL_OVERHEAD)
+            }
+            _ => framing::encode_with_spare(msg, SEAL_OVERHEAD),
+        };
         Encoded {
             // 写任务加密时在后面追加标签和计数，这里先留好位置
-            bytes: Bytes::from(framing::encode_with_spare(msg, SEAL_OVERHEAD)),
+            bytes: Bytes::from(bytes),
             place: Place::of(msg),
         }
     }
@@ -205,7 +214,7 @@ impl Outbox {
                 return Err(SendError::Closed);
             }
             match msg.place {
-                Place::Latest(slot) => m.set(slot, msg.bytes),
+                Place::Latest { slot, .. } => m.set(slot, msg.bytes),
                 Place::Queued { before, .. } => {
                     if m.full(LIMITS[index], msg.bytes.len()) {
                         return Err(SendError::Full);
@@ -521,17 +530,17 @@ mod tests {
         }
         assert_eq!(queued, BULK_BYTES / Outbox::encode(&clipboard_image).bytes().len());
         assert_eq!(tx.send(&clipboard_image), Err(SendError::Full));
-        // 小的（光标图像）字节数还没到上限，照样放得进；控制消息在另一条通道
+        // 光标图像使用大块通道最新槽位（合并覆盖），不占大块排队字节上限；控制消息在另一条通道
         tx.send(&image(1)).unwrap();
         tx.send(&image(2)).unwrap();
         tx.send(&notice()).unwrap();
         assert_eq!(drain(&mut control).len(), 1);
-        assert_eq!(drain(&mut bulk).len(), queued + 2);
+        assert_eq!(drain(&mut bulk).len(), queued + 1);
         // 条数也有上限
         for _ in 0..BULK_MESSAGES {
-            let _ = tx.send(&image(1));
+            let _ = tx.send(&clipboard(16));
         }
-        assert_eq!(tx.send(&image(1)), Err(SendError::Full));
+        assert_eq!(tx.send(&clipboard(16)), Err(SendError::Full));
         drain(&mut bulk);
         let huge = Outbox::encode(&HostMsg::ClipboardImage {
             png: vec![0; airhand_proto::MAX_BULK_MSG],
@@ -555,12 +564,12 @@ mod tests {
         tx.send(&image(1)).unwrap();
         tx.send(&notice()).unwrap();
         assert_eq!(drain(&mut control).len(), 1);
+        assert!(matches!(decode(&bulk.try_recv().unwrap()), HostMsg::CursorImage { .. }));
         assert!(matches!(decode(&bulk.try_recv().unwrap()), HostMsg::Clipboard { .. }));
         let Some(bytes) = bulk.try_recv() else { panic!("maximum screenshot was dropped") };
         let HostMsg::ClipboardImage { png } = decode(&bytes) else { panic!("expected screenshot") };
         assert_eq!(png.len(), airhand_proto::session::MAX_CLIPBOARD_IMAGE);
         assert!(png.iter().all(|&byte| byte == 7));
-        assert!(matches!(decode(&bulk.try_recv().unwrap()), HostMsg::CursorImage { .. }));
         assert!(bulk.try_recv().is_none());
     }
 

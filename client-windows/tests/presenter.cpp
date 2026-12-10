@@ -15,11 +15,14 @@ int main() {
     if (!swap || FAILED(swap->QueryInterface(IID_PPV_ARGS(&chain)))) ++failures;
     if (chain) {
         DXGI_SWAP_CHAIN_DESC1 description{}; chain->GetDesc1(&description);
-        if (description.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || description.Scaling != DXGI_SCALING_STRETCH) ++failures;
+        if (description.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD || description.Scaling != DXGI_SCALING_STRETCH) ++failures;
         chain->Release();
     }
     if (swap) swap->Release();
     if (avw_resize(first, 0, 1, 1, 1) || avw_resize(first, 10, 10, NAN, 1) || avw_resize(first, 32769, 1, 1, 1)) ++failures;
+    if (avw_set_crop(first, -0.1f, 0.f, 1.f, 1.f) || avw_set_crop(first, 0.5f, 0.f, 0.52f, 1.f) || !avw_set_crop(first, 0.25f, 0.25f, 0.75f, 0.75f)) ++failures;
+    avw_set_visible(first, false);
+    avw_set_visible(first, true);
     if (avw_push(first, nullptr, 1, 0, 1, 1, true, 0)) ++failures;
     if(avw_begin_stream(first,7)!=7)++failures;
     const uint8_t stale=0;

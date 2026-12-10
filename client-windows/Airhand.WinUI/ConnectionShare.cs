@@ -6,6 +6,11 @@ internal readonly record struct ConnectionShare(string Code, string? Pairing)
     {
         if (text.Length > 8192) throw new FormatException("连接信息过长");
         string value = text.Trim().TrimStart('\uFEFF');
+        if (!value.StartsWith("airhand://", StringComparison.Ordinal))
+        {
+            var embedded = Regex.Match(value, @"airhand://connect(?:\?[^\s""'<>]+)?", RegexOptions.CultureInvariant);
+            if (embedded.Success) value = embedded.Value;
+        }
         string code; string? pairing = null;
         if (value.StartsWith("airhand://", StringComparison.Ordinal))
         {

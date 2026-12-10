@@ -28,14 +28,18 @@ internal sealed partial class VideoWindow : Window
     private readonly RemoteInputLayer inputLayer = new() { IsTabStop = true, Content = new Border { Background = new SolidColorBrush(Colors.Transparent) } };
     private readonly CancellationTokenSource inputStop = new();
     private InputHandle? inputHandle;
-    private Task? inputPump;
+    private GCHandle inputGcHandle;
+    private static readonly NativeInput.LocalEventCallback StaticLocalInputCallback = OnStaticNativeLocalInput;
+    private static readonly nint LocalInputCallbackPtr = Marshal.GetFunctionPointerForDelegate(StaticLocalInputCallback);
+    internal ulong CoreInputId;
     private sealed record SourceGeometry(uint Width, uint Height, ulong Epoch);
     private SourceGeometry source = new(0, 0, 1);
     private bool activeWindow, allowInput;
     private uint mouseButtons;
     private string? sessionStatus;
-    internal event Action<ulong, string>? RemoteInput;
     internal event Action<string>? RemoteAction;
+    internal Action<ulong, uint, nint, ulong>? BindCorePresenter;
+    private ulong lastBoundRoute;
     internal volatile uint SessionId;
     private int inputEpoch;
     private long inputRoute;
@@ -74,6 +78,7 @@ internal sealed partial class VideoWindow : Window
         if (remote) sessionStatus = "正在连接远程设备…";
         sourceLabel = remote ? "远程桌面" : authenticatedProbe ? "本机真实认证测试源 · 单会话视图 · 远端输入关闭" : "文件测试 · 无认证会话/远端输入";
         Title = remote ? "Airhand · 正在连接" : "Airhand · WinUI 3 M0/M1 实验";
+        Ui.ApplyWindowIcon(this);
         statsTimer = DispatcherQueue.CreateTimer();
         statsTimer.Interval = TimeSpan.FromMilliseconds(250);
         statsTimer.Tick += (_, _) =>
@@ -187,7 +192,7 @@ internal sealed partial class VideoWindow : Window
             if (remote && !xamlRootObserved && root.XamlRoot is not null)
             {
                 xamlRootObserved = true;
-                root.XamlRoot.Changed += (_, _) => { if (!closed) { ApplyVideoViewport(); UpdateNativeRelative(); UpdateCursorVisual(); } };
+                root.XamlRoot.Changed += (_, _) => { if (!closed) { ApplyVideoViewport(); UpdateNativeRelative(); UpdateCursorVisual(); UpdateNativeViewport(); } };
             }
             if (remote && !AutomationLease.Active && !Environment.GetCommandLineArgs().Contains("--ui-preview") && windowSizeMemory is null)
                 windowSizeMemory = new(this, windowSizeHostKey is null ? null : WindowSizePreferences.KeyForDevice(windowSizeHostKey), reportPreferenceError ?? (message => { if (!closed) ShowLocalNotice(message); }));
@@ -204,7 +209,7 @@ internal sealed partial class VideoWindow : Window
             RequestDisconnect();
         };
         Closed += OnClosed;
-        Activated += (_, args) => { activeWindow = args.WindowActivationState != WindowActivationState.Deactivated; if (!activeWindow) ReleaseInput(); else UpdateNativeRelative(); };
+        Activated += (_, args) => { activeWindow = args.WindowActivationState != WindowActivationState.Deactivated; SyncNativeWindowState(); if (!activeWindow) ReleaseInput(); else UpdateNativeRelative(); UpdateNativeViewport(); };
         _ = InitializeAsync();
     }
 
@@ -235,7 +240,12 @@ internal sealed partial class VideoWindow : Window
             presenter = created; created = null;
             if (presenter is { } initialized && NativePresenter.avw_stats(initialized, out var initial)) boundDeviceGeneration = initial.DeviceGeneration;
             inputHandle = createdInput; createdInput = null;
-            if (inputHandle is not null) inputPump = Task.Run(PumpInput);
+            if (inputHandle is not null)
+            {
+                inputGcHandle = GCHandle.Alloc(this);
+                SyncNativeWindowState();
+                SyncInputCoreBinding(SessionId != 0);
+            }
             SubmitGeometry();
             status.Text = $"MF＋D3D11 → SwapChainPanel · {sourceLabel}";
             ready.TrySetResult();
@@ -307,6 +317,7 @@ internal sealed partial class VideoWindow : Window
             return;
         }
         disconnectPromptPending = true;
+        HideNativeViewport();
         ReleaseInput();
         // Let a native close event or the invoking menu finish before presenting a dialog.
         if (!DispatcherQueue.TryEnqueue(() => _ = ConfirmDisconnectAsync())) disconnectPromptPending = false;
@@ -354,6 +365,10 @@ internal sealed partial class VideoWindow : Window
         Task sizeSaved = windowSizeMemory?.StopAndSaveAsync() ?? Task.CompletedTask;
         Volatile.Read(ref displaySwitchMeasurement)?.End("window-closed");
         closed = true; ++generation;
+        SyncCorePresenters();
+        HideNativeViewport();
+        if (inputHandle is { IsClosed: false, IsInvalid: false } viewportInput)
+            NativeInput.awi_viewport(viewportInput, null, 0);
         inputLayer.DisposeCursors();
         displayCommands.Reset();
         DetachSessionCaptionInput();
@@ -368,9 +383,11 @@ internal sealed partial class VideoWindow : Window
         {
             var owned = OwnedVideoSurfaces();
             var keys = inputHandle;
-            if (inputPump is not null) await inputPump;
+            if (keys is { IsClosed: false, IsInvalid: false })
+                NativeInput.awi_bind_core(keys, 0, 0, 0, 0, 0);
             inputHandle = null;
             if (keys is not null) await Task.Run(keys.Dispose);
+            if (inputGcHandle.IsAllocated) inputGcHandle.Free();
             if (surfacePreparations.Count != 0) await Task.WhenAll(surfacePreparations.ToArray());
             foreach (var surface in owned) RetireSurface(surface, null);
             await surfaceRetirement;
@@ -398,6 +415,7 @@ internal sealed partial class VideoWindow : Window
             if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter && presenter.State != Microsoft.UI.Windowing.OverlappedPresenterState.Restored) presenter.Restore(false);
         }
         LayoutSessionChrome();
+        UpdateNativeViewport();
     }
     internal bool SetDeviceDisplayName(string name, string? reportedName = null)
     {
@@ -417,7 +435,9 @@ internal sealed partial class VideoWindow : Window
         allowInput = false; Interlocked.Increment(ref inputEpoch);
         StopCursorPolicyTrace();
         ReleaseInput(true); Interlocked.Exchange(ref inputRoute, (long)route);
-        Interlocked.Increment(ref inputEpoch); SessionId = sid; allowInput = captureInput && displays.Current.HasValue;
+        Interlocked.Increment(ref inputEpoch); SessionId = sid;
+        SyncInputCoreBinding(true);
+        allowInput = captureInput && displays.Current.HasValue;
         StartVideoProgress(route);
         connectedAt = VideoMilliseconds; firstVisibleMs = null; lastVisibleDisplay = null;
         sessionStatus = null; SetDeviceDisplayName(name, reportedName); sessionOverlay.Visibility = Visibility.Collapsed;
@@ -425,7 +445,7 @@ internal sealed partial class VideoWindow : Window
         micToggle.IsEnabled = captureInput && micKnown;
         FlushQuality();
     }
-    internal void SetSessionStatus(string text) { if (closed) return; allowInput = false; micToggle.IsEnabled = false; ReleaseInput(); sessionStatus = text; status.Text = text; if (remote) { streamOverlay.Visibility = Visibility.Collapsed; RefreshDisplayChrome(); overlayText.Text = text; sessionOverlay.Visibility = Visibility.Visible; } }
+    internal void SetSessionStatus(string text) { if (closed) return; allowInput = false; micToggle.IsEnabled = false; HideNativeViewport(); ReleaseInput(); sessionStatus = text; status.Text = text; if (remote) { streamOverlay.Visibility = Visibility.Collapsed; RefreshDisplayChrome(); overlayText.Text = text; sessionOverlay.Visibility = Visibility.Visible; } }
     internal void BeginStream(ulong epoch)
     {
         if (closed || presenter is not { } owned) return;
@@ -440,6 +460,47 @@ internal sealed partial class VideoWindow : Window
         videoSurfaces.Target.Epoch = generation;
         videoSurfaces.Target.Geometry = new SourceGeometry(0, 0, generation);
         Volatile.Write(ref source, new SourceGeometry(0, 0, generation));
+        SyncCorePresenters();
+    }
+    private void SyncCorePresenters()
+    {
+        var bind = BindCorePresenter;
+        if (bind is null) return;
+        ulong route = (ulong)Interlocked.Read(ref encodedRoute);
+        if (route == 0 || closed)
+        {
+            if (lastBoundRoute != 0)
+            {
+                bind(lastBoundRoute, 0, 0, 0);
+                bind(lastBoundRoute, 1, 0, 0);
+                lastBoundRoute = 0;
+            }
+            return;
+        }
+        if (lastBoundRoute != 0 && lastBoundRoute != route)
+        {
+            bind(lastBoundRoute, 0, 0, 0);
+            bind(lastBoundRoute, 1, 0, 0);
+        }
+        lastBoundRoute = route;
+        if (!warmStreamsEnabled)
+        {
+            var surface0 = videoSurfaces.Target;
+            nint ptr0 = !displayFrameFence && surface0.Presenter is { IsClosed: false, IsInvalid: false } h0
+                ? h0.DangerousGetHandle() : 0;
+            bind(route, 0, ptr0, ptr0 != 0 ? Volatile.Read(ref streamEpoch) : 0);
+            bind(route, 1, 0, 0);
+            return;
+        }
+        for (uint s = 0; s <= 1; ++s)
+        {
+            bool allowed = (s == 0 || warmMapConfirmed && !warmMappingPending) && !displayFrameFence;
+            nint ptr = allowed && warmSurfaces.TryGetValue(s, out var surface) &&
+                surface.Presenter is { IsClosed: false, IsInvalid: false } h
+                ? h.DangerousGetHandle() : 0;
+            ulong epoch = ptr != 0 && warmSurfaces.TryGetValue(s, out var active) ? active.Epoch : 0;
+            bind(route, s, ptr, epoch);
+        }
     }
     private void ReleaseInput(bool reset = false)
     {
@@ -449,8 +510,11 @@ internal sealed partial class VideoWindow : Window
             inputPolicy.OnInputReleased(WantsRelative, reset);
             CancelContacts();
             mouseButtons = 0;
+            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
             if (inputHandle is not null) NativeInput.awi_relative(inputHandle, false, 0, 0, 0, 0);
             if (inputHandle is not null) NativeInput.awi_owner(inputHandle, false, false, reset);
+            if (nativeViewportVisible && inputHandle is { IsClosed: false, IsInvalid: false } keys)
+                NativeInput.awi_viewport_release(keys);
             inputLayer.ReleasePointerCaptures();
             UpdateCursorVisual();
         } finally { releasingInput = false; }
@@ -459,6 +523,7 @@ internal sealed partial class VideoWindow : Window
     {
         if (closed || localNotice is null) return;
         ((TextBlock)localNotice.Child).Text = text; localNotice.Visibility = Visibility.Visible; int expected = ++noticeEpoch;
+        if (!RelativeLocked) HideNativeViewport();
         _ = HideAsync();
         async Task HideAsync()
         {
@@ -478,12 +543,14 @@ internal sealed partial class VideoWindow : Window
         }
         if (WantsRelative)
         {
-            if (hover || !foreground || inputPolicy.RelativeClickRequired && !reset) return;
-            if (reset && contacts.Count == 0) inputPolicy.OnKeyboardEnterAcquire();
+            if (!foreground || (hover && mouseMode != "auto") ||
+                (!hover && inputPolicy.RelativeClickRequired && !reset)) return;
+            if (hover || reset) inputPolicy.OnKeyboardEnterAcquire();
         }
         bool useHover = !WantsRelative && (hover || !foreground);
         if (foreground && inputLayer.FocusState == FocusState.Unfocused) inputLayer.Focus(FocusState.Pointer);
         var shortcut = UserPreferences.Current;
+        SyncNativeWindowState(foreground);
         NativeInput.awi_release_key(inputHandle, shortcut.ReleaseVirtualKey);
         NativeInput.awi_owner(inputHandle, true, useHover, reset);
         UpdateNativeRelative();
@@ -500,13 +567,81 @@ internal sealed partial class VideoWindow : Window
         if (closed || !remote || inputHandle is null || !pointerInside) return;
         bool mapped = Volatile.Read(ref source).Epoch == streamEpoch &&
             PointerTransform().TryMap(cursorX, cursorY, false, out _, out _);
-        if (!inputPolicy.CanHoverAcquire(WantsRelative, allowInput, StreamOperable, LocalInputBlocked, mapped, contacts.Count)) return;
+        if (!inputPolicy.CanHoverAcquire(RelativeLocked, allowInput, StreamOperable, LocalInputBlocked, mapped, contacts.Count)) return;
         if (!IsNativeInputActive) AcquireInput(false, hover: true);
     }
-    private void SendPointer(object value)
+    private void SyncNativeWindowState(bool? knownForeground = null)
+    {
+        if (closed || inputHandle is not { IsClosed: false, IsInvalid: false } keys) return;
+        NativeInput.awi_window_state(keys, knownForeground ?? IsWindowForeground, pointerInside);
+    }
+    private void SyncInputCoreBinding(bool active)
+    {
+        if (inputHandle is not { IsClosed: false, IsInvalid: false } keys) return;
+        ulong coreId = !closed && !AutomationLease.Active ? CoreInputId : 0;
+        ulong route = active && coreId != 0 ? (ulong)Interlocked.Read(ref inputRoute) : 0;
+        nint inputFn = coreId != 0 ? CoreNative.InputFunctionPointer : 0;
+        nint localFn = inputGcHandle.IsAllocated ? LocalInputCallbackPtr : 0;
+        nint localCtx = inputGcHandle.IsAllocated ? GCHandle.ToIntPtr(inputGcHandle) : 0;
+        NativeInput.awi_bind_core(keys, coreId, route, inputFn, localFn, localCtx);
+    }
+    private static void OnStaticNativeLocalInput(nint context, uint eventCode)
+    {
+        if (context == 0) return;
+        if (GCHandle.FromIntPtr(context).Target is VideoWindow window)
+            window.OnNativeLocalInput(eventCode);
+    }
+    private void OnNativeLocalInput(uint eventCode)
+    {
+        if (closed) return;
+        int epochSnapshot = Volatile.Read(ref inputEpoch);
+        if (eventCode == 2)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (closed) return;
+                ReleaseInput(true);
+                mouseMode = "desktop";
+                ResetPointerMode();
+                ShowLocalNotice("相对鼠标捕获失败，已回到桌面模式。");
+            });
+        }
+        else if (eventCode == 1)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (closed || epochSnapshot != Volatile.Read(ref inputEpoch)) return;
+                bool wasRelative = WantsRelative;
+                inputPolicy.OnLocalEscapeRelease(wasRelative);
+                ReleaseInput(false);
+                if (IsWindowForeground) controlCenterTrigger?.Focus(FocusState.Keyboard);
+                ShowLocalNotice(wasRelative ? "已释放鼠标，可移出窗口操作主控端；点击画面重新锁定。" : "键鼠已返回本机；移出再滑入画面或点击画面可重新接管。");
+            });
+        }
+        else if (eventCode == 3)
+        {
+            DispatcherQueue.TryEnqueue(() => { if (!closed) UpdateCursorVisual(); });
+        }
+    }
+    private void SendMouseMove(double x, double y, uint stream)
+    {
+        if (!inputPolicy.CanSendAbsolute(WantsRelative) || LocalInputBlocked || inputHandle is null || !allowInput || !StreamOperable) return;
+        NativeInput.awi_input(inputHandle, 1, (int)stream, 0, (float)x, (float)y, 0, 0);
+    }
+    private void SendMouseButton(int button, bool down)
     {
         if (LocalInputBlocked || inputHandle is null || !allowInput || !StreamOperable) return;
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(value); NativeInput.awi_send(inputHandle, bytes, (nuint)bytes.Length);
+        NativeInput.awi_input(inputHandle, 3, button, down ? 1 : 0, 0f, 0f, 0, 0);
+    }
+    private void SendWheel(int dx, int dy)
+    {
+        if (LocalInputBlocked || inputHandle is null || !allowInput || !StreamOperable) return;
+        NativeInput.awi_input(inputHandle, 4, dx, dy, 0f, 0f, 0, 0);
+    }
+    private void SendTouch(ContactEvent point)
+    {
+        if (LocalInputBlocked || inputHandle is null || !allowInput || !StreamOperable) return;
+        NativeInput.awi_input(inputHandle, 7, point.Id, TouchPhaseCode(point.Phase), (float)point.X, (float)point.Y, 0, 0);
     }
     private void ConfigureInput()
     {
@@ -519,24 +654,11 @@ internal sealed partial class VideoWindow : Window
         {
             if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) return;
             var point = args.GetCurrentPoint(inputLayer).Position;
-            pointerInside = true; cursorX = point.X; cursorY = point.Y;
-            if (!RelativeLocked && Volatile.Read(ref source).Epoch == streamEpoch &&
-                PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double x, out double y))
-            {
-                TryHoverAcquire();
-                if (!WantsRelative && IsNativeInputActive) SendPointer(new { type = "mouseMove", x, y, stream = ActiveVideoStream });
-            }
-            UpdateCursorVisual();
+            EnterPicture(point.X, point.Y);
         };
         inputLayer.PointerExited += (_, args) =>
         {
-            if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) return;
-            bool locked = RelativeLocked;
-            inputPolicy.OnPointerLeftPicture(locked);
-            if (locked) { UpdateNativeRelative(); UpdateCursorVisual(); return; }
-            pointerInside = false;
-            if (inputPolicy.ShouldReleaseOnPointerExit(false, mouseButtons)) ReleaseInput(true);
-            UpdateCursorVisual();
+            if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) LeavePicture();
         };
         inputLayer.LostFocus += (_, _) =>
         {
@@ -551,150 +673,161 @@ internal sealed partial class VideoWindow : Window
         {
             if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) { ContactPointer(args, "move"); return; }
             var point = args.GetCurrentPoint(inputLayer).Position;
-            pointerInside = true; cursorX = point.X; cursorY = point.Y;
-            if (RelativeLocked) { UpdateCursorVisual(); return; }
-            double x = 0, y = 0;
-            bool mapped = Volatile.Read(ref source).Epoch == streamEpoch &&
-                PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out x, out y);
-            if (!mapped)
-            {
-                inputPolicy.OnPointerLeftPicture(false);
-                if (inputPolicy.ShouldReleaseOnUnmappedMove(false, mouseButtons) && IsNativeInputActive) ReleaseInput(true);
-                UpdateCursorVisual();
-                return;
-            }
-            TryHoverAcquire();
-            if (!WantsRelative && IsNativeInputActive) SendPointer(new { type = "mouseMove", x, y, stream = ActiveVideoStream });
-            UpdateCursorVisual();
+            MovePicturePointer(point.X, point.Y);
         };
-        void SendButtonDiff(uint current)
-        {
-            string[] names = ["left", "right", "middle", "back", "forward"];
-            for (int i = 0; i < names.Length; ++i)
-                if (((mouseButtons ^ current) & (1u << i)) != 0)
-                    SendPointer(new { type = "mouseButton", button = names[i], down = (current & (1u << i)) != 0 });
-            mouseButtons = current;
-        }
         void Buttons(PointerRoutedEventArgs args, bool pressed)
         {
             if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) { ContactPointer(args, pressed ? "down" : "up"); return; }
             var point = args.GetCurrentPoint(inputLayer);
-            cursorX = point.Position.X; cursorY = point.Position.Y;
-            if (pressed) pointerInside = true;
             var p = point.Properties;
-            uint current = (p.IsLeftButtonPressed ? 1u : 0) | (p.IsRightButtonPressed ? 2u : 0) | (p.IsMiddleButtonPressed ? 4u : 0) | (p.IsXButton1Pressed ? 8u : 0) | (p.IsXButton2Pressed ? 16u : 0);
-            bool validEpoch = Volatile.Read(ref source).Epoch == streamEpoch;
-            bool overPicture = pointerInside && validEpoch && PointerTransform().TryMap(cursorX, cursorY, false, out double mappedX, out double mappedY);
-            bool locked = RelativeLocked;
-            if (pressed)
+            uint current = (p.IsLeftButtonPressed ? 1u : 0) | (p.IsRightButtonPressed ? 2u : 0) | (p.IsMiddleButtonPressed ? 4u : 0) |
+                (p.IsXButton1Pressed ? 8u : 0) | (p.IsXButton2Pressed ? 16u : 0);
+            args.Handled = UpdatePictureButtons(point.Position.X, point.Position.Y, current, pressed, captured =>
             {
-                var decision = inputPolicy.OnMousePress(WantsRelative, locked, overPicture || mouseButtons != 0 && validEpoch, current);
-                if (decision == PointerPressAction.Ignore) return;
-                if (decision == PointerPressAction.Swallow)
-                {
-                    if (current != 0) inputLayer.CapturePointer(args.Pointer); else inputLayer.ReleasePointerCapture(args.Pointer);
-                    args.Handled = true;
-                    return;
-                }
-                if (decision == PointerPressAction.AcquireAndSwallow)
-                {
-                    AcquireInput(true, hover: false);
-                    if (!RelativeLocked) { inputPolicy.OnRelativeLockFailed(); return; }
-                    if (current != 0) inputLayer.CapturePointer(args.Pointer);
-                    args.Handled = true;
-                    return;
-                }
-                if (!locked)
-                {
-                    if (!validEpoch || !PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out mappedX, out mappedY)) return;
-                    AcquireInput(true, hover: false);
-                    if (!IsNativeInputActive) return;
-                    SendPointer(new { type = "mouseMove", x = mappedX, y = mappedY, stream = ActiveVideoStream });
-                }
-                else if (!IsNativeInputActive) return;
-                SendButtonDiff(current);
-                if (current != 0) inputLayer.CapturePointer(args.Pointer); else inputLayer.ReleasePointerCapture(args.Pointer);
-                UpdateCursorVisual();
-                args.Handled = true;
-                return;
-            }
-            bool physicallyOver = overPicture && (inputHandle is null || NativeInput.awi_pointer_over(inputHandle));
-            bool forwardUp = inputPolicy.OnMouseRelease(current, physicallyOver, locked, out bool releaseAfterUp);
-            if (!forwardUp)
-            {
-                if (current == 0) inputLayer.ReleasePointerCapture(args.Pointer);
-                UpdateCursorVisual();
-                args.Handled = true;
-                return;
-            }
-            if (IsNativeInputActive)
-            {
-                if (!WantsRelative && validEpoch && PointerTransform().TryMap(cursorX, cursorY, true, out double releaseX, out double releaseY))
-                    SendPointer(new { type = "mouseMove", x = releaseX, y = releaseY, stream = ActiveVideoStream });
-                SendButtonDiff(current);
-            }
-            else mouseButtons = current;
-            if (current != 0) inputLayer.CapturePointer(args.Pointer);
-            else
-            {
-                inputLayer.ReleasePointerCapture(args.Pointer);
-                if (releaseAfterUp) ReleaseInput(true);
-                else if (!WantsRelative && IsNativeInputActive) NativeInput.awi_owner(inputHandle!, true, true, false);
-            }
-            UpdateCursorVisual();
-            args.Handled = true;
+                if (captured) inputLayer.CapturePointer(args.Pointer);
+                else inputLayer.ReleasePointerCapture(args.Pointer);
+            });
         }
         inputLayer.PointerPressed += (_, args) => Buttons(args, true);
         inputLayer.PointerReleased += (_, args) => Buttons(args, false);
         inputLayer.PointerWheelChanged += (_, args) =>
         {
             var point = args.GetCurrentPoint(inputLayer);
-            pointerInside = true; cursorX = point.Position.X; cursorY = point.Position.Y;
-            if (!RelativeLocked)
-            {
-                if (Volatile.Read(ref source).Epoch != streamEpoch ||
-                    !PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double x, out double y)) return;
-                TryHoverAcquire();
-                if (!WantsRelative && IsNativeInputActive) SendPointer(new { type = "mouseMove", x, y, stream = ActiveVideoStream });
-            }
-            if (!IsNativeInputActive) return;
-            var p = point.Properties; int delta = Math.Clamp(p.MouseWheelDelta, short.MinValue, short.MaxValue);
-            SendPointer(new { type = "wheel", dx = p.IsHorizontalMouseWheel ? delta : 0, dy = p.IsHorizontalMouseWheel ? 0 : delta });
-            args.Handled = true;
+            args.Handled = ScrollPicture(point.Position.X, point.Position.Y, point.Properties.IsHorizontalMouseWheel,
+                Math.Clamp(point.Properties.MouseWheelDelta, short.MinValue, short.MaxValue));
         };
     }
-    private void PumpInput()
+    private void EnterPicture(double xPosition, double yPosition)
     {
-        byte[] buffer = new byte[8192]; var keys = inputHandle!;
-        try {
-        while (!inputStop.IsCancellationRequested)
+        pointerInside = true; cursorX = xPosition; cursorY = yPosition;
+        SyncNativeWindowState();
+        if (!RelativeLocked && Volatile.Read(ref source).Epoch == streamEpoch &&
+            PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double x, out double y))
         {
-            int epoch = Volatile.Read(ref inputEpoch);
-            if ((epoch & 1) != 0) { Thread.Yield(); continue; }
-            ulong route = (ulong)Interlocked.Read(ref inputRoute);
-            nuint length = NativeInput.awi_poll(keys, buffer, (nuint)buffer.Length);
-            if (epoch != Volatile.Read(ref inputEpoch)) continue;
-            if (length == 0) { NativeInput.awi_wait(keys, 100); continue; }
-            if (length > (nuint)buffer.Length) throw new InvalidDataException("Input event exceeds buffer");
-            string value = Encoding.UTF8.GetString(buffer, 0, (int)length);
-            if (value.Contains("localRelativeError", StringComparison.Ordinal)) DispatcherQueue.TryEnqueue(() => { if (closed) return; ReleaseInput(true); mouseMode = "desktop"; inputPolicy.OnModeChanged(); ShowLocalNotice("相对鼠标捕获失败，已回到桌面模式。"); });
-            else if (value.Contains("localRelease", StringComparison.Ordinal)) DispatcherQueue.TryEnqueue(() =>
+            TryHoverAcquire();
+            if (!RelativeLocked && IsNativeInputActive) SendMouseMove(x, y, ActiveVideoStream);
+        }
+        UpdateCursorVisual();
+    }
+    private void LeavePicture()
+    {
+        bool locked = RelativeLocked;
+        inputPolicy.OnPointerLeftPicture(locked);
+        if (locked) { UpdateNativeRelative(); UpdateCursorVisual(); return; }
+        pointerInside = false;
+        SyncNativeWindowState();
+        if (inputPolicy.ShouldReleaseOnPointerExit(false, mouseButtons)) ReleaseInput(true);
+        UpdateCursorVisual();
+    }
+    private void MovePicturePointer(double xPosition, double yPosition)
+    {
+        bool wasInside = pointerInside;
+        pointerInside = true; cursorX = xPosition; cursorY = yPosition;
+        if (!wasInside) SyncNativeWindowState();
+        if (RelativeLocked) { UpdateCursorVisual(); return; }
+        double x = 0, y = 0;
+        bool mapped = Volatile.Read(ref source).Epoch == streamEpoch &&
+            PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out x, out y);
+        if (!mapped)
+        {
+            inputPolicy.OnPointerLeftPicture(false);
+            if (inputPolicy.ShouldReleaseOnUnmappedMove(false, mouseButtons) && IsNativeInputActive) ReleaseInput(true);
+            UpdateCursorVisual();
+            return;
+        }
+        TryHoverAcquire();
+        if (!RelativeLocked && IsNativeInputActive) SendMouseMove(x, y, ActiveVideoStream);
+        UpdateCursorVisual();
+    }
+    private void SendButtonDiff(uint current)
+    {
+        for (int i = 0; i < 5; ++i)
+            if (((mouseButtons ^ current) & (1u << i)) != 0)
+                SendMouseButton(i, (current & (1u << i)) != 0);
+        mouseButtons = current;
+    }
+    private bool UpdatePictureButtons(double xPosition, double yPosition, uint current, bool pressed, Action<bool>? capture = null)
+    {
+        cursorX = xPosition; cursorY = yPosition;
+        if (pressed && !pointerInside) { pointerInside = true; SyncNativeWindowState(); }
+        bool validEpoch = Volatile.Read(ref source).Epoch == streamEpoch;
+        bool overPicture = pointerInside && validEpoch && PointerTransform().TryMap(cursorX, cursorY, false, out _, out _);
+        bool locked = RelativeLocked;
+        if (pressed)
+        {
+            var decision = inputPolicy.OnMousePress(mouseMode == "game" && WantsRelative, locked, overPicture || mouseButtons != 0 && validEpoch, current);
+            if (decision == PointerPressAction.Ignore) return false;
+            if (decision == PointerPressAction.Swallow)
             {
-                if (closed || epoch != Volatile.Read(ref inputEpoch)) return;
-                bool wasRelative = WantsRelative;
-                inputPolicy.OnLocalEscapeRelease(wasRelative);
-                ReleaseInput(false);
-                if (IsWindowForeground) controlCenterTrigger?.Focus(FocusState.Keyboard);
-                ShowLocalNotice(wasRelative ? "已释放鼠标，可移出窗口操作主控端；点击画面重新锁定。" : "键鼠已返回本机；移出再滑入画面或点击画面可重新接管。");
-            });
-            else
+                capture?.Invoke(current != 0);
+                return true;
+            }
+            if (decision == PointerPressAction.AcquireAndSwallow)
             {
-                if (route != 0) lock (inputSubmission) { if (!closed && epoch == Volatile.Read(ref inputEpoch)) RemoteInput?.Invoke(route, value); }
-                if (value.Contains("releaseAll", StringComparison.Ordinal) && !NativeInput.awi_active(keys))
-                    DispatcherQueue.TryEnqueue(() => { if (!closed) UpdateCursorVisual(); });
+                AcquireInput(true, hover: false);
+                if (!RelativeLocked) { inputPolicy.OnRelativeLockFailed(); return false; }
+                if (current != 0) capture?.Invoke(true);
+                return true;
+            }
+            if (!locked)
+            {
+                if (!validEpoch || !PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double mappedX, out double mappedY)) return false;
+                AcquireInput(true, hover: false);
+                if (!IsNativeInputActive) return false;
+                SendMouseMove(mappedX, mappedY, ActiveVideoStream);
+            }
+            else if (!IsNativeInputActive) return false;
+            SendButtonDiff(current);
+            capture?.Invoke(current != 0);
+            UpdateCursorVisual();
+            return true;
+        }
+        bool physicallyOver = overPicture && (inputHandle is null || NativeInput.awi_pointer_over(inputHandle));
+        bool forwardUp = inputPolicy.OnMouseRelease(current, physicallyOver, locked, out bool releaseAfterUp);
+        if (!forwardUp)
+        {
+            if (current == 0) capture?.Invoke(false);
+            UpdateCursorVisual();
+            return true;
+        }
+        if (IsNativeInputActive)
+        {
+            if (!RelativeLocked && validEpoch && PointerTransform().TryMap(cursorX, cursorY, true, out double releaseX, out double releaseY))
+                SendMouseMove(releaseX, releaseY, ActiveVideoStream);
+            SendButtonDiff(current);
+        }
+        else mouseButtons = current;
+        if (current != 0) capture?.Invoke(true);
+        else
+        {
+            capture?.Invoke(false);
+            bool wasRelative = WantsRelative;
+            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
+            if (releaseAfterUp) ReleaseInput(true);
+            else if (!RelativeLocked && IsNativeInputActive) NativeInput.awi_owner(inputHandle!, true, true, false);
+            if (wasRelative != WantsRelative)
+            {
+                UpdateNativeRelative();
+                UpdateNativeViewport();
             }
         }
-        } catch (Exception error) { if (!closed) DispatcherQueue.TryEnqueue(() => SetSessionStatus(error.Message)); }
+        UpdateCursorVisual();
+        return true;
+    }
+    private bool ScrollPicture(double xPosition, double yPosition, bool horizontal, int delta)
+    {
+        if (!pointerInside) { pointerInside = true; SyncNativeWindowState(); }
+        cursorX = xPosition; cursorY = yPosition;
+        if (!RelativeLocked)
+        {
+            if (Volatile.Read(ref source).Epoch != streamEpoch ||
+                !PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double x, out double y)) return false;
+            TryHoverAcquire();
+            if (!RelativeLocked && IsNativeInputActive) SendMouseMove(x, y, ActiveVideoStream);
+        }
+        if (!IsNativeInputActive) return false;
+        SendWheel(horizontal ? delta : 0, horizontal ? 0 : delta);
+        return true;
     }
     internal string Diagnostic
     {

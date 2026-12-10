@@ -5,11 +5,17 @@ internal sealed record ConnectionQuality(string Name, int Fps, int BitrateKbps, 
     internal static ConnectionQuality? FromSavedDevice(System.Text.Json.JsonElement device)
     {
         if (!device.TryGetProperty("quality", out var q) || q.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
-        return new ConnectionQuality("上次连接", q.GetProperty("fps").GetInt32(), q.GetProperty("bitrateKbps").GetInt32(), q.GetProperty("maxShort").GetInt32(), "上次连接画质", q.GetProperty("adaptive").GetBoolean(), CodecPolicy.Canonical(q.GetProperty("codec").GetString()));
+        int fps = q.GetProperty("fps").GetInt32(), bitrate = q.GetProperty("bitrateKbps").GetInt32(), maxShort = q.GetProperty("maxShort").GetInt32();
+        bool adaptive = q.GetProperty("adaptive").GetBoolean();
+        string description = $"{FormatStreamResolution(maxShort)} · {fps}fps · {FormatBitrate(bitrate)} · {(adaptive ? "自适应" : "固定")}";
+        return new ConnectionQuality("上次连接", fps, bitrate, maxShort, description, adaptive, CodecPolicy.Canonical(q.GetProperty("codec").GetString()));
     }
+    internal static (ConnectionQuality Quality, bool PreserveCodec) ResolveDraft(
+        ConnectionQuality? saved, ConnectionQuality fallback, ConnectionQuality draft, bool edited) =>
+        edited ? (draft, false) : saved is null ? (fallback, false) : (saved, true);
     internal bool SameSettings(ConnectionQuality other) => Fps == other.Fps && BitrateKbps == other.BitrateKbps && MaxShort == other.MaxShort && Adaptive == other.Adaptive && CodecPolicy.Canonical(Codec) == CodecPolicy.Canonical(other.Codec);
     internal object StreamSettings(bool drawCursor) => new { fps = Fps, bitrateKbps = BitrateKbps, maxShort = MaxShort, adaptive = Adaptive, codec = Codec, drawCursor };
-    internal static readonly int[] FrameRates = [15, 24, 30, 60, 90, 120];
+    internal static readonly int[] FrameRates = [24, 30, 60, 90, 120];
     internal static readonly int[] Resolutions = [720, 1080, 1440, 2160, 0];
     internal static readonly string[] DraftResolutionLabels = ["720p", "1080p", "1440p (2K)", "2160p (4K)", "原始分辨率"];
     internal static (int Width, int Height) TargetStreamSize(int sourceWidth, int sourceHeight, int maxShort)
@@ -40,7 +46,8 @@ internal sealed record ConnectionQuality(string Name, int Fps, int BitrateKbps, 
         var (w, h) = TargetStreamSize(sourceWidth, sourceHeight, maxShort);
         return $"{tier} ({w} × {h})";
     }
-    internal static int MatchPreset(ConnectionQuality value) => Array.FindIndex(Presets, p => p.Fps == value.Fps && p.BitrateKbps == value.BitrateKbps && p.MaxShort == value.MaxShort);
+    // 自适应开关也是预设的一部分：adaptive:false 的 8 Mbps 不是“流畅”（那是允许向下调整的自适应预设）
+    internal static int MatchPreset(ConnectionQuality value) => Array.FindIndex(Presets, p => p.Fps == value.Fps && p.BitrateKbps == value.BitrateKbps && p.MaxShort == value.MaxShort && p.Adaptive == value.Adaptive);
     internal static double ToBitrateSlider(int kbps) => Math.Clamp(Math.Log(Math.Clamp(kbps, 500, 100000) / 500d) / Math.Log(200d) * 100, 0, 100);
     internal static int FromBitrateSlider(double value)
     {

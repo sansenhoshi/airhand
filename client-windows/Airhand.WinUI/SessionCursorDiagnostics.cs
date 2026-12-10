@@ -9,6 +9,8 @@ internal sealed partial class VideoWindow
 
     internal void NoteCursorTracePacket(ulong route, uint stream, bool key, bool fenced) =>
         Volatile.Read(ref cursorTrace)?.NotePacket(route, stream, key, fenced);
+    internal void NoteCursorTraceBatch(ulong route, uint stream, uint batchPackets, uint batchKeys, uint batchFenced) =>
+        Volatile.Read(ref cursorTrace)?.NoteBatch(route, stream, batchPackets, batchKeys, batchFenced);
 
     private void StopCursorPolicyTrace()
     {

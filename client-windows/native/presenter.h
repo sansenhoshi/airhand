@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <unknwn.h>
+#include <windef.h>
 
 #ifdef AVW_BUILD
 #define AVW extern "C" __declspec(dllexport)
@@ -32,4 +33,7 @@ AVW bool avw_keyframe_requested(void*) noexcept;
 AVW bool avw_reset_device(void*) noexcept;
 AVW size_t avw_diagnostic(void*, char*, size_t) noexcept;
 AVW uint64_t avw_begin_stream(void*,uint64_t) noexcept;
+AVW void avw_set_visible(void*, bool) noexcept;
+AVW bool avw_set_crop(void*, float, float, float, float) noexcept;
+AVW unsigned avw_hwnd(void*, HWND) noexcept;
 AVW void avw_close(void*) noexcept;

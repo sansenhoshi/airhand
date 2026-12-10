@@ -280,9 +280,34 @@ thread_local! {
 #[cfg(test)]
 static STOP_KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 读取配置文件文本（仅在确实不存在时返回 `Ok(None)`；遇到 Windows 瞬时共享冲突会短暂退避重试，仍失败则返回错误）
+pub fn try_read_text() -> Result<Option<String>> {
+    let Some(p) = path() else {
+        return Ok(None);
+    };
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..8 {
+        match std::fs::read_to_string(&p) {
+            Ok(text) => return Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e)
+                if attempt < 7
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // 重试耗尽属于读取失败，不能伪装成“文件不存在”而让调用方清空设备列表
+    Err(match last { Some(error) => error.into(), None => anyhow::anyhow!("can't read {}", p.display()) })
+}
+
 /// 配置文件现在的内容（不存在、读不了时为 `None`）
 pub fn read_text() -> Option<String> {
-    std::fs::read_to_string(path()?).ok()
+    try_read_text().ok().flatten()
 }
 
 /// 控制码会不会保存下来（有配置文件）：保存的话，注册时请服务器一直为它保留（`Register::keep`）

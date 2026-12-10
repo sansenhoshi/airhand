@@ -79,3 +79,39 @@ pub unsafe extern "C" fn awc_start_network_log(path: *const u8, len: usize) -> i
 }
 #[unsafe(no_mangle)] pub extern "C" fn awc_wait(id:u64,ms:u32) {protect((),||{if let Some(c)=client(id){c.mailbox.wait(Duration::from_millis(u64::from(ms.min(200))));}})}
 #[unsafe(no_mangle)] pub extern "C" fn awc_close(id:u64) {protect((),||{CLIENTS.lock().unwrap().remove(&id);});}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn awc_bind_presenter(id: u64, window: u64, stream: u8, presenter: usize, push_fn: usize, epoch: u64) -> i32 {
+    protect(-1, || {
+        let Some(c) = client(id) else { return -1; };
+        let fn_ptr = if presenter != 0 && push_fn != 0 {
+            Some(unsafe { std::mem::transmute::<usize, airhand_lib::windows_client::AvwPushFn>(push_fn) })
+        } else {
+            None
+        };
+        c.bind_presenter(window, stream, if fn_ptr.is_some() { presenter } else { 0 }, fn_ptr, epoch);
+        0
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn awc_input(
+    id: u64,
+    window: u64,
+    kind: u8,
+    a: i32,
+    b: i32,
+    fx: f32,
+    fy: f32,
+    code: *const u8,
+    code_len: usize,
+) -> i32 {
+    protect(-1, || {
+        let Some(c) = client(id) else { return -1; };
+        let bytes = if kind == 5 {
+            if code.is_null() || code_len == 0 || code_len > 64 { return -1; }
+            unsafe { std::slice::from_raw_parts(code, code_len) }
+        } else {
+            &[]
+        };
+        if c.submit_binary_input(window, kind, a, b, fx, fy, bytes).is_ok() { 0 } else { -1 }
+    })
+}

@@ -13,6 +13,7 @@
    <SolidColorBrush x:Key="SessionTabStripBrush" Color="#E6E6E6"/>
    <SolidColorBrush x:Key="ConsoleShellBrush" Color="#EFF4F7"/>
    <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="#F8FAFC"/>
+   <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemAccentColor}" Opacity="0.12"/>
   </ResourceDictionary>
   <ResourceDictionary x:Key="Default">
    <LinearGradientBrush x:Key="SnapshotCaptionBrush" StartPoint="0,0" EndPoint="0,1">
@@ -22,6 +23,7 @@
    <SolidColorBrush x:Key="SessionTabStripBrush" Color="#171717"/>
    <SolidColorBrush x:Key="ConsoleShellBrush" Color="#202427"/>
    <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="#282D31"/>
+   <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemAccentColor}" Opacity="0.22"/>
   </ResourceDictionary>
   <ResourceDictionary x:Key="HighContrast">
    <SolidColorBrush x:Key="SnapshotCaptionBrush" Color="{ThemeResource SystemColorWindowColor}"/>
@@ -29,6 +31,7 @@
    <SolidColorBrush x:Key="SessionTabStripBrush" Color="{ThemeResource SystemColorButtonFaceColor}"/>
    <SolidColorBrush x:Key="ConsoleShellBrush" Color="{ThemeResource SystemColorWindowColor}"/>
    <SolidColorBrush x:Key="ConsoleDevicePageBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+   <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemColorWindowColor}"/>
   </ResourceDictionary>
  </ResourceDictionary.ThemeDictionaries>
  <!-- Equal-width display tabs can shrink to one icon before native overflow starts. -->
@@ -62,6 +65,14 @@
  <Style x:Key="ConsoleInsetStyle" TargetType="Border">
   <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
   <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/><Setter Property="BorderThickness" Value="1"/>
+ </Style>
+ <Style x:Key="ConsoleSectionIconBadgeStyle" TargetType="Border">
+  <Setter Property="Background" Value="{ThemeResource ConsoleSectionIconBrush}"/>
+  <Setter Property="Width" Value="38"/><Setter Property="Height" Value="38"/>
+  <Setter Property="CornerRadius" Value="10"/>
+ </Style>
+ <Style x:Key="ConsoleSectionIconStyle" TargetType="BitmapIcon">
+  <Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
  </Style>
  <!-- The details panel owns its scrolling. Do not wrap it in a second
       scrolling presenter, which could measure long lines at infinite width. -->

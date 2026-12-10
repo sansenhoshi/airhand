@@ -128,13 +128,26 @@ pub struct LtrControl {
 /// 编码器报告的这一帧的长期参考帧（编码器在关键帧之后可能自己标几帧）
 pub use airhand_link::refs::LtrReport;
 
+/// VBR 允许的峰值码率：目标的 1.5 倍（关键帧、场景切换时的突发余量），但绝不超过画质设置里的码率上限。
+///
+/// 固定码率（自适应关闭）时目标就是画质设置里的码率，峰值也就等于目标：界面上写的“码率上限”
+/// 对编码器是硬约束（各平台只能做到约一秒的统计窗口，见各后端 `set_bitrate` 的注释）。
+/// 自适应打开时目标随链路下调，峰值跟着目标走，但仍以用户设置的码率为上限。
+pub(crate) fn peak_kbps(kbps: u32, cap_kbps: u32) -> u32 {
+    let cap = cap_kbps.max(100);
+    let target = kbps.clamp(100, cap);
+    target.saturating_add(target / 2).min(cap)
+}
+
 pub trait VideoEncoder {
     fn info(&self) -> &EncoderInfo;
-    /// 更新目标码率。支持动态码率的后端（OpenH264、Media Foundation、VideoToolbox、Linux NVENC）
+    /// 更新码率：`kbps` 是这一帧的目标（自适应时可能低于画质设置），`peak_kbps` 是允许的峰值
+    ///（见 [`peak_kbps`]；固定码率时等于 `kbps`）。
+    /// 支持动态码率的后端（OpenH264、Media Foundation、VideoToolbox、Linux NVENC）
     /// 会不重建编码器、不产生关键帧地直接生效；无法无关键帧调码率的后端（如 Linux VA-API）
     /// 可能延迟到持续变化或下次关键帧时再下发，并开启新 GOP（由 [`EncodedFrame::key`] 反映实际输出）。
     /// Linux NVENC 的码率持续变化一倍以上时还会按新码率重设 VBV，同样出一个关键帧。
-    fn set_bitrate(&mut self, kbps: u32);
+    fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32);
     /// 能控制几个长期参考帧的槽位（0：不能，丢了帧只能编关键帧，见 `airhand_link::refs`）
     fn ltr_slots(&self) -> u8 {
         0
@@ -249,9 +262,12 @@ fn hardware_encoder(
     (w, h): (u32, u32),
     fps: u8,
     kbps: u32,
+    peak_kbps: u32,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
-    Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
+    Ok(Box::new(mf::MfEncoder::new(
+        codec, w, h, fps, kbps, peak_kbps, gpu,
+    )?))
 }
 
 #[cfg(target_os = "macos")]
@@ -260,9 +276,12 @@ fn hardware_encoder(
     (w, h): (u32, u32),
     fps: u8,
     kbps: u32,
+    peak_kbps: u32,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
-    Ok(Box::new(vt::VtEncoder::new(codec, w, h, fps, kbps, gpu)?))
+    Ok(Box::new(vt::VtEncoder::new(
+        codec, w, h, fps, kbps, peak_kbps, gpu,
+    )?))
 }
 
 #[cfg(target_os = "linux")]
@@ -271,10 +290,11 @@ fn hardware_encoder(
     (w, h): (u32, u32),
     fps: u8,
     kbps: u32,
+    peak_kbps: u32,
     _gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
     Ok(Box::new(linux::LinuxHwEncoder::new(
-        codec, w, h, fps, kbps,
+        codec, w, h, fps, kbps, peak_kbps,
     )?))
 }
 
@@ -312,6 +332,9 @@ impl Encoder {
         let started = std::time::Instant::now();
         let (src_w, src_h) = (frame.width, frame.height);
         let (w, h) = target_size(src_w, src_h, s.max_short);
+        // 画质设置里的码率是上限；固定码率时 flow 传下来的目标就等于它
+        let kbps = kbps.clamp(100, s.bitrate_kbps.max(100));
+        let peak = peak_kbps(kbps, s.bitrate_kbps);
         let gpu = frame.gpu.as_ref().filter(|_| allow_gpu);
         #[allow(unused_mut)]
         let mut inner: Option<Box<dyn VideoEncoder>> = None;
@@ -326,7 +349,7 @@ impl Encoder {
                 if codec != Codec::H264 && !available_codecs().contains(&codec) {
                     continue;
                 }
-                match hardware_encoder(codec, (w, h), s.fps, kbps, gpu) {
+                match hardware_encoder(codec, (w, h), s.fps, kbps, peak, gpu) {
                     Ok(e) => {
                         inner = Some(e);
                         break;
@@ -340,9 +363,9 @@ impl Encoder {
 
         let inner = match inner {
             Some(e) => e,
-            None => {
-                Box::new(software::OpenH264Encoder::new(w, h, s.fps, kbps).context("OpenH264")?)
-            }
+            None => Box::new(
+                software::OpenH264Encoder::new(w, h, s.fps, kbps, peak).context("OpenH264")?,
+            ),
         };
         let gpu = gpu.is_some() && inner.takes_gpu();
         let i = inner.info();
@@ -381,8 +404,10 @@ impl Encoder {
         self.gpu
     }
 
-    pub fn set_bitrate(&mut self, kbps: u32) {
-        self.inner.set_bitrate(kbps);
+    /// `cap_kbps` 是画质设置里的码率上限（见 [`peak_kbps`]）
+    pub fn set_bitrate(&mut self, kbps: u32, cap_kbps: u32) {
+        let kbps = kbps.clamp(100, cap_kbps.max(100));
+        self.inner.set_bitrate(kbps, peak_kbps(kbps, cap_kbps));
     }
 
     /// 见 [`VideoEncoder::ltr_slots`]
@@ -513,10 +538,20 @@ mod tests {
                 assert!(!f.data.is_empty());
             }
         }
-        enc.set_bitrate(1000);
+        enc.set_bitrate(1000, 1000);
         let _ = enc.encode(&frame, true).unwrap();
         assert!(got_key, "{codec:?} 没有产生关键帧");
         Some(enc.info().name.clone())
+    }
+
+    /// 固定码率时峰值收敛到目标；自适应下调时保留 1.5×，但不超过设置的上限
+    #[test]
+    fn peak_is_capped_by_the_selected_bitrate() {
+        assert_eq!(peak_kbps(8000, 8000), 8000);
+        assert_eq!(peak_kbps(4000, 8000), 6000);
+        assert_eq!(peak_kbps(7000, 8000), 8000);
+        assert_eq!(peak_kbps(100, 100), 100);
+        assert_eq!(peak_kbps(8000, 4000), 4000);
     }
 
     /// 分条缩放与整幅缩放逐像素相同（条与条之间没有接缝）

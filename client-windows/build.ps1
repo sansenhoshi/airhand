@@ -66,9 +66,14 @@ try {
     } else {
     Invoke-Checked 'sdk' 'dotnet' @('--info')
     $restore = @('restore', 'Airhand.WinUI/Airhand.WinUI.csproj', '-p:Platform=x64')
+    if ($Configuration -eq 'Release') { $restore += '-p:SelfContained=true' }
     if (-not $UpdateLock) { $restore += '--locked-mode' }
     Invoke-Checked 'restore' 'dotnet' $restore
-    Invoke-Checked 'build' 'dotnet' @('build', 'Airhand.WinUI/Airhand.WinUI.csproj', '--no-restore', '-c', $Configuration, '-p:Platform=x64', '-o', "$output/")
+    if ($Configuration -eq 'Release') {
+        Invoke-Checked 'build' 'dotnet' @('publish', 'Airhand.WinUI/Airhand.WinUI.csproj', '--no-restore', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:Platform=x64', '-p:PublishSingleFile=false', '-o', "$output/")
+    } else {
+        Invoke-Checked 'build' 'dotnet' @('build', 'Airhand.WinUI/Airhand.WinUI.csproj', '--no-restore', '-c', $Configuration, '-p:Platform=x64', '-o', "$output/")
+    }
     $libs = @('d3d11.lib','dxgi.lib','mfplat.lib','mf.lib','mfuuid.lib','ole32.lib','user32.lib','gdi32.lib','comctl32.lib','shell32.lib')
     $optimize = if ($Configuration -eq 'Release') { '/O2' } else { '/Od' }
     Invoke-Checked 'presenter' 'cl.exe' (@('/nologo','/std:c++17','/EHsc','/utf-8','/DUNICODE','/D_UNICODE','/DAVW_BUILD','/MT',$optimize,'/LD','native/presenter.cpp',

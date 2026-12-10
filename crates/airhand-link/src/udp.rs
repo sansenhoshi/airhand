@@ -22,6 +22,8 @@ pub fn bind(addr: SocketAddr, dual: bool) -> io::Result<UdpSocket> {
     if dual {
         s.set_only_v6(false)?;
     }
+    #[cfg(windows)]
+    disable_udp_connreset(&s);
     enlarge(|n| s.set_recv_buffer_size(n));
     enlarge(|n| s.set_send_buffer_size(n));
     s.bind(&addr.into())?;
@@ -48,6 +50,43 @@ fn enlarge(set: impl Fn(usize) -> io::Result<()>) {
     let mut n = BUFFER;
     while n >= MIN_BUFFER && set(n).is_err() {
         n /= 2;
+    }
+}
+
+#[cfg(windows)]
+fn disable_udp_connreset(s: &Socket) {
+    use std::os::windows::io::AsRawSocket;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dwIoControlCode: u32,
+            lpvInBuffer: *const std::ffi::c_void,
+            cbInBuffer: u32,
+            lpvOutBuffer: *mut std::ffi::c_void,
+            cbOutBuffer: u32,
+            lpcbBytesReturned: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+            lpCompletionRoutine: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    let enable: u32 = 0;
+    let mut returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            s.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&raw const enable).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        debug!(err = ?io::Error::last_os_error(), "WSAIoctl(SIO_UDP_CONNRESET, FALSE) failed");
     }
 }
 

@@ -1,5 +1,11 @@
 # 09 Windows WinUI 3 实施与新会话交接
 
+2026-12-10 CON07 快照回归修复。设备详情重建时直接使用本次创建的布局元素挂载已解码快照，并按页面代际丢弃过期绘制结果。Release 和 504 项模型断言通过，升级包归档与 SHA-256 已校验。双设备切换的离屏用例因桌面活动保护尚未运行。
+
+2026-12-10 六期（C14、UPD01）已实施。Windows Release 自包含发布 .NET 10 x64，NSIS 保留 WebView2 首装检测。设置页通过按钮手动查询 GitHub Releases，构建时可覆盖更新仓库。Release 构建、原生输入模型、504 项 C# 模型断言、安装包服务入口自检、归档及 SHA-256 检查通过。干净系统安装、覆盖升级与界面点击待验证。规范检查仍报告既有旧源码基线漂移。构建入口见[安装包构建指南](../../client-windows/Windows安装包构建指南.md)。
+
+二期协议扩展专项（`#010`/`#022-二`/`#018-二`/`#002-二`）收尾更新：`#010` 已实现 `ControllerMsg::PointerInput`（可靠围栏，携带前一段指针区间的最终位置与有序边沿事件）+ `ControllerDatagram::Pointer`（不可靠移动，epoch/seq/累积位移，被控端仅消费新序号并等待围栏先行），`POINTER_DATAGRAM` 能力位经 `ControllerIntro`/`HostVerdict` 协商，旧端自动回退原 `Input` 流；`#022-二` 已实现截图 `ClipImage` 元数据 `ImageOffer` 公告 + Win32 延迟渲染 DataObject（`<1ms` 挂占位，PNG/`image/png`/`CF_DIB`/`CF_DIBV5` 按需渲染，SHA-256 校验），图像本体走 `Via::Direct` 优先、每张图独立单向流、`DIRECT_WINDOW` 16 MiB 信用窗口，`CLIPBOARD_IMAGE_PULL` 能力位协商，旧端回退整包 `ClipboardImage`；`#018-二` 已实现 `DIRECT_PLAINTEXT_MEDIA` 能力位：`Via::Direct` 视频/文件流免除内层重复 AEAD（保留跨路合并的单调帧计数），直连写失败回退中转时按同一计数即时补 `seal`，中转路径保持双层加密；`#002-二` 已实现独立原生子 `HWND` 视口（`avw_hwnd` ABI：0 合成待定/1 撕裂就绪/2 不可用，`CreateSwapChainForHwnd` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` + `Present(0, DXGI_PRESENT_ALLOW_TEARING)`，仅无边框全屏/游戏模式启用，笔/触屏与浮层可见时自动隐藏并回退 `SwapChainPanel` 合成路径，设备丢失自动降级重试）。修复了 `clipboard.rs` 中 `changed()` 误插入 Linux 专属 `x11_watch` 模块（导致 Linux 构建失败）的中断遗留缺陷。验证：Rust 主工作区 `cargo check --workspace --all-targets` 通过，全量测试 link 188 / proto 45+8 / server 63 通过（含 5% 丢包 40ms RTT 指针围栏集成测试、直连明文计数器与中转补 `seal` 测试、延迟渲染不预取与 DIBV5 渲染测试）；`client/src-tauri`（含 `winui-host`、`windows-image-pull`、`clipboard-diagnostics`）编译与库测试通过；`android/native` 按 0.4.5 锁文件编译通过；v0.4.4 ↔ 新协议层交叉兼容 harness（`compat-old`/`compat-new`）通过；WinUI `-Public` Release 构建（无中转配置、`-Core`、`-InputModelsOnly`）与原生输入模型测试通过，`--verify-service-cli`/`--verify-diagnostics` exit 0，载荷与安装包隐私字节扫描 0 命中；升级安装包 `releases/Airhand_0.4.5_phase2_upgrade_windows-x64-setup.exe`（`50,546,485` 字节，SHA256=`029D9B12D81608C2E16AC81D1DA1AB2338C747953420CA2F8E946D54FCAF2794`，NSIS `RequestExecutionLevel admin` 清单；本次未执行运行时 `RunAsInvoker` 740 门验证，执行安装器被权限策略拦截，0.4.4 同构门曾通过）。仍待实机验收：5% 丢包 + 80ms RTT 真实轨迹与落点、PresentMon `Hardware: Independent Flip` 命中、完整新旧客户端互连矩阵。
+
 最近实施更新：2026-12-08，Asia/Shanghai。D26（C14）已按用户要求同步更新设置页与随包说明中的最新快捷键/交互文案、修复 `-o` 输出路径尾斜杠副产物、接入 WinUI 预 XAML 系统服务命令行（`awc_service_cli`：`--service`/`--agent`/`--install`/`--stop`/`--uninstall`/`--install-vdd`/`--uninstall-vdd`/`--terminal`）与服务模式剪贴板文件桥/升级退出事件、已安装托盘平滑唤醒与 `airhand://` 邀请链接接力，并编译通过**强制要求管理员权限**的 Windows NSIS 安装包 `releases/Airhand_0.4.4_winui_20261208-170205_windows-x64-setup.exe`（`50,058,827` 字节，SHA256=`14C8B28C4F964A0E1C76C9CFF7845425F9BC7A71FB203EE21A943C3045275520`，PE 清单 `requireAdministrator` + 运行时 `RunAsInvoker` 防绕过双拦截校验 exit `740` 通过）及更新版绿色候选包 `releases/Airhand-WinUI-Candidate-20261208-170245-x64.zip`（SHA256=`F6740C7F73F542136F568AB918ACBDFB88FAEFC103084120DE6608BCF1BE3C8A`，基于 `stage-20261208-090023-500Z/app-Release`；C# 模型 482 项、Rust 核心 158 项、`--verify-service-cli`、`--verify-diagnostics`、嵌入终端双主题测试及双容器 1440p60 H.264/HEVC 交接均通过）。此前同日：被控端 UIPI 输入注入防卡键与管理员单实例防静默退出修复已落地（`windows.rs` 按实际 `SendInput` 注入计数跟踪系统已按下与待释放键鼠状态并在 100ms 后台重试释放、节流记录 UIPI 拦截日志，`service.rs` 为 `SYSTEM` 会话代理令牌补充 `TokenUIAccess`，`SingleInstancePolicy`/`DevelopmentInstance`/`App.xaml.cs`/`run-winui.ps1` 拒绝在管理员启动遇到非管理员后台托盘实例时静默退出或误复用旧进程）；D25（CON01/CON02/CON06/CON07）移除左侧“已打开的连接”分组、在左侧“我的设备”增加本机“操控中”状态与右键菜单“断开连接”（带设备名询问确认）、在右侧设备详情页直接提示“本机正在控制此设备”并提供断开确认按钮，以及在本机被桌面远控期间整体禁止向外发起远程桌面与远程终端连接（核心与界面双重拦截）已落地；D24（SES01）远控窗口标准 32 DIP 标题栏（`TitleBarHeightOption.Standard`）、移除重复详情按钮并按宽度渐进展示帧率/带宽/延迟（保底保留延迟）及右侧指标悬浮六项关键信息已落地；D23（CON06/CON08/SET01）移除设置页底部三个冗余生命周期按钮、取消侧栏“我的设备”列表项左缩进并为其挂载原生右键菜单（重命名/置顶/移除）；D22（C03/IN01/IN03）桌面无抢占悬停接管（滑入即控、滑出即放）、多操控窗原子交接及游戏模式精确画面区`ClipCursor`锁定/吞激活点击已落地（input ABI 5）；新一轮Tauri等价功能与UI/UX对照见[14](14-tauri-parity-and-ux-audit.md)，先读该表再继续，避免重做已有阶段。
 
 最新三组缺口接入见[15](15-presence-pairing-and-pointer.md)：presence/按需快照、配对控制端详情/撤销、Raw Input/光标/现协议触摸已进入主流程，356模型及原生策略通过；GUI请求因桌面使用中未执行。C24用户明确保留现协议及触摸/笔限制，input ABI2，视频/核心ABI3。当前候选以15为准。
@@ -207,13 +213,19 @@ node docs/windows-winui3/scripts/check-spec.mjs
 |---|---|---|---|
 | 规格与交接 | 原始规格与交接完成；实施证据已另记10，旧版实机基线待采集 | 历史源摘要；新增原型GUI截图/验证，不含性能对照 | 依据10继续，保持历史基线 |
 | M0 | 独立工程/锁定构建与工具链已落实；旧版截图/性能基线未补齐 | .NET10/WinUI/MSVC编译、原生/现有回归；详见10 | 补旧/新同机基线，保持独立构建边界 |
-| M1 | 输入/真实连接/设备恢复已继续接入，完整实机矩阵未完成 | 自带核心真实视频、输入到隔离注入器、设备恢复、取消与代际，见11 | 补双机物理输入、DPI/多屏、长期性能 |
+| M1 | 输入/真实连接/设备恢复已接入。2026-12-10 修复自动鼠标在游戏捕获与桌面定位之间的转换 | 自带核心真实视频、输入到隔离注入器、设备恢复、取消与代际，见11。自动鼠标回归见D22 | 补双机游戏视角、实体输入、DPI/多屏、长期性能 |
 | M2 | 同进程C ABI/配置身份服务门面已接；仍有旧Tauri编译依赖 | core整数句柄/缓冲区；原数据复用，见11 | 渐进拆分和完整异步/服务边界 |
-| M3–M5 | D17/D18/D19保持；补本地显示/滚动、剪贴板/文件、工具、防窥、原生状态；全量未齐 | 14记录291模型、85码流/界面、42导航、浅深窄菜单及本轮127顶栏检查 | 按14差异矩阵补设备/输入/同步等；C23双机性能、完整DPI/物理输入/关闭矩阵仍缺 |
+| M3–M5 | D17/D18/D19保持；补本地显示/滚动、剪贴板/文件、工具、防窥、原生状态；全量未齐 | 14记录291模型、85码流/界面、42导航、浅深窄菜单及127项顶栏检查。2026-12-10 简化 D24 悬浮性能行，Release 构建和 510 项模型断言通过，离屏界面检查因桌面活动暂停 | 按14差异矩阵补设备/输入/同步等；C23双机性能、完整DPI/物理输入/关闭矩阵仍缺 |
 | M6 | 用户已选D06阶段终端WebView2/xterm；真PTY/Unicode/流控/多终端子集通过 | 25,000行约1.75MB消费ACK、同设备两终端加桌面独立关闭 | IME/选择/剪贴板/恢复全GUI矩阵；后续原生替换 |
 | M7 | 正式发布切换未开始 | 旧安装器/服务/驱动路径保留 | C14及完整升级/注销/失败验收 |
 
 后续agent按实际结果更新本表；不要将读完文档或创建模板视为阶段全部完成。
+
+2026-12-10，M3–M5 的 SES03 重连遮罩和 CC03 画质菜单分组已实现，界面规格见[会话与控制中心](04-session-and-control-center.md)。Release 构建、510 项模型断言和 6 项相关离屏断言通过。完整顶栏离屏用例在其他断言处失败或因桌面活动中止，双机重连画面尚未实测。规格脚本报告旧客户端源码与历史基线存在差异。
+
+2026-12-10，控制台连接卡、本机卡、设备详情和设置卡接入 [V03 彩色标题图标样式](01-visual-system.md#v03-字体图标与数字)。Release 构建通过，已确认闪电资源进入应用输出。导航离屏用例因桌面活动未启动，浅色与深色的实际渲染仍待验证。
+
+2026-12-10，修复 WinUI 0.4.5 安装包的控制台启动崩溃。旧发布输出漏掉 `App.xbf` 和 `Airhand.WinUI.pri`，覆盖安装后新版程序读取旧资源，初始化时找不到 `ConsoleSectionIconStyle`。发布目标现包含这两个文件，安装包生成前检查文件并运行后台控制台启动验证。用旧资源在隔离目录复现异常，从新安装包解出的程序通过控制台和设置页初始化及服务入口自检。
 
 2026-12-04实施后：`client-windows/`是可运行实验，旧客户端入口仍保留。首轮规格检查当时因 `native/viewer.cpp` 和 `tests/native-color.cpp` 报告两条有意源漂移；后续8条及本轮结果见11/12，未重采历史hash。完整命令、日志、实机截图、失败复核与下一步见10，不要重新把本阶段当成尚无工程或只有空壳。
 

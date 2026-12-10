@@ -29,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -61,6 +62,8 @@ import kotlinx.coroutines.withContext
  */
 class MainActivity : ComponentActivity() {
     private val tab = mutableIntStateOf(TAB_CONNECT)
+    private val pendingInvite = mutableStateOf<InviteRequest?>(null)
+    private var inviteSeq = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,19 +72,39 @@ class MainActivity : ComponentActivity() {
             finish()
             return
         }
-        intent?.let { tab.intValue = it.getIntExtra(EXTRA_TAB, tab.intValue) }
+        handleIntent(intent)
         enableEdgeToEdge()
         setContent {
             AirhandTheme {
-                PhoneHome(tab.intValue) { tab.intValue = it }
+                PhoneHome(
+                    tab = tab.intValue,
+                    invite = pendingInvite.value,
+                    onInviteHandled = { pendingInvite.value = null },
+                    onTab = { tab.intValue = it },
+                )
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.hasExtra(EXTRA_TAB)) tab.intValue = intent.getIntExtra(EXTRA_TAB, TAB_CONNECT)
+        setIntent(intent)
+        handleIntent(intent)
     }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.hasExtra(EXTRA_TAB)) tab.intValue = intent.getIntExtra(EXTRA_TAB, TAB_CONNECT)
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null && data.scheme == "airhand") {
+                tab.intValue = TAB_CONNECT
+                pendingInvite.value = InviteRequest(++inviteSeq, data.toString())
+            }
+        }
+    }
+
+    data class InviteRequest(val seq: Int, val raw: String)
 
     companion object {
         const val EXTRA_TAB = "tab"
@@ -92,7 +115,12 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
+private fun PhoneHome(
+    tab: Int,
+    invite: MainActivity.InviteRequest?,
+    onInviteHandled: () -> Unit,
+    onTab: (Int) -> Unit,
+) {
     val app = AirhandApp.instance
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -187,7 +215,13 @@ private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
         when (tab) {
             MainActivity.TAB_SHARE -> ShareTab(m, snackbar)
             MainActivity.TAB_SETTINGS -> SettingsTab(m, snackbar)
-            else -> ConnectTab(m, snackbar, onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) })
+            else -> ConnectTab(
+                m,
+                snackbar,
+                onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) },
+                invite = invite,
+                onInviteHandled = onInviteHandled,
+            )
         }
     }
 }

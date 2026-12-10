@@ -47,7 +47,11 @@
     <string name="connect_title">Connect to a device</string>
     <string name="connect_hint">Enter the 6-digit control code shown in Airhand on the other device</string>
     <string name="connect_paste">Paste code</string>
-    <string name="connect_no_code_in_clipboard">There\'s no control code on the clipboard</string>
+    <string name="connect_no_code_in_clipboard">There\'s no control code or invite link on the clipboard</string>
+    <string name="connect_invalid_invite">Invalid connection invite link</string>
+    <string name="connect_invite_filled">Control code filled in, tap Connect to start</string>
+    <string name="connect_invite_filled_with_pairing">Control code and pairing code filled in, tap Connect to start</string>
+    <string name="connect_pairing_imported">Pairing code imported</string>
     <string name="my_devices">My devices</string>
     <string name="my_devices_empty">Devices you connect to are saved here, so next time it\'s a single tap</string>
     <string name="device_waiting">Offline · connects automatically when it\'s back</string>
@@ -66,8 +70,8 @@
     <string name="share_cancelled">Cancelled, sharing didn\'t start</string>
     <string name="share_your_code">Your control code</string>
     <string name="share_ready">Waiting for someone to connect</string>
-    <string name="share_code_message">Connect to my phone with Airhand, control code: %1$s</string>
-    <string name="share_codes_message">Connect to my phone with Airhand, control code: %1$s, pairing code (only needed the first time): %2$s</string>
+    <string name="share_code_message">Connect to my phone with Airhand, control code: %1$s\nCopy %2$s and open Airhand to connect</string>
+    <string name="share_codes_message">Connect to my phone with Airhand, control code: %1$s, pairing code (only needed the first time): %2$s\nCopy %3$s and open Airhand to connect</string>
     <string name="share_pairing">Pairing code</string>
     <string name="share_pairing_desc">A device connecting for the first time also needs this code. Once paired, the control code alone is enough</string>
     <string name="share_pairing_locked">Pairing is paused after too many wrong codes. Pick a new pairing code to allow pairing again</string>

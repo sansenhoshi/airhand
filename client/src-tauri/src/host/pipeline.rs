@@ -223,6 +223,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     let mut cursor_pending = false;
     let mut last_frame: Option<Arc<Frame>> = None;
     let mut pacer = Pacer::new(settings.fps);
+    // 本路编码器在实际采样窗口内输出的纯视频字节。
+    let mut encoded_bytes = 0u64;
+    let mut rate_logged = Instant::now();
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
     {
         #[cfg(windows)]
@@ -276,7 +279,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 ctrl.flow.set_target(settings.bitrate_kbps, settings.adaptive);
             }
             if let Some(e) = &mut enc {
-                e.set_bitrate(ctrl.flow.bitrate_kbps());
+                e.set_bitrate(ctrl.flow.bitrate_kbps(), settings.bitrate_kbps);
                 // 需要重建编码器（例如换了编码格式）：用上一帧马上重建，画面静止时也立即生效，
                 // 控制端也能马上收到新的 HostMsg::Encoder（界面上显示的是实际在用的格式）
                 if let Some(f) = &last_frame
@@ -365,9 +368,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
 
         // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻
         let wait = pacer.wait(Instant::now());
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
+        super::pace::sleep(wait);
         // 在途控制：网络跟不上时在这里等待（期间新的画面会覆盖旧画面，不会排队）
         while !ctrl
             .flow
@@ -422,8 +423,8 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             }
         }
         let e = enc.as_mut().unwrap();
-        // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的
-        e.set_bitrate(ctrl.flow.bitrate_kbps());
+        // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的。峰值以画质设置里的码率为上限
+        e.set_bitrate(ctrl.flow.bitrate_kbps(), settings.bitrate_kbps);
         // 参考帧：控制端等不到帧时从它有的长期参考帧恢复（做不到就编关键帧），平时隔一阵标一个长期参考帧
         let plan = {
             #[cfg(windows)]
@@ -459,6 +460,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     break;
                 }
                 let size = media::HEADER_LEN + ef.data.len();
+                encoded_bytes += ef.data.len() as u64;
                 if size > media::MAX_VIDEO_PACKET {
                     notice(Notice::CaptureFailed {
                         detail: "encoded frame exceeds the video budget".into(),
@@ -522,6 +524,27 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 drop_encoder(&mut enc);
                 ctrl.force_key.store(true, Ordering::Release);
             }
+        }
+        let now = Instant::now();
+        if now.duration_since(rate_logged) >= Duration::from_secs(1) {
+            let bytes = std::mem::take(&mut encoded_bytes);
+            let secs = now.duration_since(rate_logged).as_secs_f64().max(0.001);
+            let encoder = enc
+                .as_ref()
+                .map(|e| e.info().name.clone())
+                .unwrap_or_default();
+            info!(
+                stream,
+                screen,
+                stats_window_ms = secs * 1000.0,
+                video_kbps = bytes as f64 * 8.0 / 1000.0 / secs,
+                target_kbps = settings.bitrate_kbps,
+                applied_kbps = ctrl.flow.bitrate_kbps(),
+                adaptive = settings.adaptive,
+                encoder = %encoder,
+                "encoder video bitrate"
+            );
+            rate_logged = now;
         }
         last_frame = Some(frame);
     }

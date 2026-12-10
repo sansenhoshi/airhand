@@ -17,7 +17,6 @@ $cases=@(
  @{name='connect-narrow';page='connect';theme='light';w=720;h=520},
  @{name='connect-wide';page='devices';theme='light';w=1200;h=850},
  @{name='pairing';page='pairing';theme='light';w=900;h=800},
- @{name='import';page='import';theme='light';w=900;h=850},
  @{name='local';page='local';theme='light';w=900;h=700},
  @{name='device';page='device';theme='light';w=1000;h=750},
  @{name='confirm';page='confirm';theme='light';w=900;h=700},

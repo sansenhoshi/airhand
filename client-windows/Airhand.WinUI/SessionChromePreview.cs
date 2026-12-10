@@ -26,17 +26,9 @@ internal sealed partial class VideoWindow
             await CaptureTreeAsync(root, Path.ChangeExtension(evidence, ".main.png"));
             var quality = controlCenterBranches["quality"];
             await ExpandMenuAsync(quality);
-            Check(quality.Items.Contains(controlCenterBranches["quality-resolution"]) && controlCenterBranches["quality-resolution"].Text == "传输分辨率", "stream resolution is promoted directly to the quality menu without short-edge jargon");
-            Check(quality.Items.Contains(controlCenterBranches["quality-custom"]), "quality includes an actual custom submenu");
-            var rates = quality.Items.OfType<RadioMenuFlyoutItem>().Where(i => i.GroupName.EndsWith("fps", StringComparison.Ordinal)).ToArray();
-            CheckMarkerAlignment(rates[0], controlCenterBranches["quality-custom"]);
-            CheckMarkerAlignment(rates[0], controlCenterBranches["quality-resolution"]);
-            Check(rates.Any(i => i.Text == "120 帧") && rates.All(i => i.Text != "144 帧"), "frame-rate menu uses supported protocol values");
-            await ExpandMenuAsync(controlCenterBranches["quality-custom"]);
-            var custom = controlCenterBranches["quality-custom"];
-            Check(!custom.Items.Contains(controlCenterBranches["quality-resolution"]), "stream resolution is no longer buried at level 4 inside custom");
-            Check(custom.Items.OfType<MenuFlyoutControlItem>().Any(i => i.Text == "自定义码率") && custom.Items.OfType<MenuFlyoutControlItem>().Any(i => i.Text == "自定义帧率"), "custom contains bitrate and numeric frame-rate editors");
-            await CaptureTreeAsync(MenuPresenter(custom.Items[0]), Path.ChangeExtension(evidence, ".custom.png"));
+            CheckQualityMenuGroups(quality, Check);
+            CheckMarkerAlignment(quality.Items.OfType<RadioMenuFlyoutItem>().First(), controlCenterBranches["quality-resolution"]);
+            await CaptureTreeAsync(MenuPresenter(quality.Items[0]), Path.ChangeExtension(evidence, ".quality.png"));
             var window = controlCenterBranches["window"];
             var zoomMenu = window.Items.OfType<MenuFlyoutSubItem>().Single(i => i.Text == "本地放大");
             Check(zoomMenu.Items.OfType<RadioMenuFlyoutItem>().Select(i => i.Text).SequenceEqual(new[] { "150%", "200%", "250%", "300%", "350%", "400%" }), "viewport menu retains every Tauri magnification step");
@@ -179,6 +171,19 @@ internal sealed partial class VideoWindow
         double backgroundLight = Luminance(bg.R, bg.G, bg.B);
         double textLight = Luminance(bg.R + (fg.R - bg.R) * alpha, bg.G + (fg.G - bg.G) * alpha, bg.B + (fg.B - bg.B) * alpha);
         return (Math.Max(textLight, backgroundLight) + 0.05) / (Math.Min(textLight, backgroundLight) + 0.05) >= 4.5;
+    }
+    private static void CheckQualityMenuGroups(MenuFlyoutSubItem quality, Action<bool, string> check)
+    {
+        var rows = quality.Items.ToArray();
+        check(rows.Length == 16 && rows.Take(5).All(row => row is RadioMenuFlyoutItem) &&
+            rows[5] is MenuFlyoutSeparator && rows[12] is MenuFlyoutSeparator,
+            "quality starts with five presets and uses two separators");
+        check(rows[6] is MenuFlyoutControlItem { Tag: Grid bitrateRow } && bitrateRow.Children.OfType<Slider>().Count() == 1 &&
+            rows.Skip(7).Take(5).OfType<RadioMenuFlyoutItem>().Select(row => row.Text).SequenceEqual(new[] { "24 帧", "30 帧", "60 帧", "90 帧", "120 帧" }),
+            "the middle group has the inline bitrate slider and only the five fixed frame rates");
+        check(rows[13] is MenuFlyoutSubItem { Text: "编码格式" } &&
+            rows[14] is MenuFlyoutSubItem { Text: "传输分辨率" } && rows[15] is ToggleMenuFlyoutItem { Text: "自适应码率" },
+            "the bottom group ends with stream resolution and adaptive bitrate after codec");
     }
     private static MenuFlyoutPresenter MenuPresenter(DependencyObject item)
     {

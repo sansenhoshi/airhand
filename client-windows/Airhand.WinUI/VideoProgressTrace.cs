@@ -29,6 +29,16 @@ internal sealed class VideoProgressTrace(ulong route, long startedMs)
                 if (queued) { ++accepted; lastAccepted = sequence; }
             }
         }
+        internal void NoteBatch(uint sequence, uint receivedDelta, uint acceptedDelta, uint blockedDelta)
+        {
+            if (receivedDelta == 0) return;
+            lock (gate)
+            {
+                received += receivedDelta; lastSequence = sequence;
+                if (blockedDelta != 0) fenced += blockedDelta;
+                if (acceptedDelta != 0) { accepted += acceptedDelta; lastAccepted = sequence; }
+            }
+        }
         internal VideoPacketProgress Read()
         {
             lock (gate) return new(received, accepted, fenced, lastSequence, lastAccepted);
@@ -43,6 +53,11 @@ internal sealed class VideoProgressTrace(ulong route, long startedMs)
     {
         if (packetRoute != Route || stream > 1) return;
         (stream == 0 ? stream0 : stream1).Note(sequence, queued, blocked);
+    }
+    internal void NoteBatch(ulong packetRoute, uint stream, uint sequence, uint receivedDelta, uint acceptedDelta, uint blockedDelta)
+    {
+        if (packetRoute != Route || stream > 1) return;
+        (stream == 0 ? stream0 : stream1).NoteBatch(sequence, receivedDelta, acceptedDelta, blockedDelta);
     }
     internal VideoPacketProgress Stream0 => stream0.Read();
     internal VideoPacketProgress Stream1 => stream1.Read();

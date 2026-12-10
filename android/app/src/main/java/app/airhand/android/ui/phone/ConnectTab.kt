@@ -76,6 +76,7 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
+import app.airhand.android.core.ConnectionShare
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.SavedDevice
@@ -83,6 +84,7 @@ import app.airhand.android.ui.CodeInput
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
 import app.airhand.android.ui.Logo
+import app.airhand.android.ui.MainActivity
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.SectionTitle
@@ -102,7 +104,13 @@ import kotlinx.coroutines.launch
  * 连接的过程和远程画面一样留在这一页。同一时间一个终端，和远程画面互不影响。
  */
 @Composable
-fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: () -> Unit) {
+fun ConnectTab(
+    modifier: Modifier,
+    snackbar: SnackbarHostState,
+    onOpenSettings: () -> Unit,
+    invite: MainActivity.InviteRequest? = null,
+    onInviteHandled: () -> Unit = {},
+) {
     val app = AirhandApp.instance
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -116,6 +124,8 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     val termPhase = terminal?.phase?.collectAsState()?.value
 
     var code by rememberSaveable { mutableStateOf("") }
+    var importedCode by rememberSaveable { mutableStateOf<String?>(null) }
+    var importedPairing by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var errorCode by remember { mutableStateOf<String?>(null) }
     var serverDetails by remember { mutableStateOf(false) }
@@ -129,17 +139,47 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     var selected by remember { mutableStateOf<SavedDevice?>(null) }
     val clipHasText = rememberClipHasText()
 
+    fun pairingFor(parsedCode: String): String? = importedPairing?.takeIf { importedCode == parsedCode }
+
+    LaunchedEffect(invite?.seq) {
+        val req = invite ?: return@LaunchedEffect
+        onInviteHandled()
+        val parsed = ConnectionShare.parse(req.raw)
+        if (parsed == null) {
+            error = ctx.getString(R.string.connect_invalid_invite)
+            errorCode = null
+            return@LaunchedEffect
+        }
+        code = parsed.code
+        importedCode = if (parsed.pairing != null) parsed.code else null
+        importedPairing = parsed.pairing
+        error = null
+        errorCode = null
+        val msg = if (parsed.pairing != null) R.string.connect_invite_filled_with_pairing else R.string.connect_invite_filled
+        snackbar.showSnackbar(ctx.getString(msg))
+    }
+
     // 第一次连接失败：在原地显示原因，会话作废
     LaunchedEffect(session, phase) {
         val s = session ?: return@LaunchedEffect
         if (phase is RemoteSession.Phase.Failed) {
             error = Messages.problem(ctx, phase.reason)
             errorCode = s.code
-            if (phase.reason.needsPairing) askUser = Triple(s.code, phase.reason, false)
+            if (phase.reason.needsPairing) {
+                if (importedCode == s.code) {
+                    importedCode = null
+                    importedPairing = null
+                }
+                askUser = Triple(s.code, phase.reason, false)
+            }
             app.endSession(s)
         }
         // 连上了：这台已经在“我的设备”里，输入框清空
-        if (phase is RemoteSession.Phase.Live && Code.parse(code) == s.code) code = ""
+        if (phase is RemoteSession.Phase.Live && Code.parse(code) == s.code) {
+            code = ""
+            importedCode = null
+            importedPairing = null
+        }
     }
     // 终端也一样
     LaunchedEffect(terminal, termPhase) {
@@ -147,13 +187,23 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (termPhase is RemoteSession.Phase.Failed) {
             error = Messages.problem(ctx, termPhase.reason)
             errorCode = t.code
-            if (termPhase.reason.needsPairing) askUser = Triple(t.code, termPhase.reason, true)
+            if (termPhase.reason.needsPairing) {
+                if (importedCode == t.code) {
+                    importedCode = null
+                    importedPairing = null
+                }
+                askUser = Triple(t.code, termPhase.reason, true)
+            }
             app.endTerminal(t)
         }
-        if (termPhase is RemoteSession.Phase.Live && Code.parse(code) == t.code) code = ""
+        if (termPhase is RemoteSession.Phase.Live && Code.parse(code) == t.code) {
+            code = ""
+            importedCode = null
+            importedPairing = null
+        }
     }
 
-    fun connect(c: String) {
+    fun connect(c: String, pairing: String? = null) {
         val parsed = Code.parse(c)
         if (parsed == null) {
             error = ctx.getString(R.string.problem_invalid_code)
@@ -166,12 +216,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (cur != null && cur.code == parsed && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
         error = null
         errorCode = null
-        app.startSession(parsed, viewOnly = false)
+        app.startSession(parsed, viewOnly = false, pairing = pairing ?: pairingFor(parsed))
         focus.clearFocus()
     }
 
     /** 在这台电脑上开远程终端。已经开着它的就回到终端；开着别的先问一下（[replacing]） */
-    fun openTerminal(c: String, confirmed: Boolean = false) {
+    fun openTerminal(c: String, confirmed: Boolean = false, pairing: String? = null) {
         val parsed = Code.parse(c)
         if (parsed == null) {
             error = ctx.getString(R.string.problem_invalid_code)
@@ -192,7 +242,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         }
         error = null
         errorCode = null
-        app.startTerminal(parsed)
+        app.startTerminal(parsed, pairing = pairing ?: pairingFor(parsed))
         focus.clearFocus()
     }
 
@@ -204,7 +254,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     // 输满控制码、粘贴控制码时怎么连：跟着最近一次点的是"终端"还是"连接"（实心的按钮就是它）
     val preferTerminal = app.settings.flow.collectAsState().value.preferTerminal
     val codeFocus = remember { FocusRequester() }
-    fun go(c: String) = if (preferTerminal) openTerminal(c) else connect(c)
+    fun go(c: String, pairing: String? = null) = if (preferTerminal) openTerminal(c, pairing = pairing) else connect(c, pairing = pairing)
 
     /** 点了"终端" / "连接"：记住这种连法；控制码输满了就连，没输满就回到输入框（输满时按这种连法连） */
     fun choose(terminalMode: Boolean) {
@@ -252,6 +302,10 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                         value = code,
                         onValueChange = {
                             code = it
+                            if (importedCode != null && it != importedCode) {
+                                importedCode = null
+                                importedPairing = null
+                            }
                             if (errorCode != null) {
                                 error = null
                                 errorCode = null
@@ -263,6 +317,14 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                         modifier = Modifier.fillMaxWidth(),
                         focusRequester = codeFocus,
                     )
+                    AnimatedVisibility(importedPairing != null && importedCode == code && error == null) {
+                        Text(
+                            stringResource(R.string.connect_pairing_imported),
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 10.dp),
+                        )
+                    }
                     AnimatedVisibility(error != null && (errorCode == null || errorCode == code || code.isEmpty())) {
                         Text(
                             error ?: "",
@@ -275,10 +337,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                     if (clipHasText && busyCode == null && termBusyCode == null) {
                         TextButton(
                             onClick = {
-                                val found = Code.find(app.clipboard.read())
+                                val found = ConnectionShare.find(app.clipboard.read())
                                 if (found != null) {
-                                    code = found
-                                    go(found)
+                                    code = found.code
+                                    importedCode = if (found.pairing != null) found.code else null
+                                    importedPairing = found.pairing
+                                    go(found.code, found.pairing)
                                 } else {
                                     scope.launch { snackbar.showSnackbar(ctx.getString(R.string.connect_no_code_in_clipboard)) }
                                 }

@@ -20,6 +20,13 @@ internal sealed class CursorPolicyTrace(ulong route, uint stream, long startedMs
         if (key) Interlocked.Increment(ref keys);
         if (blocked) Interlocked.Increment(ref fenced);
     }
+    internal void NoteBatch(ulong packetRoute, uint packetStream, uint batchPackets, uint batchKeys, uint batchBlocked)
+    {
+        if (!Matches(packetRoute, packetStream) || batchPackets == 0) return;
+        Interlocked.Add(ref packets, batchPackets);
+        if (batchKeys != 0) Interlocked.Add(ref keys, batchKeys);
+        if (batchBlocked != 0) Interlocked.Add(ref fenced, batchBlocked);
+    }
     internal (long Packets, long Keys, long Fenced) Counts()
     {
         long k = Interlocked.Read(ref keys), f = Interlocked.Read(ref fenced);

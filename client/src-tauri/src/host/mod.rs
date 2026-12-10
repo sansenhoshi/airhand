@@ -75,7 +75,11 @@ pub(crate) fn missing_permissions() -> (bool, bool) {
         let p = macos::permissions();
         (!p.screen, !p.input)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        (false, input::windows_uipi_blocked())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         (false, false)
     }

@@ -41,7 +41,7 @@ internal sealed partial class VideoWindow
         return value;
     }
     private readonly TextBlock overlayText = new() { Text = "正在连接远程设备…", FontSize = 15, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 320 };
-    private readonly Border sessionOverlay = new() { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(14), Padding = new Thickness(28), MaxWidth = 400 };
+    private readonly Grid sessionOverlay = new();
     private Grid? sessionToolbar;
     private Grid? sessionCaptionBackground;
     private FrameworkElement? sessionIdentity;
@@ -127,8 +127,8 @@ internal sealed partial class VideoWindow
         trigger.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(trigger, 3); chrome.Children.Add(trigger);
         var flyout = controlCenterFlyout = new MenuFlyout { MenuFlyoutPresenterStyle = controlMenuPresenterStyle };
-        flyout.Opening += (_, _) => { chromeMenuOpen = true; ReleaseInput(); BuildControlCenter(flyout); };
-        flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed) trigger.Focus(FocusState.Programmatic); };
+        flyout.Opening += (_, _) => { chromeMenuOpen = true; HideNativeViewport(); ReleaseInput(); BuildControlCenter(flyout); };
+        flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed) trigger.Focus(FocusState.Programmatic); UpdateNativeViewport(); };
         // Use AppWindow's native standard 32 DIP caption and explicit passthrough regions.
         // Do not mix this with Window.SetTitleBar's separate XAML region tracker.
         trigger.Flyout = flyout; ExtendsContentIntoTitleBar = true; AppWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Standard;
@@ -140,9 +140,23 @@ internal sealed partial class VideoWindow
             LayoutSessionChrome();
         };
         UpdateStatisticsDescription();
-        sessionOverlay.Style = (Style)Application.Current.Resources["SessionNoticeSurfaceStyle"];
         var overlay = new StackPanel { Spacing = 18, HorizontalAlignment = HorizontalAlignment.Center }; overlay.Children.Add(Ui.Icon("display", 28)); overlay.Children.Add(overlayText);
-        overlay.Children.Add(BuildRetryButtons()); sessionOverlay.Child = overlay;
+        overlay.Children.Add(BuildRetryButtons());
+        sessionOverlay.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(128, 0, 0, 0)),
+            IsHitTestVisible = false
+        });
+        sessionOverlay.Children.Add(new Border
+        {
+            Style = (Style)Application.Current.Resources["SessionNoticeSurfaceStyle"],
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(28),
+            MaxWidth = 400,
+            Child = overlay
+        });
         sessionToolbar = chrome; return chrome;
     }
     private void PrepareMenuRow(MenuFlyoutItemBase item)
@@ -264,7 +278,7 @@ internal sealed partial class VideoWindow
         audioEnabled = value.Audio; playbackVolume = value.Volume;
         clipboardEnabled = value.ClipboardSync;
         viewportFit = value.Fit; viewportZoom = value.Fit ? 1 : value.Zoom;
-        mouseMode = value.Mouse; inputPolicy.OnModeChanged();
+        mouseMode = value.Mouse; ResetPointerMode();
         showCursorInFrame = value.ShowCursorInFrame;
         UpdateCursorVisual();
         ApplyVideoViewport();
@@ -273,6 +287,7 @@ internal sealed partial class VideoWindow
     {
         ReleaseInput(); isFullScreen = !isFullScreen; AppWindow.SetPresenter(isFullScreen ? Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen : Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
         LayoutSessionChrome();
+        UpdateNativeViewport();
     }
     internal void SetIdentity(string code, string? safety)
     {
@@ -343,7 +358,7 @@ internal sealed partial class VideoWindow
         tipDeviceValue.Text = SessionTelemetry.FormatDeviceSummary(remoteName.Text, reportedDeviceName);
         tipCodeValue.Text = string.IsNullOrWhiteSpace(remoteCode.Text) ? "—" : remoteCode.Text;
         tipLinkValue.Text = telemetry.Link;
-        tipPerfValue.Text = telemetry.Statistics;
+        tipPerfValue.Text = telemetry.HoverStatistics;
         tipEncoderValue.Text = telemetry.Encoder;
         tipLossValue.Text = telemetry.LossSummary;
         if (sessionMetrics is null) return;
@@ -364,6 +379,7 @@ internal sealed partial class VideoWindow
         flyout.Opening += (_, _) =>
         {
             chromeMenuOpen = true;
+            HideNativeViewport();
             ReleaseInput();
             FitPanel();
             host.SizeChanged += OnHostSizeChanged;

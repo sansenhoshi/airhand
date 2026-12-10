@@ -5,7 +5,7 @@
 #include <commctrl.h>
 #include <d3d11_1.h>
 #include <d3d10.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -24,7 +24,22 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+struct UniqueWinHandle {
+    HANDLE h = nullptr;
+    UniqueWinHandle() = default;
+    ~UniqueWinHandle() { reset(); }
+    UniqueWinHandle(const UniqueWinHandle&) = delete;
+    UniqueWinHandle& operator=(const UniqueWinHandle&) = delete;
+    UniqueWinHandle(UniqueWinHandle&& other) noexcept : h(other.h) { other.h = nullptr; }
+    UniqueWinHandle& operator=(UniqueWinHandle&& other) noexcept {
+        if (this != &other) { reset(); h = other.h; other.h = nullptr; }
+        return *this;
+    }
+    void reset() noexcept { if (h) { CloseHandle(h); h = nullptr; } }
+};
 
 using Microsoft::WRL::ComPtr;
 using Callback = void (*)(void*, unsigned, unsigned, unsigned, const char*);
@@ -73,9 +88,15 @@ struct Graphics {
     // legacy HWND path continues to query its client rectangle below.
     bool composition = false;
     UINT surfaceWidth = 1280, surfaceHeight = 720;
+    UINT swapFlags = 0;
+    UINT presentFlags = 0;
+    UniqueWinHandle latencyWaitable;
     std::array<float, 4> crop{0, 0, 1, 1};
+    std::vector<std::tuple<ID3D11Texture2D*, UINT, ComPtr<ID3D11VideoProcessorInputView>>> inputViews;
+    std::vector<std::pair<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorOutputView>>> outputViews;
 
     void initialize(HWND window = nullptr, bool forComposition = false) {
+        inputViews.clear(); outputViews.clear(); latencyWaitable.reset(); swapFlags = presentFlags = 0;
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "D3D11CreateDevice");
@@ -107,9 +128,16 @@ struct Graphics {
         description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         if (composition) {
-            description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             description.Scaling = DXGI_SCALING_STRETCH;
+            description.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            swapFlags = description.Flags;
             check(factory->CreateSwapChainForComposition(device.Get(), &description, nullptr, &swap), "CreateSwapChainForComposition");
+            ComPtr<IDXGISwapChain2> chain2;
+            if (SUCCEEDED(swap.As(&chain2))) {
+                chain2->SetMaximumFrameLatency(1);
+                latencyWaitable.h = chain2->GetFrameLatencyWaitableObject();
+            }
         } else {
             check(factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &swap), "CreateSwapChainForHwnd");
             factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
@@ -122,11 +150,26 @@ struct Graphics {
         UINT w = composition ? surfaceWidth : std::max<LONG>(1, client.right);
         UINT h = composition ? surfaceHeight : std::max<LONG>(1, client.bottom);
         if (w == width && h == height) return false;
+        inputViews.clear(); outputViews.clear();
         processor.Reset(); enumeration.Reset();
         context->OMSetRenderTargets(0, nullptr, nullptr);
-        check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0), "ResizeBuffers");
+        check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, swapFlags), "ResizeBuffers");
         width = w; height = h;
         return true;
+    }
+    void useSurface(const ComPtr<IDXGISwapChain1>& surface, UINT flags, UINT presentOptions) {
+        inputViews.clear();
+        outputViews.clear();
+        processor.Reset();
+        enumeration.Reset();
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        swap = surface;
+        swapFlags = flags;
+        presentFlags = presentOptions;
+        DXGI_SWAP_CHAIN_DESC1 description{};
+        check(swap->GetDesc1(&description), "GetDesc1");
+        width = description.Width;
+        height = description.Height;
     }
     RECT destination(UINT sourceWidth, UINT sourceHeight) const {
         double scale = std::min(double(width) / sourceWidth, double(height) / sourceHeight);
@@ -138,6 +181,7 @@ struct Graphics {
         resize();
         D3D11_TEXTURE2D_DESC input{}; texture->GetDesc(&input);
         if (!processor || inputWidth != input.Width || inputHeight != input.Height) {
+            inputViews.clear(); outputViews.clear();
             processor.Reset(); enumeration.Reset();
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
             content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -173,34 +217,52 @@ struct Graphics {
             }
             inputWidth = input.Width; inputHeight = input.Height; ++processorCreations;
         }
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
-        inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        inputDescription.Texture2D.ArraySlice = slice / std::max(1u, input.MipLevels);
-        inputDescription.Texture2D.MipSlice = slice % std::max(1u, input.MipLevels);
         ComPtr<ID3D11VideoProcessorInputView> inputView;
-        check(video->CreateVideoProcessorInputView(texture, enumeration.Get(), &inputDescription, &inputView), "CreateVideoProcessorInputView");
+        for (const auto& entry : inputViews) {
+            if (std::get<0>(entry) == texture && std::get<1>(entry) == slice) {
+                inputView = std::get<2>(entry);
+                break;
+            }
+        }
+        if (!inputView) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
+            inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            inputDescription.Texture2D.ArraySlice = slice / std::max(1u, input.MipLevels);
+            inputDescription.Texture2D.MipSlice = slice % std::max(1u, input.MipLevels);
+            check(video->CreateVideoProcessorInputView(texture, enumeration.Get(), &inputDescription, &inputView), "CreateVideoProcessorInputView");
+            if (inputViews.size() >= 32) inputViews.erase(inputViews.begin());
+            inputViews.emplace_back(texture, slice, inputView);
+        }
         ComPtr<ID3D11Texture2D> back;
         check(swap->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer");
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDescription{};
-        outputDescription.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11VideoProcessorOutputView> outputView;
-        check(video->CreateVideoProcessorOutputView(back.Get(), enumeration.Get(), &outputDescription, &outputView), "CreateVideoProcessorOutputView");
-        ComPtr<ID3D11RenderTargetView> renderTarget;
-        check(device->CreateRenderTargetView(back.Get(), nullptr, &renderTarget), "CreateRenderTargetView");
-        const float black[] = {0, 0, 0, 1};
-        context->ClearRenderTargetView(renderTarget.Get(), black);
+        for (const auto& entry : outputViews) {
+            if (entry.first == back.Get()) {
+                outputView = entry.second;
+                break;
+            }
+        }
+        if (!outputView) {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDescription{};
+            outputDescription.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            check(video->CreateVideoProcessorOutputView(back.Get(), enumeration.Get(), &outputDescription, &outputView), "CreateVideoProcessorOutputView");
+            if (outputViews.size() >= 4) outputViews.erase(outputViews.begin());
+            outputViews.emplace_back(back.Get(), outputView);
+        }
         RECT source{LONG(crop[0]*sourceWidth), LONG(crop[1]*sourceHeight), LONG(crop[2]*sourceWidth), LONG(crop[3]*sourceHeight)};
         RECT dest = embedded ? RECT{0, 0, LONG(width), LONG(height)} : destination(sourceWidth, sourceHeight);
+        RECT targetRect{0, 0, LONG(width), LONG(height)};
         videoContext->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
         videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &dest);
+        videoContext->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &targetRect);
         D3D11_VIDEO_COLOR color{};
-        color.RGBA.A = 1;
+        color.RGBA.A = 1.0f;
         videoContext->VideoProcessorSetOutputBackgroundColor(processor.Get(), FALSE, &color);
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = inputView.Get();
         check(videoContext->VideoProcessorBlt(processor.Get(), outputView.Get(), 0, 1, &stream), "VideoProcessorBlt");
-        if (display) check(swap->Present(0, 0), "Present");
+        if (display) check(swap->Present(0, presentFlags), "Present");
     }
 };
 
@@ -210,6 +272,64 @@ static GUID subtype(unsigned codec) {
     return MFVideoFormat_H264;
 }
 
+struct DecoderWakeState {
+    std::mutex lock;
+    ComPtr<IMFAsyncResult> result;
+    bool pending = false, armed = false, closed = false;
+    std::mutex* hostMutex = nullptr;
+    std::condition_variable* hostWake = nullptr;
+    std::atomic<bool> ready{false};
+};
+
+class DecoderEventCallback final : public IMFAsyncCallback {
+    std::atomic<ULONG> refs{1};
+    std::shared_ptr<DecoderWakeState> state;
+public:
+    explicit DecoderEventCallback(std::shared_ptr<DecoderWakeState> s) : state(std::move(s)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IMFAsyncCallback)) {
+            *out = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs;
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* res) override {
+        std::mutex* hm = nullptr;
+        std::condition_variable* hw = nullptr;
+        {
+            std::lock_guard g(state->lock);
+            if (state->closed) return S_OK;
+            state->result = res;
+            state->pending = true;
+            state->armed = false;
+            state->ready.store(true, std::memory_order_release);
+            hm = state->hostMutex;
+            hw = state->hostWake;
+        }
+        if (hm && hw) {
+            { std::lock_guard g(*hm); }
+            hw->notify_one();
+        }
+        return S_OK;
+    }
+};
+
+struct InputSampleSlot {
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    DWORD capacity = 0;
+};
+
 struct Decoder {
     Graphics* graphics = nullptr;
     ComPtr<IMFTransform> transform;
@@ -218,6 +338,61 @@ struct Decoder {
     unsigned codec = ~0u;
     unsigned requestedInput = 0;
     bool asynchronous = false;
+    std::mutex* hostMutex = nullptr;
+    std::condition_variable* hostWake = nullptr;
+    std::shared_ptr<DecoderWakeState> wakeState;
+    ComPtr<IMFAsyncCallback> wakeCallback;
+    std::array<InputSampleSlot, 8> samplePool{};
+
+    ~Decoder() { detachWake(); }
+    Decoder() = default;
+    Decoder(const Decoder&) = delete;
+    Decoder& operator=(const Decoder&) = delete;
+    Decoder(Decoder&& other) noexcept { *this = std::move(other); }
+    Decoder& operator=(Decoder&& other) noexcept {
+        if (this != &other) {
+            detachWake();
+            graphics = other.graphics;
+            transform = std::move(other.transform);
+            events = std::move(other.events);
+            width = other.width; height = other.height;
+            codec = other.codec; requestedInput = other.requestedInput;
+            asynchronous = other.asynchronous;
+            hostMutex = other.hostMutex; hostWake = other.hostWake;
+            wakeState = std::move(other.wakeState);
+            wakeCallback = std::move(other.wakeCallback);
+            samplePool = std::move(other.samplePool);
+            other.graphics = nullptr; other.asynchronous = false; other.requestedInput = 0;
+        }
+        return *this;
+    }
+    void bindWake(std::mutex* m, std::condition_variable* cv) noexcept {
+        hostMutex = m; hostWake = cv;
+    }
+    void detachWake() noexcept {
+        if (wakeState) {
+            std::lock_guard g(wakeState->lock);
+            wakeState->closed = true;
+            wakeState->result.Reset();
+            wakeState->pending = false;
+            wakeState->armed = false;
+            wakeState->ready.store(false, std::memory_order_release);
+        }
+        wakeCallback.Reset();
+        wakeState.reset();
+    }
+    bool hasWakeEvent() const noexcept {
+        return wakeState && wakeState->ready.load(std::memory_order_acquire);
+    }
+    template<class Output> void armWake(Output output) {
+        if (!asynchronous || !events || !wakeState || !wakeCallback) return;
+        pump(output);
+        std::lock_guard g(wakeState->lock);
+        if (wakeState->closed || wakeState->armed || wakeState->pending) return;
+        if (SUCCEEDED(events->BeginGetEvent(wakeCallback.Get(), nullptr))) {
+            wakeState->armed = true;
+        }
+    }
 
     bool outputType() {
         for (DWORD i = 0; i < 64; ++i) {
@@ -235,6 +410,8 @@ struct Decoder {
         return SUCCEEDED(transform->SetOutputType(0, type.Get(), 0));
     }
     void initialize(Graphics& g, unsigned format, UINT w, UINT h) {
+        detachWake();
+        for (auto& slot : samplePool) { slot.sample.Reset(); slot.buffer.Reset(); slot.capacity = 0; }
         transform.Reset(); events.Reset(); requestedInput = 0; asynchronous = false;
         graphics = &g; codec = format; width = w; height = h;
         MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, subtype(format)};
@@ -269,6 +446,12 @@ struct Decoder {
                 outputType();
                 asynchronous = async != 0;
                 if (asynchronous && FAILED(transform.As(&events))) { transform.Reset(); continue; }
+                if (asynchronous && hostMutex && hostWake) {
+                    wakeState = std::make_shared<DecoderWakeState>();
+                    wakeState->hostMutex = hostMutex;
+                    wakeState->hostWake = hostWake;
+                    wakeCallback.Attach(new DecoderEventCallback(wakeState));
+                }
                 transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                 break;
@@ -340,28 +523,90 @@ struct Decoder {
             output(texture.Get(), slice);
         }
     }
+    template<class Output> void handleEvent(IMFMediaEvent* event, Output& output) {
+        MediaEventType type{}; event->GetType(&type);
+        HRESULT status = S_OK; event->GetStatus(&status); check(status, "decoder event");
+        if (type == METransformNeedInput) ++requestedInput;
+        if (type == METransformHaveOutput) drain(output, true);
+    }
     template<class Output> void pump(Output output) {
         if (!events) return;
+        if (wakeState) {
+            ComPtr<IMFAsyncResult> asyncRes;
+            {
+                std::lock_guard g(wakeState->lock);
+                if (wakeState->pending) {
+                    asyncRes = std::move(wakeState->result);
+                    wakeState->pending = false;
+                    wakeState->ready.store(false, std::memory_order_release);
+                } else if (wakeState->armed) {
+                    return;
+                }
+            }
+            if (asyncRes) {
+                ComPtr<IMFMediaEvent> ev;
+                HRESULT hr = events->EndGetEvent(asyncRes.Get(), &ev);
+                check(hr, "decoder EndGetEvent");
+                handleEvent(ev.Get(), output);
+            }
+        }
         for (unsigned n = 0; n < 64; ++n) {
             ComPtr<IMFMediaEvent> event;
             HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
             if (hr == MF_E_NO_EVENTS_AVAILABLE) return;
             check(hr, "decoder GetEvent");
-            MediaEventType type{}; event->GetType(&type);
-            HRESULT status = S_OK; event->GetStatus(&status); check(status, "decoder event");
-            if (type == METransformNeedInput) ++requestedInput;
-            if (type == METransformHaveOutput) drain(output, true);
+            handleEvent(event.Get(), output);
         }
+    }
+    ComPtr<IMFSample> checkoutSample(const BYTE* bytes, size_t len) {
+        const DWORD needed = DWORD(len);
+        ComPtr<IMFSample> sample;
+        ComPtr<IMFMediaBuffer> buffer;
+        for (auto& slot : samplePool) {
+            if (slot.sample) {
+                ULONG rc = slot.sample->AddRef();
+                slot.sample->Release();
+                if (rc == 1) {
+                    if (slot.capacity < needed) {
+                        DWORD cap = std::max<DWORD>(needed, 65536);
+                        slot.buffer.Reset();
+                        check(MFCreateMemoryBuffer(cap, &slot.buffer), "MFCreateMemoryBuffer(pool)");
+                        slot.sample->RemoveAllBuffers();
+                        slot.sample->AddBuffer(slot.buffer.Get());
+                        slot.capacity = cap;
+                    }
+                    sample = slot.sample;
+                    buffer = slot.buffer;
+                    break;
+                }
+            } else {
+                DWORD cap = std::max<DWORD>(needed, 65536);
+                check(MFCreateSample(&slot.sample), "MFCreateSample(pool)");
+                check(MFCreateMemoryBuffer(cap, &slot.buffer), "MFCreateMemoryBuffer(pool)");
+                slot.sample->AddBuffer(slot.buffer.Get());
+                slot.capacity = cap;
+                sample = slot.sample;
+                buffer = slot.buffer;
+                break;
+            }
+        }
+        if (!sample) {
+            check(MFCreateSample(&sample), "MFCreateSample(input)");
+            check(MFCreateMemoryBuffer(needed, &buffer), "MFCreateMemoryBuffer(input)");
+            sample->AddBuffer(buffer.Get());
+        }
+        BYTE* target = nullptr;
+        check(buffer->Lock(&target, nullptr, nullptr), "Lock(input)");
+        memcpy(target, bytes, len);
+        buffer->Unlock();
+        buffer->SetCurrentLength(needed);
+        return sample;
     }
     template<class Output> bool push(const std::vector<BYTE>& data, bool key, uint64_t timestamp, Output output) {
         pump(output);
         if (asynchronous && !requestedInput) return false;
-        ComPtr<IMFSample> sample; MFCreateSample(&sample);
-        ComPtr<IMFMediaBuffer> buffer;
-        check(MFCreateMemoryBuffer(DWORD(data.size()), &buffer), "MFCreateMemoryBuffer(input)");
-        BYTE* target = nullptr; buffer->Lock(&target, nullptr, nullptr);
-        memcpy(target, data.data(), data.size()); buffer->Unlock(); buffer->SetCurrentLength(DWORD(data.size()));
-        sample->AddBuffer(buffer.Get()); sample->SetSampleTime(timestamp * 10); sample->SetSampleDuration(10000000 / 60);
+        ComPtr<IMFSample> sample = checkoutSample(data.data(), data.size());
+        sample->SetSampleTime(timestamp * 10); sample->SetSampleDuration(10000000 / 60);
         sample->SetUINT32(MFSampleExtension_CleanPoint, key);
         HRESULT hr = transform->ProcessInput(0, sample.Get(), 0);
         if (hr == MF_E_NOTACCEPTING) { if (!asynchronous) drain(output); return false; }
@@ -449,6 +694,13 @@ static HCURSOR makeDesktopCursor(const BYTE* pixels, UINT width, UINT height, UI
     // remove entire one-pixel strokes and omit the last row/column after rounding.
     const double sx = double(width) / w, sy = double(height) / h;
     const double area = sx * sy;
+    bool allZeroAlpha = true, anyRgb = false;
+    for (UINT i = 0; i < width * height; ++i) {
+        const BYTE* s = &pixels[i * 4];
+        if (s[3] != 0) { allZeroAlpha = false; break; }
+        if (s[0] | s[1] | s[2]) anyRgb = true;
+    }
+    const bool fixZeroAlpha = allZeroAlpha && anyRgb;
     for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
         const double x0 = x*sx, x1 = (x+1)*sx, y0 = y*sy, y1 = (y+1)*sy;
         double rgba[4]{};
@@ -457,7 +709,8 @@ static HCURSOR makeDesktopCursor(const BYTE* pixels, UINT width, UINT height, UI
             for (UINT ix = UINT(std::floor(x0)); ix < std::min(width, UINT(std::ceil(x1))); ++ix) {
                 double weight = wy * (std::min(x1, double(ix+1)) - std::max(x0, double(ix)));
                 const BYTE* source = &pixels[(iy*width+ix)*4];
-                double alpha = source[3] * weight;
+                const BYTE srcAlpha = (fixZeroAlpha && (source[0] | source[1] | source[2])) ? 255 : source[3];
+                double alpha = srcAlpha * weight;
                 // Filter premultiplied channels so hidden RGB cannot bleed into edges.
                 for (UINT c = 0; c < 3; ++c) rgba[c] += source[c] * alpha / 255.0;
                 rgba[3] += alpha;

@@ -16,6 +16,7 @@
 //! 会话结束时调用 [`Files::close`]：给到一半的、取到一半的都停下（之后的读都是 [`FileError::Closed`]）。
 
 mod fetch;
+mod image;
 mod local;
 mod serve;
 
@@ -23,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_proto::files::{FileEntry, FileError, FileMsg};
+use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
@@ -33,6 +35,7 @@ use crate::tasks::OwnedTask;
 
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
+pub use image::image_matches;
 pub use local::LocalFs;
 
 /// 把文件消息发给对方。被控端经它的 `Outbox`，控制端经命令队列（控制通道）和大块通道
@@ -133,6 +136,11 @@ impl Files {
         (Self(inner), task)
     }
 
+    /// Both endpoint applications support on-demand clipboard image rendering.
+    pub fn supports_image_pull(&self) -> bool {
+        self.0.keys.capabilities & airhand_proto::handshake::CLIPBOARD_IMAGE_PULL != 0
+    }
+
     /// 值得告诉用户的事（只能取一次；控制端交给界面）
     pub fn notices(&self) -> mpsc::UnboundedReceiver<FileNotice> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -143,7 +151,17 @@ impl Files {
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        serve::offer(&self.0, provider)
+        serve::offer(&self.0, provider, None)
+    }
+
+    /// Keep the encoded image in memory and advertise its metadata to a compatible peer.
+    pub fn offer_image(&self, png: Bytes) -> Option<u32> {
+        if !self.supports_image_pull() {
+            return None;
+        }
+        let provider = image::Png::new(png)?;
+        let metadata = provider.metadata.clone();
+        serve::offer(&self.0, Arc::new(provider), Some(metadata))
     }
 
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
@@ -176,6 +194,11 @@ impl Files {
         }
         match msg {
             FileMsg::Offer { clip, items } => return Some(fetch::offered(&self.0, clip, items)),
+            FileMsg::ImageOffer { clip, image } => {
+                if self.supports_image_pull() && image.valid() {
+                    return Some(fetch::offered_image(&self.0, clip, image));
+                }
+            }
             FileMsg::Ready { clip } => {
                 self.0.pending.send_if_modified(|p| {
                     let done = *p == Some(clip);

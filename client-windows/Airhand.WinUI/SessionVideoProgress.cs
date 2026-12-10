@@ -9,6 +9,8 @@ internal sealed partial class VideoWindow
     private VideoProgressTrace? progressTrace;
     internal void NoteVideoProgressPacket(ulong route, uint stream, uint sequence, bool queued, bool fenced) =>
         Volatile.Read(ref progressTrace)?.Note(route, stream, sequence, queued, fenced);
+    internal void NoteVideoProgressBatch(ulong route, uint stream, uint sequence, uint receivedDelta, uint acceptedDelta, uint fencedDelta) =>
+        Volatile.Read(ref progressTrace)?.NoteBatch(route, stream, sequence, receivedDelta, acceptedDelta, fencedDelta);
 
     private void StartVideoProgress(ulong route) => Volatile.Write(ref progressTrace,
         DisplaySwitchLog.Current is { Enabled: true } && remote && route != 0 ? new VideoProgressTrace(route, VideoMilliseconds) : null);

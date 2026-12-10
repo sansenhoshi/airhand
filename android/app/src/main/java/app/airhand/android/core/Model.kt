@@ -288,6 +288,71 @@ object Code {
     fun format(code: String): String = if (code.length == 6) code.substring(0, 3) + " " + code.substring(3) else code
 }
 
+/**
+ * 连接邀请（只包含控制码和可选配对码，导入时不会改动服务器或信任状态）。
+ * 支持 `airhand://connect?code=123456&pairing=123456` 及 6 位 / 12 位数字格式。
+ */
+data class ConnectionShare(val code: String, val pairing: String? = null) {
+    companion object {
+        const val MAX_SHARE_LENGTH = 8192
+        private val CODE_RE = Regex("^[1-9][0-9]{5}$")
+        private val PAIRING_RE = Regex("^[0-9]{6}$")
+        private val DIGITS_OR_SEP_RE = Regex("^[\\d\\s-]+$")
+        private val INVITE_IN_TEXT_RE = Regex("airhand://connect[^\\s\"'<>]+")
+
+        fun formatUri(code: String, pairing: String? = null): String =
+            if (pairing != null) "airhand://connect?code=$code&pairing=$pairing" else "airhand://connect?code=$code"
+
+        fun parse(text: String): ConnectionShare? {
+            if (text.length > MAX_SHARE_LENGTH) return null
+            val value = text.trim().trimStart('\uFEFF')
+            if (value.isEmpty()) return null
+            val code: String
+            val pairing: String?
+            if (value.startsWith("airhand://")) {
+                val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return null
+                if (uri.scheme != "airhand" || uri.host != "connect" || uri.rawUserInfo != null ||
+                    uri.port != -1 || uri.rawFragment != null || (uri.rawPath != null && uri.rawPath != "" && uri.rawPath != "/")
+                ) return null
+                val fields = HashMap<String, String>(2)
+                val rawQuery = uri.rawQuery
+                if (!rawQuery.isNullOrEmpty()) {
+                    for (param in rawQuery.split('&')) {
+                        if (param.isEmpty()) continue
+                        val eq = param.indexOf('=')
+                        val rawKey = if (eq >= 0) param.substring(0, eq) else param
+                        val rawVal = if (eq >= 0) param.substring(eq + 1) else ""
+                        val key = runCatching { java.net.URLDecoder.decode(rawKey, "UTF-8") }.getOrNull() ?: return null
+                        val field = runCatching { java.net.URLDecoder.decode(rawVal, "UTF-8") }.getOrNull() ?: return null
+                        if ((key != "code" && key != "pairing") || fields.containsKey(key)) return null
+                        fields[key] = field
+                    }
+                }
+                code = fields["code"] ?: return null
+                pairing = fields["pairing"]
+            } else {
+                if (!DIGITS_OR_SEP_RE.matches(value)) return null
+                val digits = value.filter { it.isDigit() }
+                if (digits.length != 6 && digits.length != 12) return null
+                code = digits.substring(0, 6)
+                pairing = if (digits.length == 12) digits.substring(6, 12) else null
+            }
+            if (!CODE_RE.matches(code) || (pairing != null && !PAIRING_RE.matches(pairing))) return null
+            return ConnectionShare(code, pairing)
+        }
+
+        /** 从分享文本或剪贴板中提取连接邀请（优先识别 `airhand://connect?...`，否则回退到控制码） */
+        fun find(text: String?): ConnectionShare? {
+            if (text == null || text.length > MAX_SHARE_LENGTH) return null
+            parse(text)?.let { return it }
+            for (m in INVITE_IN_TEXT_RE.findAll(text)) {
+                parse(m.value)?.let { return it }
+            }
+            return Code.find(text)?.let { ConnectionShare(it, null) }
+        }
+    }
+}
+
 fun JSONObject.optStringOrNull(key: String): String? = if (has(key) && !isNull(key)) optString(key) else null
 
 fun hex(b: ByteArray): String = b.joinToString("") { "%02x".format(it) }

@@ -30,13 +30,19 @@ struct Pair {
 }
 
 async fn pair(limit: Option<u64>) -> Pair {
+    pair_with_capabilities(limit, 0).await
+}
+
+async fn pair_with_capabilities(limit: Option<u64>, capabilities: u32) -> Pair {
     const SID: u64 = 42;
     let (a, b) = crate::tests::quic_pair().await;
     let (ra, ta) = Router::start(&a);
     let (rb, tb) = Router::start(&b);
     let (inbox_a, reg_a) = ra.register(SID);
     let (inbox_b, reg_b) = rb.register(SID);
-    let (keys_a, keys_b) = crate::secure::FileKeys::test_pair();
+    let (mut keys_a, mut keys_b) = crate::secure::FileKeys::test_pair();
+    keys_a.capabilities = capabilities;
+    keys_b.capabilities = capabilities;
     let (to_b, mut from_a) = mpsc::unbounded_channel();
     let (to_a, mut from_b) = mpsc::unbounded_channel();
     let (giver, ga) = Files::start(
@@ -140,6 +146,39 @@ async fn next_offer(pair: &mut Pair) -> RemoteOffer {
         .await
         .expect("no offer")
         .unwrap()
+}
+
+#[tokio::test]
+async fn clipboard_screenshots_are_fetched_only_on_demand_and_replaced() {
+    const CAPABILITY: u32 = airhand_proto::handshake::CLIPBOARD_IMAGE_PULL;
+    fn png(size: usize, seed: u8) -> Bytes {
+        let mut encoded = content(size, seed);
+        encoded[..24].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x0f\0\0\0\x08\x70");
+        encoded.into()
+    }
+    let mut pair = pair_with_capabilities(None, CAPABILITY).await;
+    let old = png(WINDOW as usize + 1024, 1);
+    pair.giver.offer_image(old).unwrap();
+    let previous = next_offer(&mut pair).await;
+    assert!(previous.image().is_some());
+    assert_eq!(serve::serving(&pair.giver.0), 0);
+
+    let latest = png(WINDOW as usize + 12345, 53);
+    pair.giver.offer_image(latest.clone()).unwrap();
+    let offer = next_offer(&mut pair).await;
+    assert!(!previous.is_current());
+    assert!(offer.is_current());
+    let entry = previous.items()[0].clone();
+    let mut expired = previous.open(entry.path, entry.size, entry.mtime);
+    assert_eq!(read_all(&mut expired).await, Err(FileError::Expired));
+    let entry = offer.items()[0].clone();
+    let mut pasted = offer.open(entry.path, entry.size, entry.mtime);
+    let bytes = read_all(&mut pasted).await.unwrap();
+    assert_eq!(bytes, latest);
+    assert!(image_matches(&bytes, offer.image().unwrap()));
+
+    let old_peer = pair_with_capabilities(None, 0).await;
+    assert!(old_peer.giver.offer_image(latest).is_none());
 }
 
 /// 复制一个文件夹：取的一方列出整棵树、一个个读出来，和原来的一样；大文件（好几个额度窗口）也一样；
