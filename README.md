@@ -58,6 +58,16 @@ The Windows host runs as a service for access at the lock screen, sign-in screen
 
 Actual frame rate and input-to-display latency also depend on capture, encoding, hardware, display refresh, RTT, loss and the network route. Comparing releases requires measurements under the same conditions. [Media pipeline](docs/architecture.md#video) · [Windows migration and validation notes](docs/windows-winui3/README.md)
 
+## Direct connections with asymmetric NAT behavior
+
+Some networks let A control B directly while the reverse session uses the relay. This fork extends UDP hole punching so peers can try other endpoints and change which side sends first when port mappings or packet order affect connectivity.
+
+- **Rotate UDP endpoints.** When the primary pair fails, a later round can use an alternate socket with a known NAT mapping or discover a fresh temporary socket through the relay. Either side can switch independently.
+- **Let the host send first.** When both peers support it, the host can send the first probes before signaling the controller to send. Either peer can initiate the QUIC handshake, and later sessions can prioritize an order that worked before.
+- **Learn the source port from a probe.** A probe with the matching round token can add the observed port on an IP address the peer already advertised. This covers cases where the peer-to-peer mapping uses a different port from the relay-facing mapping.
+
+Direct connectivity depends on both networks' NAT and firewall rules for UDP. Sessions can use the relay when a direct path fails to establish or drops. On Windows, select the device name in the session title bar to check the active route. [How the direct path works](docs/architecture.md#direct-path)
+
 ## Daily use
 
 - **Windows** offers independent desktop session windows, saved devices and pairings, display switching, quality controls, remote audio, clipboard and file sharing, a remote terminal and connection details. [WinUI 3 user guide](docs/windows.md)
