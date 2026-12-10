@@ -64,6 +64,12 @@ When the host has two displays and supports two video streams, WinUI 3 decodes a
 
 When this mode is unavailable, the client prepares the target display on demand, keeps the previous picture visible until the new one is ready, and releases the old presentation resources asynchronously after the switch. [Display controls and status](docs/windows.md#switch-remote-displays)
 
+### Clipboard and files
+
+Clipboard synchronization handles each content type separately. Text reads and writes run in the background and are cached by the system clipboard sequence. When a Windows application uses delayed rendering, Airhand keeps waiting for the current version, but starts reading the new version when the clipboard changes so one stalled read does not block later updates. Screenshots first announce their dimensions, size and hash. The PNG is fetched only when the peer needs to paste it. Compatible Windows peers use the independent file stream and prefer the direct path, with a fallback for older peers.
+
+Copying a file or folder sends only its manifest. The contents are listed and fetched on demand when the peer pastes, with seeking, cancellation and resume from the current offset after a disconnect. For a Windows host running as a service, the signed-in user's tray bridges file clipboard access because Explorer's copied files are not visible to the SYSTEM process. The session control center can disable clipboard sync for the current connection, prepare files or folders, or accept files dropped on the remote surface. [Clipboard and file usage](docs/windows.md#clipboard-and-files) · [Protocol details](docs/architecture.md#files-on-the-clipboard)
+
 ## Direct connections with asymmetric NAT behavior
 
 Some networks let A control B directly while the reverse session uses the relay. This fork extends UDP hole punching so peers can try other endpoints and change which side sends first when port mappings or packet order affect connectivity.

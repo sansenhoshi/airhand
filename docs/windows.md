@@ -66,9 +66,15 @@ For a slow switch, select the device name in the title bar and open **最近一�
 
 Enable **当前连接剪贴板同步** (Clipboard sync for this connection) under **控制中心 → 剪贴板与文件**. To type clipboard text as keystrokes, focus the target field on the host and choose **将剪贴板文本输入到远端**.
 
-1. Choose **准备文件（远端粘贴）…** or **准备文件夹（远端粘贴）…**, or drag local files onto the remote video.
-2. After Airhand reports they are ready, paste into the host's destination folder to start the transfer.
-3. Verify the files on the host. After a disconnection, prepare them again before pasting.
+Text synchronization avoids publishing intermediate values while the local clipboard is being written. When a Windows application uses delayed rendering, a screenshot or large value may become available later. Airhand keeps waiting for the current clipboard version, but lets a newer clipboard version supersede a slow old read. Screenshots first send their dimensions, size and SHA-256 hash. The peer fetches the PNG only when it pastes it.
+
+File synchronization separates the manifest from the content.
+
+1. Choose **准备文件（远端粘贴）…** or **准备文件夹（远端粘贴）…**, or drag local files onto the remote video. Airhand announces names, kinds, sizes and modification times first.
+2. After Airhand reports they are ready, paste into the host's destination folder. It then lists directories and fetches file content on demand. Explorer seeking, cancellation and changing read speed are handled by the file stream's credit window and current offset.
+3. Verify the files on the host. If the direct path drops, Airhand retries from the interrupted offset. Prepare the files again after reconnecting or replacing the clipboard offer.
+
+Compatible Windows peers prefer the direct path for screenshots and file streams. When only the relay is available, file transfer is subject to the server's `AIRHAND_MAX_FILE_SIZE`. The **当前连接剪贴板同步** switch covers text, screenshots and files.
 
 ## Remote terminal
 
