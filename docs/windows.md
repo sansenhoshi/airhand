@@ -26,9 +26,11 @@ The saved relay applies to both the host and controller on this PC. To troublesh
 
 1. Get the host's six-digit control code and, for the first connection, its six-digit pairing code.
 2. Under **远程连接 → 连接到远程电脑** (Remote connection → Connect to a remote computer), enter the control code. Expand **填写配对码（可选）** to enter the first-time pairing code, then select **连接桌面** (Connect desktop). If the host sent an invitation, paste it into the control code field and review the details before connecting.
-3. Connected devices appear under **我的设备** (My devices). Open a device's details and select **进入桌面** (Enter desktop) in the preview. The details page also provides device status and actions to rename, pin or remove the device.
+3. Connected devices appear under **我的设备** (My devices). Their status can be online, offline, unknown or unpaired, with the last observed online time when available. Open a device's details and select **进入桌面** (Enter desktop) in the preview. The details page also provides device status and actions to rename, pin or remove the device.
 
 A previously paired device usually needs only its control code. If Airhand reports a changed identity, verify the device with its owner before updating the old pairing.
+
+An online device that allows previews can provide a desktop thumbnail with a capture time. The thumbnail helps you choose a device and is not a live view. An offline device keeps its cached thumbnail, but new desktop or terminal connections are disabled.
 
 ### Allow a connection to this PC
 

@@ -70,6 +70,14 @@ Clipboard synchronization handles each content type separately. Text reads and w
 
 Copying a file or folder sends only its manifest. The contents are listed and fetched on demand when the peer pastes, with seeking, cancellation and resume from the current offset after a disconnect. For a Windows host running as a service, the signed-in user's tray bridges file clipboard access because Explorer's copied files are not visible to the SYSTEM process. The session control center can disable clipboard sync for the current connection, prepare files or folders, or accept files dropped on the remote surface. [Clipboard and file usage](docs/windows.md#clipboard-and-files) · [Protocol details](docs/architecture.md#files-on-the-clipboard)
 
+### Device presence and desktop previews
+
+The relay now maintains presence for paired devices. After a controller subscribes to **我的设备** (My devices), the relay returns an initial batch and pushes later changes. States include online, offline, unknown and unpaired, together with the last time the relay observed the host online. If the controller itself loses its relay connection, it shows unknown instead of claiming that every device went offline.
+
+Presence uses the host's existing QUIC registration connection. A normal exit updates the state immediately, while a sudden network loss waits for the connection timeout. After a relay restart, the last-observed timestamps are loaded from a sidecar `.presence.cbor` file. Records start offline until the host registers again. Each controller can subscribe to up to 50 paired devices, and the initial statuses are sent as a batch.
+
+An online host that allows previews can return a desktop thumbnail without opening a remote-control session. The host captures it and sends it end-to-end encrypted to the paired controller. The thumbnail is at most 320 pixels on its longest edge, at most 180 pixels high and 256 KiB. It is labeled with its capture time and as a non-live image. Selecting it still enters the session through the normal authenticated connection. [Presence and desktop previews](docs/device-presence.md)
+
 ## Direct connections with asymmetric NAT behavior
 
 Some networks let A control B directly while the reverse session uses the relay. This fork extends UDP hole punching so peers can try other endpoints and change which side sends first when port mappings or packet order affect connectivity.
