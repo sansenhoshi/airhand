@@ -2,189 +2,81 @@
 
 <h1 align="center">Airhand</h1>
 
-<p align="center"><b>高性能、低延迟的远程桌面</b><br>QUIC 传输 · 硬件编解码 · 最高 120 fps<br>Windows · macOS · Linux · Android · iOS · 浏览器</p>
+<p align="center">低延迟远程桌面 · Windows 原生 WinUI 3 客户端 · 支持自建中转</p>
 
-<p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+<p align="center"><a href="README.md">English</a> · <b>简体中文</b> · <a href="https://github.com/sansenhoshi/airhand/releases/latest">下载最新版</a></p>
 
----
+Airhand 可以远程操作电脑，也可以把本机桌面共享给受信任的设备。被控端和控制端通过自建中转找到彼此并建立加密会话。网络条件允许时，两端可通过 QUIC 直传画面和声音。直连不可用时，会话可以走中转。
 
-Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件编码（AV1 / HEVC / H.264），最高 120 fps，经 QUIC 传输；网络变慢时直接跳到最新一帧，延迟不会越积越多；鼠标指针在本地绘制，移动感觉不到延迟。
+本分支发布 Windows WinUI 3 客户端和 Android 应用。仓库也保留 Tauri 桌面客户端、iOS 应用和网页控制台的源码。本分支基于 Airhand 上游项目开发。[Airhand 上游项目](https://github.com/sqlpxc/airhand)
 
-同一个程序既是**被控端**（被远程控制的设备），也是**控制端**（你用来操作的设备）。两端通过你自己部署的**中转服务器**相连，服务器很小，用 Docker Compose 一条命令就能部署。输入对方的 6 位**控制码**就能连上。
+## 下载与升级
 
-> [!NOTE]
-> **开发中（0.4.1）。** 中转服务器、客户端和网页服务须从同一版 v10 源码构建，不能混用早期构建。视频每帧独占一条 QUIC 流。[协议版本](docs/development.zh-CN.md#协议版本)
+| 平台 | 安装包 | 安装方式 |
+|---|---|---|
+| Windows 10 版本 2004 及以上或 Windows 11，x64 | `Airhand_<版本>_windows-x64-setup.exe` | 以管理员权限运行安装程序。安装器注册并启动 Windows 被控服务。 |
+| Android 7.0 及以上 | `Airhand_<版本>_android.apk` | 安装 APK。同签名版本可覆盖升级并保留应用数据。 |
 
-## 性能
-
-从采集到显示，每一环都为低延迟设计：
-
-- **硬件编解码**：被控端用 GPU 硬件编码（Windows Media Foundation NVENC / Quick Sync / AMF、macOS VideoToolbox、Linux GStreamer VA-API / NVENC、Android MediaCodec），低延迟模式、无 B 帧；控制端用 GPU 解码（WebCodecs / MediaCodec）。实测 4K 屏输出 1080p 时，硬件 AV1 编码每帧约 7 ms（RTX 显卡）
-- **最好的格式**：按 AV1 > HEVC > H.264 自动选用双方都支持的、压缩率最高的格式；缩放和颜色转换用 SIMD，缓冲区全部复用
-- **延迟不堆积**：被控端限制在途字节（≈ 码率 ×（RTT + 50 ms）），网络慢时跳到最新一帧；码率每次确认都按量到的排队时延和带宽调整，几百毫秒内降下来，恢复后逐步回升
-- **直连**：两端在中转之外打洞直连（同一个局域网、或者 NAT 不是对称型时），画面、声音不再绕道服务器；自动选延迟低的那条路，直连断了马上回到中转，会话不断
-- **QUIC + BBR**：BBR 拥塞控制在 Wi-Fi、跨境等丢包网络上比 Cubic 更稳；控制消息、声音、画面分开排队，鼠标和 Ping 不会排在大帧后面；中转服务器只转发字节，不解析画面
-- **丢包不卡整条画面**：每帧一条 QUIC 流，一帧丢了包只卡它自己；一直等不到的帧整条放弃（不再重传过时的数据），编码器从控制端已经收到的长期参考帧接着编（参考帧失效），不用发大的关键帧（Windows 的 H.264、NVIDIA 的 AV1；别的编码器发关键帧）
-- **解码即显示**：解码器开启低延迟模式，解完立即画到 desynchronized Canvas，不排队等 vsync
-- **本地指针**：远端光标的形状同步到本地，移动在本地完成
-- **省带宽**：画面不变就不发帧，静止的桌面几乎不占带宽；不在屏幕上的会话自动降到 5 fps
-
-详见[工作原理 → 画面](docs/architecture.zh-CN.md#画面)。
-
-## 功能
-
-- **Windows 系统服务**：锁屏、登录界面和 UAC 确认框也能看到、能操作，开机后登录之前就能被控制
-- **显示器关了也能控制**（Windows）：被控端的显示器关了电源（或者根本没接）时自动补上一块虚拟显示器；有控制端连着时不熄屏、不睡眠。Mac 上合着笔记本的盖子（接着电源）、Mac mini 没接显示器时也一样
-- **Mac 走 Wi-Fi 也流畅**（macOS）：隔空投送等用的 Wi-Fi 直连（AWDL）每隔一会儿就借走 Mac 的无线网卡，走 Wi-Fi 的远程控制会周期性地卡顿。遇到时控制端会提示；菜单里的一个选项可以在走 Wi-Fi 的远程控制期间（被控制、控制别人都算）暂停 AWDL，结束后恢复
-- **防窥模式**（Windows、macOS）：一键让对方电脑的显示器全部黑屏、键盘鼠标不起作用，只有你看得到、操作得了；断开后先锁屏、再自动恢复
-- **固定的控制码**：重启、升级，甚至服务器重启之后都不变，直到你主动更换
-- **控制台**：浏览器式标签页，同时控制多台电脑，多屏总览同时看所有画面。连接过的设备自动保存，下次点一下就连；对方离线时，等它上线自动连上
-- **网页控制台**：控制端也能用 Docker 部署，浏览器打开就能用，操作的电脑上什么都不用装
-- **远程终端**：只想在对方电脑上跑 `claude`、`codex`、`pi` 这类命令行程序时，不传画面、只开一个终端（Windows / macOS / Linux 被控端，以登录的用户的身份运行），电脑和手机（Android / iOS）上都能开：几乎不占带宽，断线重连后接回原来的终端，里面的程序一直在跑。[详细说明](docs/usage.zh-CN.md#远程终端)
-- **Android**：在手机上用触控板或触屏的方式控制电脑、手机，也能共享自己的屏幕让别人协助（对方第一次连接时要输入手机上显示的配对码，有设备连上来时会提醒你）；在电视上用遥控器看画面
-- **iPhone / iPad**：和 Android 一样控制电脑、手机（触控板 / 触屏手势、键盘、外接鼠标，iPad 上可以锁定指针、游戏按键），也能用系统的屏幕广播共享自己的屏幕（只能被看：iOS 不允许别的应用操作本机）
-- **声音**：被控端的系统声音同步到控制端（Opus + 自适应抖动缓冲），看视频时可以打开音画同步。反过来，控制端的麦克风可以转发给 Windows、macOS 14.2+ 和 Linux（PipeWire）被控端，供那里的会议软件和语音输入使用。Mac 和 Linux 会在转发期间提供一个 **Airhand Microphone** 录音设备
-- **手柄**：控制端接着的手柄（桌面和网页控制台、Android 手机和电视、iPhone / iPad）经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 作为有线 Xbox 360 手柄插到 Windows、Linux 被控端上，所有游戏看到的都是真手柄，游戏的震动也传回你的手柄。手机上的游戏按键也可以是屏幕上的手柄。Windows 被控端要用 [usbip-win2](https://github.com/vadimgrn/usbip-win2) 驱动，Airhand 的安装包里带着，安装时会问要不要装。[详情](docs/usage.zh-CN.md#手柄)
-- **实用工具**：剪贴板双向同步（文字，以及文件、文件夹：粘贴时才传）、以键盘输入方式发送剪贴板、系统快捷键（Win、Alt+Tab、Ctrl+Shift+Esc……）、多显示器（可以同时显示、同时操作对方的几个显示器，也可以每个显示器单独一个窗口，放到本机的各个显示器上全屏）、全屏时锁定键盘、画质预设
-- **默认安全**：会话端到端加密，中转服务器看不到画面和键盘输入；第一次连接要输入对方托盘里的配对码（不经过服务器），之后认得出对方的身份；TLS 1.3 + 证书指纹固定，控制码防暴力猜测；被控端随时能看到谁连着，一键断开
-- **不留痕迹**：被控端只有一个托盘图标，不启动 WebView；要保存的东西都在一个 `config.toml` 里，其余运行时文件退出时删除；[卸载](docs/usage.zh-CN.md#卸载)后什么都不剩（Windows 用卸载程序，虚拟显示器驱动删不删由你选；macOS 在菜单里选“卸载 Airhand…”，Linux 两条命令）
-- **自动更新**：发布的版本从 GitHub Releases 检查新版本，可以选正式版（默认）或预发布版；电脑上点一下就下载、校验、安装（Windows、macOS、Linux），Android 交给系统安装，iOS 打开下载页面。[详情](docs/usage.zh-CN.md#自动更新)
-- **中英双语**：跟随系统语言；对方电脑和服务器发来的提示也按**你**的语言显示
-
-## 支持的平台
-
-| 平台 | 被控端 | 控制端 | 说明 |
-|---|:-:|:-:|---|
-| Windows 10 / 11 | ✅ | ✅ | 需要安装，为所有用户安装时被控端作为系统服务运行 |
-| macOS 13+ | ✅ | ✅ | 被控端需要“屏幕与系统录音”和“辅助功能”权限 |
-| Linux | ✅ | ✅ | 被控端只支持 X11 桌面，支持基于 GStreamer 的 VA-API / NVENC 硬件编码（自动回退 OpenH264） |
-| Android 7+ 手机 / 平板 | ✅ | ✅ | 开启无障碍服务后才能被操作，否则只能被看；控制端同一时间连一台 |
-| Android TV / Google TV | — | 只看画面 | 全部用遥控器操作 |
-| iOS / iPadOS 17+ | 只能被看 | ✅ | 共享本机用系统的屏幕广播；iOS 不允许别的应用操作本机 |
-| 浏览器（网页控制台） | — | ✅ | Chrome / Edge、Safari 16.4+、Firefox 130+ |
-
-各平台的已知问题见[已知限制](docs/limitations.zh-CN.md)。
-
-## 工作方式
-
-```mermaid
-flowchart LR
-    host["被控端<br>Windows / macOS / Linux / Android / iOS"]
-    relay["中转服务器<br>airhand-server（Docker）"]
-    ctrl["控制端<br>桌面控制台 / 网页控制台 / Android / iOS"]
-    host <-->|"QUIC · UDP 4433"| relay
-    relay <-->|"QUIC · UDP 4433"| ctrl
-    host -. "直连（打得通时）" .- ctrl
-```
-
-被控端启动后连上中转服务器，领到一个 6 位控制码，控制端用控制码找到它。服务器只负责登记控制码、配对会话和转发字节；会话是端到端加密的，服务器看不到内容。被控端和控制端都是主动连接服务器，不需要开放端口，也不需要公网 IP。会话开始后两端还会试着打洞直连，打通了画面就不再经过服务器（打不通就一直走中转）。详见[工作原理](docs/architecture.zh-CN.md)。
+发行页提供安装包和 `SHA256SUMS.txt`。Windows 覆盖升级会保留原安装目录的 `config.toml`，其中包含中转设置、本机身份及配对记录。公开安装包使用本机回环地址作为中转默认值，全新安装需配置自己的服务器。[GitHub Releases](https://github.com/sansenhoshi/airhand/releases)
 
 ## 快速开始
 
-需要准备：
+1. 准备一台两端都能访问的中转服务器。需要从本分支源码部署时，按下面的步骤操作。
+2. 在 Windows 打开 **设置 → 网络 → 编辑服务器**，在 Android 打开 **设置 → 网络与本机**。两端填入同一中转地址（`host:port`）和服务器证书的 SHA-256 指纹。
+3. 在被控设备上查看 6 位控制码。Windows 在 **远程连接 → 允许连接本机**，Android 在 **共享本机**。首次连接还需要配对码。
+4. 在控制端填入号码，或粘贴对方分享的连接邀请。Windows 点击 **连接桌面**。配对后的设备可从 **我的设备** 再次进入。[WinUI 3 客户端使用指南](docs/windows.zh-CN.md)
 
-- 一台两端都能访问到的机器，装好 Docker，开放 **UDP 4433**
-- 构建客户端用的 Rust、Node.js 20+ 和 CMake（各平台的依赖见[构建](docs/building.zh-CN.md#依赖)）
+### 从源码部署中转
 
-### 1. 部署中转服务器
+在两端都能访问的机器上安装 Docker 和 Compose，并放行入站 **UDP 4433**。使用本分支源码构建镜像。
 
-```bash
-git clone https://github.com/sqlpxc/airhand.git
+```sh
+git clone https://github.com/sansenhoshi/airhand.git
 cd airhand
-docker compose up -d
-docker compose logs airhand | grep fingerprint   # 记下证书的 SHA-256 指纹
+docker compose build airhand
+docker compose up -d --pull never airhand
+docker compose logs airhand | grep fingerprint
 ```
 
-证书和控制码数据库都在 `data/` 目录里，**请保留这个目录**：证书换了，已经构建好的客户端就连不上了。服务器的配置项见[部署](docs/deploy.zh-CN.md#中转服务器)。
+保留并备份中转的 `data/` 目录，其中包含 TLS 证书和控制码数据库。[中转配置与部署说明](docs/deploy.zh-CN.md)
 
-### 2. 构建客户端
+## 为什么 Windows 选择 WinUI 3
 
-把服务器地址和第 1 步记下的指纹编译进程序。
+1. **上游 Tauri 客户端**在 Windows 上通过 WebView2 显示远程画面。前端 Worker 用 WebCodecs 的 `VideoDecoder` 解码，然后绘制到 `OffscreenCanvas`。[分叉时的上游源码](https://github.com/sqlpxc/airhand/blob/6d5011a9d57ef3e7bf15edd4ebc89c1524acd105/client/src/lib/video.ts)
+2. **本分支的 Tauri 版**将视频解码迁到 Media Foundation，用 Direct3D 11 交换链在 Win32 窗口中呈现，界面仍由 Tauri 和 WebView2 承载。接入原生视频管线后，实际远控体验依然没有达到预期。[Tauri 原生视频实现](https://github.com/sansenhoshi/airhand/blob/885735b5eb6c627913b39865d1e1cf7965069563/client/src-tauri/src/native/viewer.cpp)
+3. **本分支的 WinUI 3 版**复用 Media Foundation 解码和 D3D11 呈现，将控制台和会话界面迁到 Windows 原生窗口。迁移的重点是让客户端直接协调交换链、界面叠加、窗口焦点和高频键鼠输入。这些环节与解码、网络往返一起，决定了操作后多久能看到画面反馈。[WinUI 3 迁移提交](https://github.com/sansenhoshi/airhand/commit/2295f58e488587a03245fc953368e20de1e1a2f1)
 
-Windows（PowerShell）：
+| 环节 | Windows 实现 | 对远控的意义 |
+|---|---|---|
+| 解码与纹理 | 原生媒体线程使用 Media Foundation 解码，通过 D3D11 渲染，支持时使用硬件解码与 GPU 纹理。 | C# 界面无需接收或逐帧复制完整像素。高分辨率和高帧率下，解码和绘制由媒体线程处理。 |
+| 窗口化呈现 | D3D11 交换链通过 `SwapChainPanel` 接入 WinUI 合成。 | 远程画面与标题栏、控制中心、状态提示共享原生窗口。媒体线程持续处理码流，界面线程负责布局和绑定。 |
+| 全屏与游戏呈现 | 满足条件时，使用原生子窗口的 DXGI 翻转交换链，以同步间隔 0 提交画面，并允许 tearing。驱动不支持或界面需要显示菜单、提示时可走 WinUI 合成路径。 | 适合对本地呈现等待敏感的会话。实际能否进入 Independent Flip 或使用可变刷新率（VRR），取决于系统、驱动、显示器及窗口状态。 |
+| 键盘和鼠标 | 桌面模式将指针映射到远程画面坐标，游戏模式通过 Raw Input 获取相对移动。焦点、捕获和释放由原生窗口管理。 | 桌面应用可以用绝对坐标定位，游戏可以接收连续的相对鼠标移动。释放键鼠后可立即回到本机操作。 |
+| 会话与资源调度 | 网络与会话由 Rust 核心处理。媒体线程维护有界码流队列，并处理交换链重建。设备切换、关窗和资源回收通过异步协调完成。 | 界面更新与逐帧媒体处理有清晰的线程边界。切屏时可保留上一帧，等待目标画面就绪。 |
 
-```powershell
-cd client
-npm install
-$env:AIRHAND_SERVER    = "relay.example.com:4433"
-$env:AIRHAND_SERVER_FP = "<第 1 步的指纹>"
-npm run tauri build
-```
+Windows 被控服务提供开机登录前、锁屏与 UAC 界面的访问能力。安装器还可配置虚拟显示器驱动，支持无物理显示器的机器和防窥模式。远程终端在自己的窗格中使用 WebView2 和 xterm.js，桌面会话的画面、声音和键鼠路径由原生代码处理。
 
-macOS / Linux：
+实际帧率和操作延迟还取决于被控端的采集与编码、双方硬件、网络 RTT 和丢包、显示器刷新率，以及直连或中转路径。跨版本性能对比需要在同一硬件、画质与网络条件下测量。[媒体管线](docs/architecture.zh-CN.md#画面) · [Windows 迁移与验证记录](docs/windows-winui3/README.md)
 
-```bash
-cd client
-npm install
-export AIRHAND_SERVER=relay.example.com:4433
-export AIRHAND_SERVER_FP=<第 1 步的指纹>
-npm run tauri build
-```
+## 日常使用
 
-生成的文件在 `client/src-tauri/target/release/bundle/` 下：
+- **Windows** 提供独立桌面会话窗口、设备保存与配对管理、显示器切换、画质调整、远端声音、剪贴板与文件、远程终端及连接详情。[WinUI 3 客户端使用指南](docs/windows.zh-CN.md)
+- **Android** 支持触屏或触控板式远控，也可共享手机屏幕与导入、分享连接邀请。允许远程操作时，在被控手机上启用 Airhand 无障碍服务。[Android 使用指南](docs/android.zh-CN.md)
+- **连接安全** 经中转的会话使用端到端加密。首次连接使用配对码确认设备，客户端可通过固定证书指纹验证中转服务器。[安全说明](docs/security.zh-CN.md)
 
-| 系统 | 安装包 |
-|---|---|
-| Windows | `nsis/Airhand_<版本>_x64-setup.exe` |
-| macOS | `macos/Airhand.app`、`dmg/Airhand_<版本>_<架构>.dmg` |
-| Linux | `deb/Airhand_<版本>_amd64.deb` |
+## 源码与文档
 
-装好之后也可以在控制台里修改服务器地址和指纹（点标签栏右边的服务器状态，马上生效），或者改 [`config.toml`](docs/usage.zh-CN.md#配置文件)。Android APK 的构建见[构建 → Android](docs/building.zh-CN.md#androidapk)。
+| 组件 | 目录 | 入口 |
+|---|---|---|
+| Windows WinUI 3 | `client-windows/` | [使用指南](docs/windows.zh-CN.md) · [安装包构建](client-windows/Windows安装包构建指南.md) |
+| Android | `android/` | [使用指南](docs/android.zh-CN.md) · [构建 APK](docs/building.zh-CN.md#androidapk) |
+| Tauri 桌面客户端 | `client/` | [使用指南](docs/usage.zh-CN.md) · [构建指南](docs/building.zh-CN.md) |
+| iOS / iPadOS | `ios/` | [使用与构建](docs/ios.zh-CN.md) |
+| 中转与网页控制台 | `server/`、`web/` | [部署指南](docs/deploy.zh-CN.md) |
+| 共享协议与传输 | `crates/` | [工作原理](docs/architecture.zh-CN.md) · [开发与测试](docs/development.zh-CN.md) |
 
-### 3. 连接
-
-1. 两台电脑都装上 Airhand（Windows 运行安装程序，为所有用户安装需要管理员权限，也可以仅为自己安装，只是不能控制锁屏和 UAC；macOS 第一次打开时按提示授予权限）
-2. 在**被控**的电脑上右键托盘图标（macOS 是单击菜单栏图标），看到 6 位**控制码**
-3. 在**你自己**的电脑上，从托盘菜单选择**打开控制台**，输入控制码（控制台开着时本机照样能被控制）。第一次连接这台电脑时还要输入它托盘菜单里的 6 位**配对码**，之后就不用了
-
-完整的使用说明见[使用指南](docs/usage.zh-CN.md)。
-
-### 不装客户端：网页控制台
-
-在任意一台装了 Docker 的机器上启动网页控制台，用浏览器操作：
-
-```bash
-cd web
-AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose up -d
-```
-
-在这台机器上打开 `http://localhost:8080`，从其它电脑打开 `https://<这台机器的地址>:8080`。访问密码、HTTPS 证书、反向代理等见[部署 → 网页控制台](docs/deploy.zh-CN.md#网页控制台docker)。
-
-## 文档
-
-| 文档 | 内容 |
-|---|---|
-| [使用指南](docs/usage.zh-CN.md) | 被控端、Windows 安装版、配置文件、卸载、控制台、画质、界面语言 |
-| [部署](docs/deploy.zh-CN.md) | 中转服务器的配置、网页控制台、反向代理 |
-| [Android](docs/android.zh-CN.md) | 用手机控制别人、共享本机、手势、电视 |
-| [iOS](docs/ios.zh-CN.md) | iPhone / iPad：控制别人、共享本机、构建 IPA |
-| [构建](docs/building.zh-CN.md) | 各平台的依赖和安装包、签名、APK |
-| [工作原理](docs/architecture.zh-CN.md) | 架构、代码目录、Windows 服务、画面和声音、音画同步、磁盘上的文件 |
-| [安全](docs/security.zh-CN.md) | 加密和证书固定、防暴力猜码、控制码和重连凭证 |
-| [已知限制](docs/limitations.zh-CN.md) | 按平台列出的已知问题 |
-| [开发](docs/development.zh-CN.md) | 测试、调试工具、项目约定 |
-
-## 安全须知
-
-- 全程 TLS 1.3（QUIC），客户端用证书指纹校验服务器。构建时不设置指纹，客户端就在第一次连上服务器时记住它的证书，之后证书变了就拒绝连接，只有第一次连接防不了中间人；正式发布时请固定指纹
-- **端到端加密**：画面、声音、键盘鼠标、剪贴板在被控端和控制端之间加密，中转服务器看不到、也改不了；它只知道谁在什么时候连了谁、流量多大。网页控制台是端到端加密的终点，它所在的机器看得到画面
-- **控制码 + 配对码**：服务器知道所有控制码，所以第一次连接还要输入被控端托盘里的配对码（不经过服务器，输错 5 次就暂停），配对之后被控端记住这个控制端。Windows 被控端以 SYSTEM 身份运行，能连上的人就能以管理员权限操作这台电脑；被控端的托盘里随时能看到谁连着，可以断开他们、更换控制码或配对码
-
-详见[安全](docs/security.zh-CN.md)。
-
-## 参与开发
-
-| 目录 | 内容 |
-|---|---|
-| `crates/` | 协议（`airhand-proto`）、客户端到服务器的链路（`airhand-link`），Android 和 iOS 共用的手机核心（`airhand-mobile`） |
-| `server/` | 中转服务器 |
-| `web/` | 网页控制台服务 |
-| `client/` | 桌面客户端：Tauri（Rust）+ React 界面，界面也给网页控制台用 |
-| `android/` | Android 应用（Kotlin + Jetpack Compose），手机核心的 JNI 包装 |
-| `ios/` | iOS / iPadOS 应用（SwiftUI + UIKit）、屏幕广播扩展，手机核心的 C 接口包装 |
-
-怎么跑测试、调试工具和项目约定（PR 标题、协议版本、界面文案等）见[开发](docs/development.zh-CN.md)。
+[已知限制](docs/limitations.zh-CN.md)涵盖各平台和客户端的约束。
 
 ## 许可证
 
-[MIT](LICENSE)
+Airhand 使用 MIT 许可证。[许可证与原始版权声明](LICENSE)

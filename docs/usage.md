@@ -2,6 +2,8 @@
 
 [← Back to README](../README.md) · [简体中文](usage.zh-CN.md)
 
+This page covers the Tauri desktop client and web console. For the Windows x64 installer published by this fork, see the [WinUI 3 user guide](windows.md).
+
 ## Host (default)
 
 Double-click to run. On Windows, [install it first](#windows-installation). The tray icon is coloured when connected to the server and grey otherwise. The tray menu opens the console, lists active controllers and their safety codes, disconnects all controllers, or quits Airhand. On macOS, the menu also offers login, power, AirDrop, and uninstall controls.

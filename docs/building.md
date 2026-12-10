@@ -2,6 +2,8 @@
 
 [← Back to README](../README.md) · [简体中文](building.zh-CN.md)
 
+The desktop build steps on this page apply to the Tauri client. To build this fork's Windows WinUI 3 installer, follow the [Windows installer build guide in Chinese](../client-windows/Windows安装包构建指南.md).
+
 The clients have the **relay server's address and certificate fingerprint** compiled in as defaults, so [deploy the relay server](deploy.md#relay-server) first and note its certificate fingerprint.
 
 ## Desktop client

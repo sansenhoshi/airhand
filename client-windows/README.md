@@ -1,6 +1,8 @@
-# Windows WinUI 3 可运行候选
+# Windows WinUI 3 客户端开发记录
 
-先读仓库 [AGENTS](../AGENTS.md)、[实施交接](../docs/windows-winui3/09-implementation-handoff.md)和[当前实施/验证](../docs/windows-winui3/11-client-candidate-and-regressions.md)。已有独立连接控制台、同进程Rust核心、真实视频/输入/终端及后台协调；尚不是原功能和安装升级完整验收的正式替换版。
+安装和日常操作见 [WinUI 3 客户端使用指南](../docs/windows.zh-CN.md)。从源码生成发行包见 [Windows 安装包构建指南](Windows安装包构建指南.md)。
+
+下文记录迁移阶段的候选构建和验证。开发前请查阅 [仓库工作指引](../AGENTS.md)、[实施交接](../docs/windows-winui3/09-implementation-handoff.md)和[候选验证记录](../docs/windows-winui3/11-client-candidate-and-regressions.md)。
 
 ## 构建与验证
 

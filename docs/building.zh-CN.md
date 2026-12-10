@@ -2,6 +2,8 @@
 
 [← 返回 README](../README.zh-CN.md) · [English](building.md)
 
+本页的桌面构建步骤适用于 Tauri 客户端。要生成本分支发布的 Windows WinUI 3 安装包，请使用 [Windows 安装包构建指南](../client-windows/Windows安装包构建指南.md)。
+
 客户端会把**中转服务器的地址和证书指纹**编译进去作为默认值，所以请先[部署中转服务器](deploy.zh-CN.md#中转服务器)，记下证书指纹。
 
 ## 桌面客户端
