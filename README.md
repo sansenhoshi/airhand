@@ -58,6 +58,12 @@ The Windows host runs as a service for access at the lock screen, sign-in screen
 
 Actual frame rate and input-to-display latency also depend on capture, encoding, hardware, display refresh, RTT, loss and the network route. Comparing releases requires measurements under the same conditions. [Media pipeline](docs/architecture.md#video) · [Windows migration and validation notes](docs/windows-winui3/README.md)
 
+### Switching displays
+
+When the host has two displays and supports two video streams, WinUI 3 decodes a low-resolution stream for the other display in the same session. Select a display tab once its background stream is ready and the client can show an already decoded frame, route keyboard and mouse input to the selected display, then request the current session quality. This can shorten the wait for the first visible frame. Initial preparation and quality restoration still take time.
+
+When this mode is unavailable, the client prepares the target display on demand, keeps the previous picture visible until the new one is ready, and releases the old presentation resources asynchronously after the switch. [Display controls and status](docs/windows.md#switch-remote-displays)
+
 ## Direct connections with asymmetric NAT behavior
 
 Some networks let A control B directly while the reverse session uses the relay. This fork extends UDP hole punching so peers can try other endpoints and change which side sends first when port mappings or packet order affect connectivity.

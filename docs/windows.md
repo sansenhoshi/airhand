@@ -42,7 +42,6 @@ Each desktop session opens in its own window. The title bar contains the device 
 
 | Task | Where to find it |
 |---|---|
-| Switch the remote monitor | Select a display tab or **切换下一个屏幕** (Switch to next screen) in Control Center. The previous image may stay visible until the target display is ready. |
 | Fullscreen and local zoom | Use **控制中心 → 窗口** (Control Center → Window). Choose fullscreen, fit to window, actual size at 1:1, or a zoom level. Scroll when the image is larger than the window. |
 | Adjust stream quality | Use **控制中心 → 画质** (Control Center → Quality) for presets, bitrate, frame rate, stream resolution, codec and adaptive bitrate. The session menu offers 24, 30, 60, 90 and 120 fps. Codec availability depends on both devices. |
 | Change the host's desktop resolution | Use the display menu in Control Center when the host supports it. Stream resolution controls the size of the transmitted video. Local zoom controls its size in the controller window. |
@@ -53,6 +52,15 @@ Each desktop session opens in its own window. The title bar contains the device 
 | Enable privacy mode | Select **控制中心 → 安全与防窥 → 遮蔽对端屏幕与键鼠** and wait for confirmation. A Windows host needs the virtual display driver. |
 
 For stuttering video, check the route, actual codec and statistics in the connection details. You can lower the stream resolution or frame rate in the current session. Set the default for new connections from **设置 → 连接画质** (Settings → Connection quality).
+
+### Switch remote displays
+
+Select a display tab in the session title bar or choose **切换下一个屏幕** (Switch to next screen) in Control Center. With keyboard focus on the tabs, use the left or right arrow key to move focus, then press **Enter** or **Space** to select.
+
+- When the host has two displays and supports two video streams, Airhand automatically prepares the other display in the background and requests a short-edge limit of 540 pixels. Hover over a tab to check its status. If the target display is ready, Airhand shows the existing low-resolution picture first and then restores the current quality.
+- If the background stream is still starting, the switch waits for the target picture. With more than two displays, a host that supports just one video stream, or a preparation failure, Airhand loads the selected display on demand and keeps the previous picture visible until the target is ready.
+
+For a slow switch, select the device name in the title bar and open **最近一次切屏耗时** (Last display switch timing) in the connection details. With two streams, Airhand tracks when the picture becomes ready and when the keyframe for restoring quality is queued.
 
 ### Clipboard and files
 
