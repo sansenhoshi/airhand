@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -103,8 +104,8 @@ internal sealed partial class VideoWindow : Window
                     finally { Marshal.Release(swap); }
                     boundDeviceGeneration = stats.DeviceGeneration; SubmitGeometry();
                 }
-                videoReady = stats.Frames > recoveryFrame && stats.PresentedEpoch == streamEpoch && !displayFrameFence &&
-                    panel.IsLoaded && panel.ActualWidth > 0 && panel.ActualHeight > 0 && stats.GeometryApplied >= stats.GeometrySubmitted;
+                videoReady = !displayFrameFence && panel.IsLoaded && panel.ActualWidth > 0 && panel.ActualHeight > 0 &&
+                    stats.HasReadyFrame(streamEpoch, recoveryFrame, videoReady && !videoSurfaces.HasCandidate);
                 if (videoReady)
                 {
                     videoSurfaces.Target.RebuildAttempts = 0;
@@ -137,7 +138,19 @@ internal sealed partial class VideoWindow : Window
                 ScheduleSurfaceRebuild(videoSurfaces.Target, ActiveVideoStream, error.HResult);
             }
         };
-        if (remote) Ui.Resize(this, 900, 700); else AppWindow.Resize(new Windows.Graphics.SizeInt32(960, 640));
+        if (remote)
+        {
+            UpdateSessionMinimumSize();
+            AppWindow.Changed += (_, args) =>
+            {
+                if (closed) return;
+                if (args.DidPresenterChange) ConfigureSessionWindowFrame();
+                if (args.DidPresenterChange || args.DidPositionChange) UpdateSessionMinimumSize();
+                if (args.DidPresenterChange || args.DidSizeChange) RefreshSessionCaptionButtons();
+            };
+            Ui.Resize(this, 900, 700);
+        }
+        else AppWindow.Resize(new Windows.Graphics.SizeInt32(960, 640));
         var root = new Grid { Background = new SolidColorBrush(Colors.Black) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -192,7 +205,7 @@ internal sealed partial class VideoWindow : Window
             if (remote && !xamlRootObserved && root.XamlRoot is not null)
             {
                 xamlRootObserved = true;
-                root.XamlRoot.Changed += (_, _) => { if (!closed) { ApplyVideoViewport(); UpdateNativeRelative(); UpdateCursorVisual(); UpdateNativeViewport(); } };
+                root.XamlRoot.Changed += (_, _) => { if (!closed) { UpdateSessionMinimumSize(); ApplyVideoViewport(); UpdateNativeRelative(); UpdateCursorVisual(); UpdateNativeViewport(); } };
             }
             if (remote && !AutomationLease.Active && !Environment.GetCommandLineArgs().Contains("--ui-preview") && windowSizeMemory is null)
                 windowSizeMemory = new(this, windowSizeHostKey is null ? null : WindowSizePreferences.KeyForDevice(windowSizeHostKey), reportPreferenceError ?? (message => { if (!closed) ShowLocalNotice(message); }));
@@ -211,6 +224,17 @@ internal sealed partial class VideoWindow : Window
         Closed += OnClosed;
         Activated += (_, args) => { activeWindow = args.WindowActivationState != WindowActivationState.Deactivated; SyncNativeWindowState(); if (!activeWindow) ReleaseInput(); else UpdateNativeRelative(); UpdateNativeViewport(); };
         _ = InitializeAsync();
+    }
+
+    private void UpdateSessionMinimumSize()
+    {
+        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
+        double scale = Ui.WindowScale(this);
+        var minimum = WindowSizeSnapshot.SessionMinimum;
+        int width = (int)Math.Ceiling(minimum.WidthDip * scale);
+        int height = (int)Math.Ceiling(minimum.HeightDip * scale);
+        if (presenter.PreferredMinimumWidth != width) presenter.PreferredMinimumWidth = width;
+        if (presenter.PreferredMinimumHeight != height) presenter.PreferredMinimumHeight = height;
     }
 
     private async Task InitializeAsync()
@@ -282,10 +306,11 @@ internal sealed partial class VideoWindow : Window
         if (closed || owned is null) return false;
         var timing = Volatile.Read(ref displaySwitchMeasurement);
         try {
-            if (epoch != 0 && epoch != (ulong)Interlocked.Read(ref encodedRoute)) return false;
             ulong generation = Volatile.Read(ref streamEpoch);
+            if (epoch != 0 && epoch != (ulong)Interlocked.Read(ref encodedRoute)) return false;
             bool accepted = NativePresenter.avw_push(owned, data, (nuint)data.Length, codec, width, height, key, timestamp, generation);
-            if (accepted && ReferenceEquals(surface, videoSurfaces.Target) && generation == Volatile.Read(ref streamEpoch))
+            if (accepted && ReferenceEquals(surface, videoSurfaces.Target) && generation == Volatile.Read(ref streamEpoch) &&
+                (epoch == 0 || epoch == (ulong)Interlocked.Read(ref encodedRoute)))
             {
                 var previous = surface.Geometry;
                 surface.Geometry = new SourceGeometry(width, height, generation);
@@ -438,7 +463,6 @@ internal sealed partial class VideoWindow : Window
         Interlocked.Increment(ref inputEpoch); SessionId = sid;
         SyncInputCoreBinding(true);
         allowInput = captureInput && displays.Current.HasValue;
-        StartVideoProgress(route);
         connectedAt = VideoMilliseconds; firstVisibleMs = null; lastVisibleDisplay = null;
         sessionStatus = null; SetDeviceDisplayName(name, reportedName); sessionOverlay.Visibility = Visibility.Collapsed;
         RefreshDisplayChrome(); RefreshStreamOverlay();
@@ -446,6 +470,33 @@ internal sealed partial class VideoWindow : Window
         FlushQuality();
     }
     internal void SetSessionStatus(string text) { if (closed) return; allowInput = false; micToggle.IsEnabled = false; HideNativeViewport(); ReleaseInput(); sessionStatus = text; status.Text = text; if (remote) { streamOverlay.Visibility = Visibility.Collapsed; RefreshDisplayChrome(); overlayText.Text = text; sessionOverlay.Visibility = Visibility.Visible; } }
+    internal async Task PrepareConnectionVideoAsync(ulong route)
+    {
+        // Stop the outgoing route from publishing while the window is reset.
+        Interlocked.Exchange(ref encodedRoute, 0);
+        SyncCorePresenters();
+        ResetRemoteMetadata();
+
+        var surface = videoSurfaces.Target;
+        await surface.RebuildTask;
+        inputStop.Token.ThrowIfCancellationRequested();
+        if (surface.Presenter is not { IsClosed: false, IsInvalid: false } handle ||
+            !NativePresenter.avw_stats(handle, out var status) || status.Error != 0)
+        {
+            await StartSurfaceRebuild(surface, 0, surface.LastVideoError);
+            inputStop.Token.ThrowIfCancellationRequested();
+        }
+        if (surface.Presenter is not { IsClosed: false, IsInvalid: false })
+            throw new InvalidOperationException("MF/D3D11 presenter is unavailable");
+        surface.RebuildAttempts = 0;
+        surface.NextRebuildAt = 0;
+        surface.LastVideoError = 0;
+        Interlocked.Exchange(ref soloRecoveryRequest, 0);
+        Interlocked.Exchange(ref surface.LastRecoveryRequest, 0);
+        StartVideoProgress(route);
+        BeginStream(route);
+    }
+
     internal void BeginStream(ulong epoch)
     {
         if (closed || presenter is not { } owned) return;
@@ -453,13 +504,13 @@ internal sealed partial class VideoWindow : Window
         SessionInputGeneration.Invalidate(ref inputEpoch);
         if (NativePresenter.avw_stats(owned, out var before)) recoveryFrame = before.Frames;
         ReleaseInput();
-        Interlocked.Exchange(ref encodedRoute, (long)epoch);
         ulong generation = NativePresenter.avw_begin_stream(owned, (ulong)Interlocked.Increment(ref presentationGeneration));
         if (generation == 0) throw new InvalidOperationException(Diagnostic);
         Volatile.Write(ref streamEpoch, generation);
         videoSurfaces.Target.Epoch = generation;
         videoSurfaces.Target.Geometry = new SourceGeometry(0, 0, generation);
         Volatile.Write(ref source, new SourceGeometry(0, 0, generation));
+        Interlocked.Exchange(ref encodedRoute, (long)epoch);
         SyncCorePresenters();
     }
     private void SyncCorePresenters()

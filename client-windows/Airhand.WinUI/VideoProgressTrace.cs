@@ -6,12 +6,15 @@ internal sealed record VideoPacketProgress(long Received, long Accepted, long Fe
 internal sealed record VideoSurfaceProgress(long SurfaceId, ulong Epoch, bool? SwapChainAttached,
     ulong LastBoundDeviceGeneration, ulong? DeviceGeneration, bool InVideoHost, bool Loaded, bool MarkedVisible,
     double Opacity, double WidthDip, double HeightDip, ulong? PresenterEpoch, ulong? PresentedEpoch,
-    ulong? FreshFramePresents, ulong? PresentsIncludingRedraw, uint? RecoveryState, int? HResult);
+    ulong? FreshFramePresents, ulong? PresentsIncludingRedraw, uint? RecoveryState, int? HResult,
+    ulong? GeometrySubmitted, ulong? GeometryApplied, ulong? GeometryProcessed, ulong? WorkerWakeups);
 
 internal sealed record VideoProgressSample(int Schema, DateTimeOffset TimestampUtc, int ProcessId, ulong Route,
     string Phase, long ElapsedMs, uint SelectedStream, uint? DisplayedStream, bool FrameFenced, bool Warm,
     bool WindowVisible, int VisiblePanelCount, VideoSurfaceProgress Displayed, VideoSurfaceProgress? Target,
-    VideoPacketProgress Stream0, VideoPacketProgress Stream1, int? ObserverHResult) : ClientDiagnosticSample;
+    VideoPacketProgress Stream0, VideoPacketProgress Stream1, int? ObserverHResult,
+    bool VideoReady, bool MappingReady, bool WaitingOverlayVisible, bool NativeViewportVisible,
+    uint? NativeOutputState, bool NativeOutputDetaching) : ClientDiagnosticSample;
 
 internal sealed class VideoProgressTrace(ulong route, long startedMs)
 {
@@ -47,6 +50,7 @@ internal sealed class VideoProgressTrace(ulong route, long startedMs)
 
     private readonly Counter stream0 = new(), stream1 = new();
     private long nextSample = startedMs;
+    private bool waitingOverlayVisible;
     internal ulong Route { get; } = route;
     internal long StartedMs { get; } = startedMs;
     internal void Note(ulong packetRoute, uint stream, uint sequence, bool queued, bool blocked)
@@ -62,9 +66,10 @@ internal sealed class VideoProgressTrace(ulong route, long startedMs)
     internal VideoPacketProgress Stream0 => stream0.Read();
     internal VideoPacketProgress Stream1 => stream1.Read();
     // Called on the UI thread. A delayed tick produces one sample, not a backlog.
-    internal bool IsDue(long now)
+    internal bool IsDue(long now, bool overlayVisible = false)
     {
-        if (now < nextSample) return false;
+        if (now < nextSample && overlayVisible == waitingOverlayVisible) return false;
+        waitingOverlayVisible = overlayVisible;
         nextSample = now + 10_000;
         return true;
     }

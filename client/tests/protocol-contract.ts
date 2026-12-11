@@ -42,6 +42,7 @@ export const contract = {
       "streams": [
         {
           "display": 1,
+          "maxFps": 2,
           "maxShort": 720
         },
         {

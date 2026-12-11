@@ -55,11 +55,13 @@ export interface DisplayInfo {
 
 /**
  * 一路画面看哪个显示器（airhand_proto::session::StreamView，见那里的"多屏"）：`display` 是 DisplayInfo.index，
- * `maxShort` 是按这一路显示的大小要的短边上限（0 = 不限，和画质设置里的取较严的）
+ * `maxShort` 是按这一路显示的大小要的短边上限（0 = 不限，和画质设置里的取较严的）。
+ * `maxFps` 是逐路帧率上限，省略或为 0 时沿用会话帧率。
  */
 export interface StreamView {
   display: number;
   maxShort: number;
+  maxFps?: number;
 }
 
 export type ServerState =

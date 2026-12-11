@@ -69,9 +69,9 @@
 //!
 //! # 关键帧
 //!
-//! 控制端要关键帧时带着它收到的最后一帧的序号（[`ControllerMsg::RequestKeyframe::after`]）：被控端在那之后已经发过
-//! 关键帧（正在路上）就不再编一个。控制端的几个地方（解码出错、换路时缺了帧、界面刚切回来）各自要、在一个往返里
-//! 连着要，被控端也只编一个：关键帧是最大的帧，偏偏又是在网络最差的时候要。
+//! 控制端要关键帧时带着它收到的最后一帧的序号（[`ControllerMsg::RequestKeyframe::after`]）。
+//! 被控端用这个序号合并短时间内的重复请求。控制端持续收不到在途关键帧、再次请求时，
+//! 被控端应重新发送可独立解码的画面，静止桌面也能恢复。
 //!
 //! # 帧流
 //!
@@ -130,7 +130,7 @@
 //! * 第 `i` 路走画面通道的第 `i` 路（[`crate::SessionLane::Video`]，每一路一条通道、一把密钥、一串计数），
 //!   画面包头也带有路号。每一路独立编码、确认和恢复。
 //! * 控制端用 [`ControllerMsg::View`] 说看哪几个显示器（第 `i` 项是第 `i` 路），以及每一路按显示的大小要多大的画面
-//!   （[`StreamView::max_short`]，和画质设置里的短边上限取较严的）。开始时看哪几个在握手里
+//!   （[`StreamView::max_short`]，和画质设置里的短边上限取较严的），以及可选帧率上限（[`StreamView::max_fps`]）。开始时看哪几个在握手里
 //!   （[`crate::handshake::ControllerIntro::view`]，空的是只看主显示器）。被控端最多同时发 [`HostHello::streams`] 路
 //!   （不超过 [`crate::MAX_STREAMS`]），多出来的、重复的、不存在的显示器不要。[`ControllerMsg::SelectDisplay`] 是只看一个
 //!   显示器的简便说法（这一路的大小只看画质设置）；
@@ -667,6 +667,10 @@ pub struct StreamView {
     #[cbor(n(1), default)]
     #[serde(default)]
     pub max_short: u16,
+    /// 这一路的帧率上限。0 表示沿用会话画质设置。
+    #[cbor(n(2), default, skip_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_fps: u8,
 }
 
 impl StreamView {
@@ -675,6 +679,7 @@ impl StreamView {
         Self {
             display,
             max_short: 0,
+            max_fps: 0,
         }
     }
 }
@@ -817,7 +822,8 @@ pub enum ControllerMsg {
     /// 画质设置变了（开始时的设置在握手里，见 [`crate::handshake::ControllerIntro`]）
     #[n(3)]
     Settings(#[n(0)] QualitySettings),
-    /// 要一个关键帧。`after`：控制端收到的这一路的最后一帧的序号（还没收到过时为 0），被控端在这之后发过关键帧就不再编
+    /// 要一个关键帧。`after` 表示控制端收到的这一路最后一帧的序号，尚未收到时为 0。
+    /// 被控端可据此合并短时间内的重复请求。
     /// （见模块说明的"关键帧"）
     #[n(4)]
     RequestKeyframe {
@@ -1573,12 +1579,13 @@ mod tests {
                 StreamView {
                     display: 0,
                     max_short: 720,
+                    max_fps: 2,
                 },
             ],
         };
         let back: ControllerMsg = minicbor::decode(&minicbor::to_vec(&view).unwrap()).unwrap();
         assert!(
-            matches!(back, ControllerMsg::View { ref streams } if streams.len() == 2 && streams[1].max_short == 720)
+            matches!(back, ControllerMsg::View { ref streams } if streams.len() == 2 && streams[1].max_short == 720 && streams[1].max_fps == 2)
         );
         assert_eq!(view.lane(), SessionLane::Control);
         assert_eq!(stricter_short(0, 720), 720);
@@ -1711,7 +1718,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(StreamView {
                 display: 1,
-                max_short: 720
+                max_short: 720,
+                max_fps: 0,
             })
             .unwrap(),
             json!({ "display": 1, "maxShort": 720 })

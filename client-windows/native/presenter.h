@@ -35,5 +35,6 @@ AVW size_t avw_diagnostic(void*, char*, size_t) noexcept;
 AVW uint64_t avw_begin_stream(void*,uint64_t) noexcept;
 AVW void avw_set_visible(void*, bool) noexcept;
 AVW bool avw_set_crop(void*, float, float, float, float) noexcept;
+enum AvwHwndState : unsigned { AVW_HWND_PENDING, AVW_HWND_READY, AVW_HWND_UNAVAILABLE, AVW_HWND_DETACHED };
 AVW unsigned avw_hwnd(void*, HWND) noexcept;
 AVW void avw_close(void*) noexcept;

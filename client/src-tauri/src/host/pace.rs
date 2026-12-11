@@ -27,7 +27,16 @@ impl Pacer {
     }
 
     pub fn set_fps(&mut self, fps: u8) {
-        self.period = period(fps);
+        let new_period = period(fps);
+        self.next = self
+            .next
+            .and_then(|next| next.checked_sub(self.period))
+            .map(|last| last + new_period);
+        self.period = new_period;
+    }
+
+    pub fn reset(&mut self) {
+        self.next = None;
     }
 
     /// 现在（`now`）还要等多久才能处理下一帧
@@ -37,6 +46,12 @@ impl Pacer {
             .map_or(Duration::ZERO, |earliest| {
                 earliest.saturating_duration_since(now)
             })
+    }
+
+    /// Background streams use the full period between processing attempts.
+    pub fn wait_capped(&self, now: Instant) -> Duration {
+        self.next
+            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
     }
 
     /// 处理了时间戳为 `stamp` 的一帧（采集的时刻；重新编码的旧画面用现在）
@@ -199,5 +214,36 @@ mod tests {
         p.done(later);
         let w = p.wait(later).as_secs_f64() * 1000.0;
         assert!(w > 20.0, "{w}");
+    }
+
+    #[test]
+    fn promotion_replaces_the_pending_background_interval() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(3);
+        pacer.done(now);
+        assert!(pacer.wait_capped(now) >= Duration::from_millis(333));
+        pacer.set_fps(60);
+        assert_eq!(pacer.wait(now + Duration::from_millis(20)), Duration::ZERO);
+        pacer.set_fps(3);
+        assert!(pacer.wait_capped(now) >= Duration::from_millis(333));
+        pacer.reset();
+        assert_eq!(pacer.wait(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_background_stream_respects_its_cap_on_a_continuously_changing_display() {
+        let start = Instant::now();
+        for fps in [1, 2, 3, 5] {
+            let mut pacer = Pacer::new(fps);
+            let mut output = 0;
+            for frame in 0..600 {
+                let now = start + Duration::from_nanos(frame * 1_000_000_000 / 60);
+                if pacer.wait_capped(now).is_zero() {
+                    pacer.done(now);
+                    output += 1;
+                }
+            }
+            assert_eq!(output, 10 * fps);
+        }
     }
 }

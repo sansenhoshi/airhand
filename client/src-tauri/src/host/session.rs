@@ -467,6 +467,10 @@ impl Desktop {
         s
     }
 
+    fn stream_max_fps(&self, stream: usize) -> Option<u8> {
+        self.view.get(stream).map(|v| v.max_fps).filter(|&fps| fps > 0)
+    }
+
     /// 第 0 路画面是哪个显示器
     fn current(&self) -> u8 {
         self.view.first().map_or(0, |v| v.display)
@@ -515,10 +519,8 @@ impl Desktop {
                     if let Some(join) = self.retiring[stream].take() { let _ = join.await; }
                 }
                 (Some(w), Some(n)) if running && w.display == n.display => {
-                    if w.max_short != n.max_short
-                        && let Some(p) = &self.pipelines[stream]
-                    {
-                        p.update_settings(self.stream_settings(stream));
+                    if w != n && let Some(p) = &self.pipelines[stream] {
+                        p.update_settings(self.stream_settings(stream), self.stream_max_fps(stream));
                     }
                 }
                 (_, Some(n)) => {
@@ -542,6 +544,7 @@ impl Desktop {
                         stream: stream as u8,
                         display: n.display,
                         settings: self.stream_settings(stream),
+                        max_fps: self.stream_max_fps(stream),
                         video: self.video[stream].clone(),
                         out: self.out.clone(),
                         flow: self
@@ -733,7 +736,7 @@ impl Platform for Desktop {
                 self.settings = s;
                 for (stream, p) in self.pipelines.iter().enumerate() {
                     if let Some(p) = p {
-                        p.update_settings(self.stream_settings(stream));
+                        p.update_settings(self.stream_settings(stream), self.stream_max_fps(stream));
                     }
                 }
             }
@@ -1019,6 +1022,7 @@ mod tests {
             StreamView {
                 display: 1,
                 max_short: 720,
+                max_fps: 3,
             },
         ];
         assert_eq!(
@@ -1027,7 +1031,8 @@ mod tests {
                 StreamView::display(0),
                 StreamView {
                     display: 2,
-                    max_short: 720
+                    max_short: 720,
+                    max_fps: 3,
                 }
             ]
         );

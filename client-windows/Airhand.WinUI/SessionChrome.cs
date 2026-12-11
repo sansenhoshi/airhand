@@ -10,14 +10,14 @@ namespace Airhand.WinUI;
 internal sealed partial class VideoWindow
 {
     private static TextBlock ChromeText(string text, bool secondary = false) => new() { Text = text, Style = (Style)Application.Current.Resources[secondary ? "SessionSecondaryTextStyle" : "SessionTextStyle"] };
-    private readonly TextBlock remoteName = new() { Text = "正在连接…", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap };
+    private readonly TextBlock remoteName = new() { Text = "正在连接…", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap };
     private string? reportedDeviceName;
     private readonly TextBlock remoteCode = ChromeText("", true);
     private readonly StackPanel metricFields = new() { Orientation = Orientation.Horizontal, Spacing = SessionChromeLayout.MetricGap, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly TextBlock fpsField = MetricField(SessionChromeLayout.FpsWidth, "— FPS"), rateField = MetricField(SessionChromeLayout.RateWidth, "—Mbps"), rttField = MetricField(SessionChromeLayout.RttWidth, "—ms");
     private static TextBlock MetricField(double width, string initial)
     {
-        var field = ChromeText(initial);
+        var field = ChromeText(initial, secondary: true);
         field.Width = width; field.TextAlignment = TextAlignment.Center;
         field.TextWrapping = TextWrapping.NoWrap; field.TextTrimming = TextTrimming.CharacterEllipsis;
         Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(field, FontNumeralAlignment.Tabular);
@@ -51,7 +51,7 @@ internal sealed partial class VideoWindow
     private readonly HashSet<MenuFlyoutPresenter> preparedMenuPresenters = [];
     private readonly Style controlMenuPresenterStyle = (Style)Application.Current.Resources["SessionControlMenuPresenterStyle"];
     private Button? controlCenterTrigger;
-    private readonly BitmapIcon controlCenterIcon = Ui.Icon("gear", 15);
+    private readonly BitmapIcon controlCenterIcon = Ui.Icon("wrench", 15);
     private readonly TextBlock controlCenterLabel = ChromeText("控制中心");
     private MenuFlyout? controlCenterFlyout;
     internal void PreviewControlCenter()
@@ -87,15 +87,23 @@ internal sealed partial class VideoWindow
 
     private Grid BuildRemoteChrome()
     {
-        var chrome = new Grid { Style = (Style)Application.Current.Resources["SessionTitleStripStyle"], Padding = new Thickness(10, 0, 146, 0), ColumnSpacing = 6 };
-        chrome.RowDefinitions.Add(new RowDefinition { Height = new GridLength(SessionChromeLayout.TitleHeight) });
-        foreach (double width in new[] { SessionChromeLayout.MaxIdentityWidth, -1, SessionChromeLayout.FullMetricsWidth, SessionChromeLayout.FullControlsWidth })
+        var caption = sessionCaptionBackground = new Grid
+        {
+            Style = (Style)Application.Current.Resources["SessionTitleStripStyle"],
+            Height = SessionChromeLayout.TitleHeight
+        };
+        var chrome = new Grid { Padding = new Thickness(10, 0, 0, 0), ColumnSpacing = 6 };
+        caption.Children.Add(chrome);
+        chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        foreach (double width in new[] { -1, SessionChromeLayout.FullMetricsWidth, SessionChromeLayout.FullControlsWidth })
             chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = width < 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(width) });
-        var caption = sessionCaptionBackground = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
-        Grid.SetColumnSpan(caption, 4); chrome.Children.Add(caption);
+        chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3 * SessionChromeLayout.CaptionButtonWidth) });
         var identityButton = new Button { Style = (Style)Application.Current.Resources["SubtleButtonStyle"], Height = SessionChromeLayout.ControlHeight, MinHeight = SessionChromeLayout.ControlHeight, MinWidth = 0,
-            CornerRadius = new CornerRadius(5), Padding = new Thickness(4, 0, 4, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center };
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(4, 0, 4, 0), MaxWidth = SessionChromeLayout.MaxIdentityWidth,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         sessionIdentity = identityButton;
+        identityButton.SizeChanged += (_, _) => LayoutDisplayTabs();
         var identity = new Grid { ColumnSpacing = 5, IsHitTestVisible = false };
         identity.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); identity.ColumnDefinitions.Add(new ColumnDefinition());
         identity.Children.Add(Ui.Icon("display", 15)); Grid.SetColumn(remoteName, 1); identity.Children.Add(remoteName); identityButton.Content = identity; chrome.Children.Add(identityButton);
@@ -129,12 +137,13 @@ internal sealed partial class VideoWindow
         var flyout = controlCenterFlyout = new MenuFlyout { MenuFlyoutPresenterStyle = controlMenuPresenterStyle };
         flyout.Opening += (_, _) => { chromeMenuOpen = true; HideNativeViewport(); ReleaseInput(); BuildControlCenter(flyout); };
         flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed) trigger.Focus(FocusState.Programmatic); UpdateNativeViewport(); };
-        // Use AppWindow's native standard 32 DIP caption and explicit passthrough regions.
-        // Do not mix this with Window.SetTitleBar's separate XAML region tracker.
-        trigger.Flyout = flyout; ExtendsContentIntoTitleBar = true; AppWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Standard;
+        trigger.Flyout = flyout;
+        // Anchor the window buttons directly to the outer edge, independent of the tab and metric columns.
+        caption.Children.Add(BuildSessionCaptionButtons());
+        ConfigureSessionWindowFrame();
         InitializeSessionCaptionInput();
         chrome.LayoutUpdated += (_, _) => UpdateSessionCaptionRegions();
-        chrome.ActualThemeChanged += (_, _) => { if (chromeMenuOpen) flyout.Hide(); metricsToolTip.RequestedTheme = chrome.ActualTheme; AppWindow.TitleBar.ButtonForegroundColor = chrome.ActualTheme == ElementTheme.Dark ? Colors.White : Colors.Black; AppWindow.TitleBar.ButtonBackgroundColor = Colors.Transparent; AppWindow.TitleBar.ButtonInactiveBackgroundColor = Colors.Transparent; AppWindow.TitleBar.ButtonInactiveForegroundColor = chrome.ActualTheme == ElementTheme.Dark ? Colors.LightGray : Colors.DimGray; RefreshDisplayChrome(); };
+        chrome.ActualThemeChanged += (_, _) => { if (chromeMenuOpen) flyout.Hide(); metricsToolTip.RequestedTheme = chrome.ActualTheme; RefreshDisplayChrome(); };
         chrome.SizeChanged += (_, _) =>
         {
             LayoutSessionChrome();
@@ -157,7 +166,7 @@ internal sealed partial class VideoWindow
             MaxWidth = 400,
             Child = overlay
         });
-        sessionToolbar = chrome; return chrome;
+        sessionToolbar = chrome; return caption;
     }
     private void PrepareMenuRow(MenuFlyoutItemBase item)
     {
@@ -199,7 +208,7 @@ internal sealed partial class VideoWindow
         var quality = BuildQualityMenu((key, label, iconName, enabled) => Branch(key, label, iconName, enabled));
         var window = Branch("window", "窗口", "layout-header");
         BuildViewportMenu(window);
-        window.Items.Add(Action(isFullScreen ? "退出全屏" : "全屏", isFullScreen ? "chevrons-collapse-from-lines" : "arrows-expand", ToggleSessionFullscreen));
+        window.Items.Add(Action(isFullScreen ? "退出全屏" : "全屏", isFullScreen ? "chevrons-collapse-from-lines" : "square-dashed", ToggleSessionFullscreen));
         var audio = Branch("audio", "声音", "volume", SessionId != 0);
         var audioOn = new ToggleMenuFlyoutItem { Text = "播放远端声音", IsChecked = audioEnabled };
         var audioTip = new ToolTip(); audioTip.SetBinding(ContentControl.ContentProperty, new Microsoft.UI.Xaml.Data.Binding { Source = audioStatus, Path = new PropertyPath("Text") }); ToolTipService.SetToolTip(audioOn, audioTip);
@@ -325,19 +334,17 @@ internal sealed partial class VideoWindow
     {
         if (sessionToolbar is null) return;
         double width = sessionToolbar.ActualWidth;
-        var shownPanel = videoSurfaces.Displayed.Panel;
-        double scale = shownPanel.CompositionScaleX > 0 ? shownPanel.CompositionScaleX : 1;
-        double reserved = isFullScreen ? 0 : AppWindow.TitleBar.RightInset / scale;
-        sessionToolbar.Padding = new Thickness(10, 0, 8 + reserved, 0);
-        var layout = SessionChromeLayout.Measure(width, sessionToolbar.Padding.Left + sessionToolbar.Padding.Right, sessionToolbar.ColumnSpacing, displays.Displays.Length);
+        var layout = SessionChromeLayout.Measure(width, sessionToolbar.Padding.Left + sessionToolbar.Padding.Right + SessionCaptionWidth,
+            sessionToolbar.ColumnSpacing, displays.Displays.Length);
         encoderTag.Visibility = remoteCode.Visibility = linkText.Visibility = Visibility.Collapsed;
         fpsField.Visibility = layout.MetricTier == SessionMetricTier.Full ? Visibility.Visible : Visibility.Collapsed;
         rateField.Visibility = layout.MetricTier >= SessionMetricTier.RateAndRtt ? Visibility.Visible : Visibility.Collapsed;
         rttField.Visibility = layout.MetricTier >= SessionMetricTier.RttOnly ? Visibility.Visible : Visibility.Collapsed;
         metricFields.Visibility = layout.MetricTier == SessionMetricTier.None ? Visibility.Collapsed : Visibility.Visible;
-        sessionToolbar.ColumnDefinitions[0].Width = new GridLength(layout.IdentityWidth);
+        if (sessionIdentity is not null) sessionIdentity.MaxWidth = layout.IdentityWidth;
         sessionToolbar.ColumnDefinitions[2].Width = new GridLength(layout.MetricsWidth);
         sessionToolbar.ColumnDefinitions[3].Width = new GridLength(layout.ControlsWidth);
+        sessionToolbar.ColumnDefinitions[4].Width = new GridLength(isFullScreen ? 0 : 3 * SessionChromeLayout.CaptionButtonWidth);
         if (sessionMetrics is not null)
         {
             sessionMetrics.Visibility = layout.MetricTier == SessionMetricTier.None ? Visibility.Collapsed : Visibility.Visible;

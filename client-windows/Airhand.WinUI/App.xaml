@@ -6,6 +6,9 @@
  </ResourceDictionary.MergedDictionaries>
  <ResourceDictionary.ThemeDictionaries>
   <ResourceDictionary x:Key="Light">
+   <SolidColorBrush x:Key="SessionCloseHoverBrush" Color="#C42B1C"/>
+   <SolidColorBrush x:Key="SessionClosePressedBrush" Color="#A4261A"/>
+   <SolidColorBrush x:Key="SessionCloseActiveForeground" Color="White"/>
    <LinearGradientBrush x:Key="SnapshotCaptionBrush" StartPoint="0,0" EndPoint="0,1">
     <GradientStop Offset="0" Color="#00000000"/><GradientStop Offset="0.65" Color="#B0000000"/><GradientStop Offset="1" Color="#DE000000"/>
    </LinearGradientBrush>
@@ -16,6 +19,9 @@
    <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemAccentColor}" Opacity="0.12"/>
   </ResourceDictionary>
   <ResourceDictionary x:Key="Default">
+   <SolidColorBrush x:Key="SessionCloseHoverBrush" Color="#C42B1C"/>
+   <SolidColorBrush x:Key="SessionClosePressedBrush" Color="#A4261A"/>
+   <SolidColorBrush x:Key="SessionCloseActiveForeground" Color="White"/>
    <LinearGradientBrush x:Key="SnapshotCaptionBrush" StartPoint="0,0" EndPoint="0,1">
     <GradientStop Offset="0" Color="#00000000"/><GradientStop Offset="0.65" Color="#B0000000"/><GradientStop Offset="1" Color="#DE000000"/>
    </LinearGradientBrush>
@@ -26,6 +32,9 @@
    <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemAccentColor}" Opacity="0.22"/>
   </ResourceDictionary>
   <ResourceDictionary x:Key="HighContrast">
+   <SolidColorBrush x:Key="SessionCloseHoverBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+   <SolidColorBrush x:Key="SessionClosePressedBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+   <SolidColorBrush x:Key="SessionCloseActiveForeground" Color="{ThemeResource SystemColorHighlightTextColor}"/>
    <SolidColorBrush x:Key="SnapshotCaptionBrush" Color="{ThemeResource SystemColorWindowColor}"/>
    <SolidColorBrush x:Key="SnapshotCaptionForeground" Color="{ThemeResource SystemColorWindowTextColor}"/>
    <SolidColorBrush x:Key="SessionTabStripBrush" Color="{ThemeResource SystemColorButtonFaceColor}"/>
@@ -34,6 +43,36 @@
    <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemColorWindowColor}"/>
   </ResourceDictionary>
  </ResourceDictionary.ThemeDictionaries>
+ <Style x:Key="SessionCloseButtonStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+  <Setter Property="Template">
+   <Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <ContentPresenter x:Name="ContentPresenter" Background="{TemplateBinding Background}"
+                       Foreground="{TemplateBinding Foreground}" Content="{TemplateBinding Content}"
+                       HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                       VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}">
+      <VisualStateManager.VisualStateGroups>
+       <VisualStateGroup x:Name="CommonStates">
+        <VisualState x:Name="Normal"/>
+        <VisualState x:Name="PointerOver">
+         <VisualState.Setters>
+          <Setter Target="ContentPresenter.Background" Value="{ThemeResource SessionCloseHoverBrush}"/>
+          <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource SessionCloseActiveForeground}"/>
+         </VisualState.Setters>
+        </VisualState>
+        <VisualState x:Name="Pressed">
+         <VisualState.Setters>
+          <Setter Target="ContentPresenter.Background" Value="{ThemeResource SessionClosePressedBrush}"/>
+          <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource SessionCloseActiveForeground}"/>
+         </VisualState.Setters>
+        </VisualState>
+       </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+     </ContentPresenter>
+    </ControlTemplate>
+   </Setter.Value>
+  </Setter>
+ </Style>
  <!-- Equal-width display tabs can shrink to one icon before native overflow starts. -->
  <x:Double x:Key="TabViewItemMinWidth">40</x:Double>
  <ControlTemplate x:Key="DeviceGroupHeaderTemplate" TargetType="NavigationViewItemHeader">

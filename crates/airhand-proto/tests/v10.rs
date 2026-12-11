@@ -395,6 +395,7 @@ fn multi_display_formats_keep_their_wire_encoding() {
             StreamView {
                 display: 0,
                 max_short: 720,
+                max_fps: 0,
             },
         ],
     };
@@ -414,6 +415,27 @@ fn multi_display_formats_keep_their_wire_encoding() {
         hex(&framing::to_vec(&mv)),
         "8201820081820083fa3f000000fa3e80000001"
     );
+}
+
+#[test]
+fn views_with_a_fps_limit_keep_v10_compatibility() {
+    #[derive(Decode)]
+    struct LegacyStreamView {
+        #[n(0)]
+        display: u8,
+        #[cbor(n(1), default)]
+        max_short: u16,
+    }
+
+    let legacy: StreamView = framing::decode_known(&[0x82, 1, 0x19, 0x02, 0x1c]).unwrap();
+    assert_eq!(legacy.max_fps, 0);
+    let limited = StreamView { max_fps: 2, ..legacy };
+    let wire = framing::to_vec(&limited);
+    assert_eq!(hex(&wire), "830119021c02");
+    let new: StreamView = framing::decode_known(&wire).unwrap();
+    assert_eq!(new, limited);
+    let old: LegacyStreamView = framing::decode_known(&wire).unwrap();
+    assert_eq!((old.display, old.max_short), (1, 540));
 }
 
 #[test]

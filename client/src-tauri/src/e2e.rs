@@ -33,6 +33,215 @@ use crate::status;
 #[path = "../../../client-windows/tests/authenticated.rs"]
 mod winui_composition;
 
+#[cfg(windows)]
+mod desktop_host_restart {
+    use super::*;
+    use airhand_link::controller::{
+        ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed,
+    };
+    use openh264::formats::YUVSource;
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use tokio::sync::{mpsc, watch};
+
+    fn loopback_relay() -> crate::config::ServerChoice {
+        let value = std::env::var("AIRHAND_E2E_LOCAL_RELAY").expect("local test relay required");
+        let address: std::net::SocketAddr = value.parse().unwrap();
+        assert!(address.ip().is_loopback());
+        crate::config::ServerChoice::new(&value, "").unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "child of the isolated desktop host restart test"]
+    async fn host_child() {
+        let Some(root) = std::env::var_os("AIRHAND_E2E_HOST_CHILD") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        crate::config::select_desktop_test_config(root.join("config.toml"));
+        crate::config::apply_server(&loopback_relay());
+        crate::host::ending::set_lock_on_end(false);
+        let hub = status::new_hub();
+        let host = HostService::start(hub.clone(), HostCode::default());
+        let ready = wait_host(&hub).await;
+        std::fs::write(root.join("ready-tmp"), serde_json::to_vec(&ready).unwrap()).unwrap();
+        std::fs::rename(root.join("ready-tmp"), root.join("ready")).unwrap();
+        tokio::task::spawn_blocking(|| {
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+        })
+        .await
+        .unwrap();
+        drop(host);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    struct HostChild(Child);
+
+    impl HostChild {
+        async fn start(root: &Path) -> (Self, u32, Option<String>) {
+            let ready = root.join("ready");
+            match std::fs::remove_file(&ready) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("removing previous readiness marker: {error}"),
+            }
+            let mut host = Self(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "e2e::desktop_host_restart::host_child", "--ignored"])
+                    .env("AIRHAND_E2E_HOST_CHILD", root)
+                    .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let (code, pairing) = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Ok(bytes) = std::fs::read(&ready) {
+                        break serde_json::from_slice(&bytes).unwrap();
+                    }
+                    assert!(host.0.try_wait().unwrap().is_none(), "test host exited before registering");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("test host did not register");
+            (host, code, pairing)
+        }
+
+        async fn stop(mut self) {
+            drop(self.0.stdin.take());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(status) = self.0.try_wait().unwrap() {
+                        assert!(status.success(), "isolated test host failed: {status}");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("test host did not shut down");
+        }
+    }
+
+    impl Drop for HostChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct Observer {
+        packets: mpsc::UnboundedSender<Vec<u8>>,
+        closed: watch::Sender<bool>,
+    }
+
+    impl SessionUi for Observer {
+        fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+            if VideoHeader::decode(&packet).is_some() {
+                self.packets.send(packet).map_err(|_| UiClosed)?;
+            }
+            Ok(())
+        }
+
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+            if matches!(event, SessionEvent::Closed { .. }) {
+                self.closed.send_replace(true);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires AIRHAND_E2E_LOCAL_RELAY and an interactive Windows desktop"]
+    async fn reconnects_and_decodes_real_desktop() {
+        crate::config::apply_server(&loopback_relay());
+        let root = tempfile::tempdir().unwrap();
+        let (host, code, pairing) = HostChild::start(root.path()).await;
+        let initial_host_pid = host.0.id();
+        let mut host = Some(host);
+        let (status_tx, mut status_rx) = watch::channel(ServerState::Connecting);
+        let service = ControllerService::start(
+            crate::config::link(),
+            tokio::runtime::Handle::current(),
+            Arc::new(move |state| { status_tx.send_replace(state); }),
+            Arc::new(|_| {}),
+            Identity::generate(),
+        );
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            status_rx.wait_for(|state| matches!(state, ServerState::Connected)),
+        ).await.unwrap().unwrap();
+        let mut options = ConnectOptions {
+            pairing,
+            force_relay: true,
+            settings: QualitySettings {
+                codec: Codec::H264,
+                fps: 15,
+                max_short: 720,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut first_sid = None;
+
+        for generation in [1, 2] {
+            let (packets, mut video) = mpsc::unbounded_channel();
+            let (closed, mut did_close) = watch::channel(false);
+            let ui = Arc::new(Observer { packets, closed });
+            let started = Instant::now();
+            let session = service.connect(&code.to_string(), options.clone(), ui, Frontend::Browser)
+                .await.expect("authenticated test desktop connection");
+            assert_ne!(first_sid, Some(session.sid));
+            if let Some(host_key) = &options.host_key {
+                assert!(session.host_key == *host_key, "restart changed the authenticated host identity");
+            }
+            let mut decoder = openh264::decoder::Decoder::new().unwrap();
+            let (width, height) = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let packet = video.recv().await.expect("video observer disconnected");
+                    let header = VideoHeader::decode(&packet).unwrap();
+                    service.ack(session.sid, header.stream, header.seq).unwrap();
+                    if !header.key {
+                        continue;
+                    }
+                    assert_eq!(header.codec, Codec::H264);
+                    let payload = media::payload(&packet).unwrap();
+                    assert!(openh264::nal_units(payload).any(|nal| {
+                        let prefix = nal.iter().position(|byte| *byte != 0).unwrap_or(nal.len());
+                        nal.get(prefix + 1).is_some_and(|header| header & 0x1f == 5)
+                    }), "H.264 key access unit lacks an IDR slice");
+                    if let Some(frame) = decoder.decode(payload).expect("decode captured H.264 IDR") {
+                        let dimensions = frame.dimensions();
+                        assert_eq!(dimensions, (header.width.into(), header.height.into()));
+                        break dimensions;
+                    }
+                }
+            }).await.expect("captured H.264 IDR timed out");
+            println!(
+                "host generation {generation}, pid {}, decoded {width}x{height} IDR in {} ms",
+                host.as_ref().unwrap().0.id(), started.elapsed().as_millis()
+            );
+            if generation == 1 {
+                first_sid = Some(session.sid);
+                options.resume = Some(session.resume);
+                options.host_key = Some(session.host_key);
+                options.pairing = None;
+                host.take().unwrap().stop().await;
+                tokio::time::timeout(Duration::from_secs(10), did_close.wait_for(|closed| *closed))
+                    .await.expect("controller did not detect host process exit").unwrap();
+                let (next_host, next_code, _) = HostChild::start(root.path()).await;
+                assert_ne!(next_host.0.id(), initial_host_pid, "host process did not change");
+                assert_eq!(next_code, code, "restarted host changed its control code");
+                host = Some(next_host);
+            }
+        }
+        host.unwrap().stop().await;
+    }
+}
+
 /// 控制通道（或者大块通道）的发送端：加密之后写进去
 struct Ctl {
     send: quinn::SendStream,
@@ -782,6 +991,7 @@ async fn e2e_multi_display() {
                         StreamView {
                             display: 1,
                             max_short: 720,
+                            max_fps: 0,
                         },
                     ],
                 })

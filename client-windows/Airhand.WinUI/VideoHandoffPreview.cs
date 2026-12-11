@@ -29,18 +29,105 @@ internal sealed partial class VideoWindow
             i += prefix;
         }
         Check(starts.Count >= 10, "fixture contains explicit compressed access units"); starts[0] = 0;
-        void Feed(int count)
+        async Task FeedAsync(int count)
         {
+            ulong before = Stats.Frames;
             for (int i = 0; i < count; ++i)
+            {
                 Check(PushEncoded(bytes[starts[i]..starts[i + 1]], codec, 2560, 1440, i == 0, (ulong)i * 16667), "native compressed access unit accepted");
+                ulong expected = before + (ulong)i + 1;
+                await WaitAsync(() => Stats.Frames >= expected);
+            }
         }
         object[] monitors = [new { index = 0, name = "Fixture A", width = 2560, height = 1440, primary = true }, new { index = 1, name = "Fixture B", width = 2560, height = 1440, primary = false }];
+        async Task VerifyReconnectAsync()
+        {
+            var reconnectSurface = videoSurfaces.Displayed;
+            var oldPresenter = reconnectSurface.Presenter!;
+            var oldEpoch = streamEpoch;
+            var binds = new List<(ulong Route, uint Stream, nint Handle, ulong Epoch)>();
+            var priorBind = BindCorePresenter;
+            BindCorePresenter = (route, stream, handle, epoch) => binds.Add((route, stream, handle, epoch));
+            try
+            {
+                SyncCorePresenters();
+                reconnectSurface.RebuildAttempts = 6;
+                reconnectSurface.NextRebuildAt = VideoMilliseconds + 10_000;
+                reconnectSurface.BindSwapChain(0);
+                oldPresenter.Dispose();
+                SubmitGeometry(reconnectSurface);
+                NoteConnectionLost();
+                SessionId = 0;
+                await surfaceCreation.WaitAsync();
+                Task reconnect;
+                try
+                {
+                    reconnect = PrepareConnectionVideoAsync(2);
+                    Check(!reconnect.IsCompleted && !PushEncoded(bytes[starts[0]..starts[1]], codec, 2560, 1440, true, 0, 1),
+                        "the old route is fenced while the replacement presenter is still being created");
+                    ReceiveDirectVideoMeta(0, codec, 1, 1, true, true, oldEpoch, 1, 0, 0, 0);
+                    Check(Volatile.Read(ref source).Width != 1, "metadata arriving from the old route during recovery cannot change the viewport");
+                }
+                finally { surfaceCreation.Release(); }
+                await reconnect;
+                Check(ReferenceEquals(videoSurfaces.Displayed, reconnectSurface) &&
+                    reconnectSurface.Presenter is { IsClosed: false } && !ReferenceEquals(reconnectSurface.Presenter, oldPresenter) &&
+                    reconnectSurface.RebuildAttempts == 0 && reconnectSurface.NextRebuildAt == 0,
+                    "reconnect replaces an unavailable decoder on the existing surface and resets its exhausted recovery budget");
+                Check(streamEpoch > oldEpoch && binds.Exists(b => b is (1, 0, 0, 0)) &&
+                    binds.Exists(b => b.Route == 2 && b.Stream == 0 && b.Handle != 0 && b.Epoch == streamEpoch),
+                    "reconnect detaches the old route and binds the new route to the replacement presenter before connecting");
+                var firstFrame = bytes[starts[0]..starts[1]];
+                Check(!PushEncoded(firstFrame, codec, 2560, 1440, true, 0, 1),
+                    "an encoded frame from the previous route cannot enter the new session");
+                ReceiveDirectVideoMeta(0, codec, 2560, 1440, true, true, oldEpoch, 2, 0, 0, 0);
+                Check(Volatile.Read(ref source).Width == 0 && !StreamOperable, "old presenter metadata cannot publish geometry for the new route");
+                SetConnected(2, 2, "重连验证");
+                MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, displays = monitors }));
+                await FeedAsync(2);
+                await WaitAsync(() => StreamOperable && Stats.PresentedEpoch == streamEpoch);
+                Check(Stats.Presents > 0 && SessionId == 2, "the new route presents decoded video on the reconnected window");
+            }
+            finally { BindCorePresenter = priorBind; }
+        }
         RemoteAction += commands.Add;
+        async Task VerifyRetainedResizeAsync()
+        {
+            var initial = AppWindow.Size;
+            var initialStats = Stats;
+            var surface = videoSurfaces.Displayed;
+            bool showedWaiting = false;
+            var observer = streamOverlay.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
+                showedWaiting |= streamOverlay.Visibility == Visibility.Visible);
+            try
+            {
+                for (int i = 1; i <= 4; i++)
+                {
+                    AppWindow.Resize(new Windows.Graphics.SizeInt32(initial.Width + i * 8, initial.Height + i * 6));
+                    await Task.Delay(30);
+                    RefreshStreamOverlay();
+                    Check(StreamOperable, "resizing a visible video disabled its mapped stream");
+                }
+                AppWindow.Resize(initial);
+                await WaitAsync(() => Stats.GeometryApplied > initialStats.GeometryApplied &&
+                    Stats.GeometryApplied == Stats.GeometrySubmitted && Stats.Presents > initialStats.Presents);
+                Check(!showedWaiting && ReferenceEquals(videoSurfaces.Displayed, surface) && Stats.Frames == initialStats.Frames,
+                    "resizing a retained frame showed the waiting overlay or replaced the displayed stream");
+            }
+            finally { streamOverlay.UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, observer); }
+        }
         try
         {
             Check(streamOverlay.Visibility == Visibility.Visible && streamMessage.Text.Contains("等待画面") && !StreamOperable, "connected transport without a presented frame shows a persistent waiting state and cannot accept input");
-            Feed(8); await WaitAsync(() => Stats.Frames >= 8 && StreamOperable && firstVisibleMs.HasValue);
+            BeginStream(1);
+            await FeedAsync(8); await WaitAsync(() => StreamOperable && firstVisibleMs.HasValue);
             Check(streamOverlay.Visibility == Visibility.Collapsed && firstVisibleMs >= 0, "the first visible frame and valid input mapping clear the waiting state");
+            if (Environment.GetCommandLineArgs().Contains("--reconnect-only"))
+            {
+                await VerifyReconnectAsync();
+                return checks.ToArray();
+            }
+            await VerifyRetainedResizeAsync();
             var old = videoSurfaces.Displayed; var oldHandle = old.Presenter!;
             Check(videoHost.Children.Count == 1 && old.Panel.Opacity == 1, "old video container starts visible");
             SelectDisplay(1); await displayPreparationTask;
@@ -51,7 +138,7 @@ internal sealed partial class VideoWindow
             Check(!displayFrameFence && !videoReady && videoSurfaces.HasCandidate && old.Panel.Opacity == 1, "remote confirmation alone does not replace the old picture or enable input readiness");
             Check(NativePresenter.avw_stats(oldHandle, out var frozen) && frozen.Frames == 8, "old container still owns its retained frame while the new container is empty");
             await CaptureTreeAsync(sessionToolbar!, Path.ChangeExtension(evidence, ".waiting.png"));
-            Feed(8); await WaitAsync(() => !videoSurfaces.HasCandidate && Stats.Frames >= 8);
+            await FeedAsync(8); await WaitAsync(() => !videoSurfaces.HasCandidate);
             Check(panel.Opacity == 1 && videoHost.Children.Count == 1 && old.Presenter is null, "new first frame promotes the new panel and detaches the old one");
             await surfaceRetirement;
             Check(Stats.Frames >= 8 && presenter is { IsClosed: false, IsInvalid: false } && SessionId == 1, "retiring the old native handle preserves new video and session ownership");
@@ -62,7 +149,7 @@ internal sealed partial class VideoWindow
             await displayPreparationTask;
             Check(commands.Count(c => c.StartsWith("display:", StringComparison.Ordinal)) == 1, "rapid superseded selections do not send an obsolete display command");
             Check(videoSurfaces.HasCandidate && videoHost.Children.Count == 2 && !displayFrameFence, "returning to the confirmed remote display requests a new local keyframe without waiting for a duplicate display ACK");
-            Feed(8); await WaitAsync(() => !videoSurfaces.HasCandidate && Stats.Frames >= 8); await surfaceRetirement;
+            await FeedAsync(8); await WaitAsync(() => !videoSurfaces.HasCandidate); await surfaceRetirement;
             Check(videoHost.Children.Count == 1 && presenter is { IsClosed: false } && SessionId == 1, "rapid return completes with one live displayed container and no duplicate session");
             var views = new List<DisplayStreamRequest[]>();
             void ViewChanged(DisplayStreamRequest[] view) => views.Add(view);
@@ -73,20 +160,33 @@ internal sealed partial class VideoWindow
                 MediaStatus(JsonSerializer.SerializeToElement(new { type = "hello", codecs = new[] { "h264", "h265" }, maxStreams = 2, current = 1, shown = new[] { 1 }, displays = monitors }));
                 await warmPreparation;
                 Check(warmStreamsEnabled && warmSurfaces.Count == 2 && videoHost.Children.Count == 2, "low-preview mode creates exactly two session-owned video containers");
-                Check(views.Count == 1 && views[0].SequenceEqual(new[] { new DisplayStreamRequest(1, 0), new DisplayStreamRequest(0, 540) }), "initial view preserves the current display as stream zero and bounds the other stream");
+                DisplayStreamRequest[] primaryView = [new(1, 0), new(0, DisplayWarmPlan.PreviewShortEdge, DisplayWarmPlan.PreviewMaxFps)];
+                DisplayStreamRequest[] backgroundView = [new(1, DisplayWarmPlan.PreviewShortEdge, DisplayWarmPlan.PreviewMaxFps), new(0, 0)];
+                Check(views.Count == 1 && views[0].SequenceEqual(primaryView), "initial view preserves the current display as stream zero and bounds the other stream");
                 MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, shown = new[] { 1, 0 }, displays = monitors }));
                 Check(AcceptsVideoStream(1) && warmPlan.Confirmed, "peer-confirmed background stream is accepted instead of discarded");
-                for (int i = 0; i < 8; ++i)
-                    Check(ReceiveVideoPacket(1, bytes[starts[i]..starts[i + 1]], codec, 2560, 1440, i == 0, (ulong)i * 16667, 1, starts[i + 1] - starts[i] + 24), "background compressed frame routes to its own native container");
-                await WaitAsync(() => WarmReady(1, out var value) && value.Frames >= 8);
                 var primary = warmSurfaces[0]; var background = warmSurfaces[1];
-                var primaryHandle = primary.Presenter; var backgroundHandle = background.Presenter;
+                var primaryHandle = primary.Presenter!; var backgroundHandle = background.Presenter!;
+                SelectDisplay(0);
+                Check(views[^1].SequenceEqual(backgroundView) && ActiveVideoStream == 0 && !StreamOperable &&
+                    ReferenceEquals(videoSurfaces.Displayed, primary), "a cold warm target gets foreground settings while its first frame and input mapping are pending");
+                SelectDisplay(1);
+                Check(views[^1].SequenceEqual(primaryView) && ActiveVideoStream == 0 && StreamOperable &&
+                    ReferenceEquals(videoSurfaces.Displayed, primary), "rapid return during an empty warm target restores the visible stream without waiting for that target");
+                for (int i = 0; i < 8; ++i)
+                {
+                    Check(ReceiveVideoPacket(1, bytes[starts[i]..starts[i + 1]], codec, 2560, 1440, i == 0, (ulong)i * 16667, 1, starts[i + 1] - starts[i] + 24), "background compressed frame routes to its own native container");
+                    ulong expected = (ulong)i + 1;
+                    await WaitAsync(() => NativePresenter.avw_stats(backgroundHandle, out var value) && value.Frames >= expected);
+                }
+                await WaitAsync(() => WarmReady(1, out var value) && value.Frames >= 8);
                 int oldDisplayCommands = commands.Count(c => c.StartsWith("display:", StringComparison.Ordinal));
                 SelectDisplay(0);
                 Check(ActiveVideoStream == 1 && displays.Current == 0 && ReferenceEquals(videoSurfaces.Displayed, background), "cached display selection changes both visible container and absolute input stream");
                 Check(ReferenceEquals(background.Presenter, backgroundHandle) && ReferenceEquals(primary.Presenter, primaryHandle) && videoHost.Children.Count == 2, "cached switch does not create or destroy either native container");
                 Check(displaySwitchMeasurement is { Complete: true, FirstPresentObservedMs: >= 0 and <= 100 }, "ready-cache local promotion completes within the fixture's 100ms submission budget");
-                Check(views[^1].SequenceEqual(new[] { new DisplayStreamRequest(1, 540), new DisplayStreamRequest(0, 0) }), "quality promotion changes only per-stream size limits, never display identities");
+                await VerifyRetainedResizeAsync();
+                Check(views[^1].SequenceEqual(backgroundView), "quality promotion swaps the size and frame rate limits while retaining display identities");
                 MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, shown = new[] { 1, 0 }, displays = monitors }));
                 Check(displays.Current == 0 && ActiveVideoStream == 1, "peer stream-zero metadata does not overwrite the locally selected second stream");
                 Check(ReceiveVideoPacket(0, bytes[starts[8]..starts[9]], codec, 2560, 1440, false, 8 * 16667, 1, starts[9] - starts[8] + 24), "inactive stream continues decoding after tab selection");
@@ -100,7 +200,7 @@ internal sealed partial class VideoWindow
                 await surfaceRetirement;
                 Check(!warmStreamsEnabled && warmSurfaces.IsEmpty && videoHost.Children.Count == 1 && !AcceptsVideoStream(1), "contracted peer mapping releases the background decoder and returns to a single stream");
                 Check(ActiveVideoStream == 0 && views[^1].SequenceEqual(new[] { new DisplayStreamRequest(1, 0) }), "single-stream fallback resets input ordinal and requests only the confirmed peer primary");
-                Feed(8); await WaitAsync(() => Stats.Frames >= 17 && Stats.PresentedEpoch == streamEpoch);
+                await FeedAsync(8); await WaitAsync(() => Stats.PresentedEpoch == streamEpoch);
                 Check(SessionId == 1 && presenter is { IsClosed: false }, "fallback continues decoding in the existing session after background retirement");
                 SetVideoView(false, 1);
                 await WaitAsync(() => viewportScroll.ScrollableWidth > 0 && Stats.GeometryApplied == Stats.GeometrySubmitted);
@@ -161,8 +261,10 @@ internal sealed partial class VideoWindow
             Check(!StreamOperable && commands.Last(c => c.StartsWith("display:")) == "display:1", "return to the retained screen explicitly reconfirms which source is active");
             MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, displays = monitors }));
             Check(!StreamOperable, "a new ACK alone cannot release the stale-coordinate fence");
-            Feed(8); await WaitAsync(() => StreamOperable && displaySwitchMeasurement is { OperableMs: >= 0 });
+            await FeedAsync(8); await WaitAsync(() => StreamOperable && displaySwitchMeasurement is { OperableMs: >= 0 });
             Check(failedDisplay is null && streamOverlay.Visibility == Visibility.Collapsed, "the returned screen becomes operable only after a fresh visible frame and mapping");
+            await VerifyReconnectAsync();
+
             return checks.ToArray();
         }
         finally { RemoteAction -= commands.Add; }

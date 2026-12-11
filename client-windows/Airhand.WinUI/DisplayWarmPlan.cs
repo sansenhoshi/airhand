@@ -3,14 +3,18 @@ using System.Text.Json.Serialization;
 
 namespace Airhand.WinUI;
 
-internal sealed record DisplayStreamRequest([property: JsonPropertyName("display")] int Display, [property: JsonPropertyName("maxShort")] int MaxShort);
+internal sealed record DisplayStreamRequest(
+    [property: JsonPropertyName("display")] int Display,
+    [property: JsonPropertyName("maxShort")] int MaxShort,
+    [property: JsonPropertyName("maxFps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int MaxFps = 0);
 
 // C23: stable stream identities for exactly two displays. The visible stream
-// uses the connection's quality; the other has a 540px short-edge limit.
+// uses the connection's quality; the other has limits for size and frame rate.
 // Changing the selected tab never reorders streams or changes display identity.
 internal sealed class DisplayWarmPlan
 {
     internal const int PreviewShortEdge = 540;
+    internal const int PreviewMaxFps = 2;
     private int[] order = [];
     internal bool Enabled => order.Length == 2;
     internal bool Confirmed { get; private set; }
@@ -41,7 +45,15 @@ internal sealed class DisplayWarmPlan
         if (!Confirmed || !order.Contains(display) || Pending != display) return false;
         ActiveDisplay = display; Pending = null; return true;
     }
-    internal DisplayStreamRequest[] View => order.Select(id => new DisplayStreamRequest(id, id == ActiveDisplay ? 0 : PreviewShortEdge)).ToArray();
+    internal DisplayStreamRequest[] View
+    {
+        get
+        {
+            int requested = Pending ?? ActiveDisplay;
+            return order.Select(id => id == requested ? new DisplayStreamRequest(id, 0) :
+                new DisplayStreamRequest(id, PreviewShortEdge, PreviewMaxFps)).ToArray();
+        }
+    }
     internal void Reset() { order = []; Pending = null; Confirmed = false; }
     internal static int[] ReadShown(JsonElement value)
     {

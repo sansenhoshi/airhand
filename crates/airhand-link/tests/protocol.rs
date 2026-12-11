@@ -111,13 +111,14 @@ fn commands() -> Vec<(Value, Command)> {
         ),
         // 多屏同时显示：第 i 项是第 i 路画面（Android 只看一个显示器，不用它）
         (
-            json!({ "cmd": "view", "sid": 3, "streams": [{ "display": 1, "maxShort": 720 }, { "display": 0, "maxShort": 0 }] }),
+            json!({ "cmd": "view", "sid": 3, "streams": [{ "display": 1, "maxShort": 720, "maxFps": 2 }, { "display": 0, "maxShort": 0 }] }),
             Command::View {
                 sid: 3,
                 streams: vec![
                     StreamView {
                         display: 1,
                         max_short: 720,
+                        max_fps: 2,
                     },
                     StreamView::display(0),
                 ],

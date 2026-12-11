@@ -54,7 +54,7 @@ internal sealed partial class VideoWindow
         applyingViewport = true;
         try
         {
-            viewportLayout = next; videoReady = false;
+            viewportLayout = next;
             viewportLayer.Width = next.BaseWidth; viewportLayer.Height = next.BaseHeight;
             viewportLayer.RenderTransform = next.Zoom == 1 ? null : new ScaleTransform { ScaleX = next.Zoom, ScaleY = next.Zoom };
             viewportExtent.Width = next.ExtentWidth; viewportExtent.Height = next.ExtentHeight;

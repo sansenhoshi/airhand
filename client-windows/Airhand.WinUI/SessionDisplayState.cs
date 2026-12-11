@@ -161,10 +161,15 @@ internal readonly record struct SessionChromeLayout(
     double ControlsWidth,
     bool CompactControls)
 {
-    internal const double TitleHeight = 32;
+    internal const double TitleHeight = 40;
+    internal const double CaptionButtonWidth = 46;
+    internal const double TabViewHeight = 35;
     internal const double ControlHeight = 26;
-    internal const double MaxIdentityWidth = 192;
+    internal const double MaxIdentityWidth = 120;
     internal const double MinIdentityWidth = 36;
+    internal const double DragWidth = 40;
+    internal const double SingleTabWidth = 112;
+    internal const double TabLabelMinWidth = 84;
     internal const double IconButtonWidth = 32;
     internal const double FullControlsWidth = 96;
     internal const double FpsWidth = 48;
@@ -182,25 +187,23 @@ internal readonly record struct SessionChromeLayout(
         bool compactControls = toolbarWidth < 760;
         double controlsWidth = compactControls ? IconButtonWidth : FullControlsWidth;
 
-        double fullTabs = displayCount > 1 ? Math.Min(364, displayCount * 140d + 4) : 0;
-        double fullDrag = displayCount > 1 ? 32 : 48;
-        double mediumTabs = displayCount > 1 ? Math.Min(320, displayCount * 105d + 4) : 0;
-        const double mediumIdentity = 128;
-        const double mediumDrag = 16;
+        double fullTabs = displayCount > 1 ? Math.Min(364, displayCount * 150d + 4) : displayCount * SingleTabWidth;
+        double mediumTabs = displayCount > 1 ? Math.Min(320, displayCount * 105d + 4) : displayCount * (TabLabelMinWidth + 4);
+        double mediumIdentity = displayCount == 1 ? 80 : MaxIdentityWidth;
 
         SessionMetricTier tier;
         double metricsWidth;
-        if (contentWidth >= MaxIdentityWidth + fullTabs + fullDrag + FullMetricsWidth + controlsWidth)
+        if (contentWidth >= MaxIdentityWidth + fullTabs + DragWidth + FullMetricsWidth + controlsWidth)
         {
             tier = SessionMetricTier.Full;
             metricsWidth = FullMetricsWidth;
         }
-        else if (contentWidth >= mediumIdentity + mediumTabs + mediumDrag + RateAndRttMetricsWidth + controlsWidth)
+        else if (contentWidth >= mediumIdentity + mediumTabs + DragWidth + RateAndRttMetricsWidth + controlsWidth)
         {
             tier = SessionMetricTier.RateAndRtt;
             metricsWidth = RateAndRttMetricsWidth;
         }
-        else if (contentWidth >= MinIdentityWidth + RttMetricsWidth + controlsWidth)
+        else if (contentWidth >= MinIdentityWidth + DragWidth + RttMetricsWidth + controlsWidth)
         {
             tier = SessionMetricTier.RttOnly;
             metricsWidth = RttMetricsWidth;
@@ -211,9 +214,9 @@ internal readonly record struct SessionChromeLayout(
             metricsWidth = 0;
         }
 
-        double tabsBudget = displayCount > 1 ? Math.Min(360, displayCount * 90d + 4) : 0;
-        double remainingForIdentity = contentWidth - tabsBudget - metricsWidth - controlsWidth;
-        double maxFitIdentity = Math.Max(0, contentWidth - metricsWidth - controlsWidth);
+        double tabsBudget = displayCount > 1 ? Math.Min(360, displayCount * 90d + 4) : displayCount * SingleTabWidth;
+        double remainingForIdentity = contentWidth - tabsBudget - metricsWidth - controlsWidth - DragWidth;
+        double maxFitIdentity = Math.Max(0, contentWidth - metricsWidth - controlsWidth - DragWidth);
         double identityWidth = Math.Min(maxFitIdentity, Math.Clamp(remainingForIdentity, MinIdentityWidth, MaxIdentityWidth));
         return new(tier, identityWidth, metricsWidth, controlsWidth, compactControls);
     }

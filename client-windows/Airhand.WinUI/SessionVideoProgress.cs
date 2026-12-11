@@ -12,7 +12,7 @@ internal sealed partial class VideoWindow
     internal void NoteVideoProgressBatch(ulong route, uint stream, uint sequence, uint receivedDelta, uint acceptedDelta, uint fencedDelta) =>
         Volatile.Read(ref progressTrace)?.NoteBatch(route, stream, sequence, receivedDelta, acceptedDelta, fencedDelta);
 
-    private void StartVideoProgress(ulong route) => Volatile.Write(ref progressTrace,
+    internal void StartVideoProgress(ulong route) => Volatile.Write(ref progressTrace,
         DisplaySwitchLog.Current is { Enabled: true } && remote && route != 0 ? new VideoProgressTrace(route, VideoMilliseconds) : null);
     private void StopVideoProgress() => Volatile.Write(ref progressTrace, null);
 
@@ -22,7 +22,8 @@ internal sealed partial class VideoWindow
         if (trace is null || closed || SessionId == 0 || trace.Route != (ulong)Interlocked.Read(ref inputRoute) ||
             DisplaySwitchLog.Current is not { Enabled: true } log) return;
         long now = VideoMilliseconds;
-        if (observerError is null && !trace.IsDue(now)) return;
+        bool waitingOverlayVisible = streamOverlay.Visibility == Visibility.Visible;
+        if (observerError is null && !trace.IsDue(now, waitingOverlayVisible)) return;
         try
         {
             var displayed = videoSurfaces.Displayed;
@@ -37,7 +38,9 @@ internal sealed partial class VideoWindow
                 observerError is null ? "video-progress" : "video-observer-stopped", now - trace.StartedMs,
                 ActiveVideoStream, displayedStream, displayFrameFence, warmStreamsEnabled, AppWindow.IsVisible,
                 visiblePanels, Describe(displayed), ReferenceEquals(displayed, target) ? null : Describe(target),
-                trace.Stream0, trace.Stream1, observerError));
+                trace.Stream0, trace.Stream1, observerError,
+                videoReady, MappingReady, waitingOverlayVisible, nativeViewportVisible,
+                nativeOutput is null ? null : nativeOutputState, detachingNativeOutput is not null));
         }
         catch (Exception error) when (error is COMException or ObjectDisposedException)
         {
@@ -53,7 +56,8 @@ internal sealed partial class VideoWindow
             return new(surface.DiagnosticId, surface.Epoch, surface.SwapChainAttached, surface.BoundDeviceGeneration,
                 stats?.DeviceGeneration, ReferenceEquals(p.Parent, videoHost), p.IsLoaded, p.Visibility == Visibility.Visible,
                 p.Opacity, p.ActualWidth, p.ActualHeight, stats?.StreamEpoch, stats?.PresentedEpoch,
-                stats?.Frames, stats?.Presents, stats?.RecoveryState, stats?.Error);
+                stats?.Frames, stats?.Presents, stats?.RecoveryState, stats?.Error,
+                stats?.GeometrySubmitted, stats?.GeometryApplied, stats?.GeometryProcessed, stats?.WorkerWakeups);
         }
     }
 }

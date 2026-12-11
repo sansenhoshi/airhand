@@ -381,15 +381,31 @@ impl FrameSlot {
         cursor_after: u64,
         timeout: Duration,
         drawn: bool,
+        interrupted: impl Fn() -> bool,
     ) -> (u64, u64) {
         let st = self.state.lock().unwrap();
         let (st, _) = self
             .cv
             .wait_timeout_while(st, timeout, |s| {
-                s.seq_of(drawn) <= frame_after && s.cursor.seq <= cursor_after
+                s.seq_of(drawn) <= frame_after && s.cursor.seq <= cursor_after && !interrupted()
             })
             .unwrap();
         (st.seq_of(drawn), st.cursor.seq)
+    }
+
+    pub fn wait_pacing(&self, timeout: Duration, interrupted: impl Fn() -> bool) {
+        let state = self.state.lock().unwrap();
+        drop(
+            self.cv
+                .wait_timeout_while(state, timeout, |_| !interrupted())
+                .unwrap(),
+        );
+    }
+
+    pub fn wake(&self) {
+        // Synchronize with the waiter between its predicate check and sleep.
+        let _state = self.state.lock().unwrap();
+        self.cv.notify_all();
     }
 
     /// 没有订阅者要带光标的画面了：最后一帧不留着，之后再要时不会先拿到过时的画面
@@ -461,21 +477,19 @@ struct Want {
 
 struct CaptureShared {
     key: Key,
-    slot: FrameSlot,
+    slot: Arc<FrameSlot>,
     stop: AtomicBool,
     subs: Mutex<HashMap<u64, Want>>,
+    pacing_changed: Condvar,
 }
 
 impl CaptureShared {
     fn max_fps(&self) -> u8 {
-        self.subs
-            .lock()
-            .unwrap()
-            .values()
-            .map(|w| w.fps)
-            .max()
-            .unwrap_or(30)
-            .max(1)
+        Self::wanted_fps(&self.subs.lock().unwrap())
+    }
+
+    fn wanted_fps(subs: &HashMap<u64, Want>) -> u8 {
+        subs.values().map(|w| w.fps).max().unwrap_or(30).max(1)
     }
 
     /// 有订阅者要带光标的画面
@@ -491,13 +505,36 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    #[cfg(test)]
+    pub(super) fn with_test_frame(frame: Arc<Frame>) -> Self {
+        let shared = Arc::new(CaptureShared {
+            key: (u8::MAX, u16::MAX, true),
+            slot: Arc::new(FrameSlot::new()),
+            stop: AtomicBool::new(false),
+            subs: Mutex::default(),
+            pacing_changed: Condvar::new(),
+        });
+        shared.slot.publish(CaptureUpdate {
+            frame: Some(frame),
+            ..Default::default()
+        });
+        Self { shared, id: 0 }
+    }
+
     pub fn slot(&self) -> &FrameSlot {
         &self.shared.slot
     }
 
+    pub fn weak_slot(&self) -> Weak<FrameSlot> {
+        Arc::downgrade(&self.shared.slot)
+    }
+
     pub fn set_fps(&self, fps: u8) {
-        if let Some(w) = self.shared.subs.lock().unwrap().get_mut(&self.id) {
+        if let Some(w) = self.shared.subs.lock().unwrap().get_mut(&self.id)
+            && w.fps != fps
+        {
             w.fps = fps;
+            self.shared.pacing_changed.notify_one();
         }
     }
 }
@@ -508,6 +545,7 @@ impl Drop for Subscription {
         let mut hub = HUB.lock().unwrap();
         let mut subs = self.shared.subs.lock().unwrap();
         subs.remove(&self.id);
+        self.shared.pacing_changed.notify_one();
         if subs.is_empty() {
             self.shared.stop.store(true, Ordering::Release);
             hub.remove(&self.shared.key);
@@ -535,13 +573,15 @@ pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription
         && !shared.stop.load(Ordering::Acquire)
     {
         shared.subs.lock().unwrap().insert(id, want);
+        shared.pacing_changed.notify_one();
         return Subscription { shared, id };
     }
     let shared = Arc::new(CaptureShared {
         key,
-        slot: FrameSlot::new(),
+        slot: Arc::new(FrameSlot::new()),
         stop: AtomicBool::new(false),
         subs: Mutex::new(HashMap::from([(id, want)])),
+        pacing_changed: Condvar::new(),
     });
     hub.insert(key, Arc::downgrade(&shared));
     let thread_shared = shared.clone();
@@ -610,8 +650,24 @@ fn capture_loop(shared: Arc<CaptureShared>) {
             c.set_fps(fps);
             pacer.set_fps(fps);
         }
-        let wait = pacer.wait(Instant::now());
-        super::pace::sleep(wait);
+        // Keep the high-resolution wait for regular video cadence, but let
+        // subscribers interrupt a low-rate capture interval on promotion.
+        let low_rate = fps <= 8;
+        if low_rate {
+            let wait = pacer.wait_capped(Instant::now());
+            let subs = shared.subs.lock().unwrap();
+            let (subs, _) = shared
+                .pacing_changed
+                .wait_timeout_while(subs, wait, |subs| {
+                    !shared.stop.load(Ordering::Acquire) && CaptureShared::wanted_fps(subs) == fps
+                })
+                .unwrap();
+            if shared.stop.load(Ordering::Acquire) || CaptureShared::wanted_fps(&subs) != fps {
+                continue;
+            }
+        } else {
+            super::pace::sleep(pacer.wait(Instant::now()));
+        }
         let draw = shared.wants_drawn();
         if !draw {
             shared.slot.clear_drawn();
@@ -624,7 +680,7 @@ fn capture_loop(shared: Arc<CaptureShared>) {
                 }
                 // 只有光标动了（带光标的画面）也算一帧：鼠标一动就是每秒几百次更新，也要按帧率来
                 if let Some(f) = u.frame.as_ref().or(u.drawn.as_ref()) {
-                    pacer.done(f.captured);
+                    pacer.done(if low_rate { Instant::now() } else { f.captured });
                 }
                 if u.frame.is_some()
                     || u.drawn.is_some()
@@ -859,7 +915,7 @@ mod tests {
         assert!(Arc::ptr_eq(&raw.shared, &drawn.shared), "one capture");
         let (seq, _) = drawn
             .slot()
-            .wait_change(0, u64::MAX, Duration::from_secs(3), true);
+            .wait_change(0, u64::MAX, Duration::from_secs(3), true, || false);
         assert!(seq > 0, "a frame with the cursor");
         let (_, d) = drawn.slot().try_newer(0, true).unwrap();
         let (_, r) = raw.slot().try_newer(0, false).unwrap();
@@ -878,7 +934,7 @@ mod tests {
         // 不要带光标的画面了：等它的时候不会马上返回（序号是 0）
         let (seq, _) = raw
             .slot()
-            .wait_change(0, u64::MAX, Duration::from_millis(50), true);
+            .wait_change(0, u64::MAX, Duration::from_millis(50), true, || false);
         assert_eq!(seq, 0);
     }
 

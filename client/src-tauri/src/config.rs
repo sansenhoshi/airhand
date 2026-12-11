@@ -252,7 +252,17 @@ pub fn path() -> Option<PathBuf> {
     }
     // 测试默认不读写配置文件（每次都是新的控制码）；测试配置文件本身时在那个测试的线程里指定一个临时路径
     #[cfg(test)]
-    TEST_PATH.with(|p| p.borrow().clone())
+    TEST_PATH.with(|p| p.borrow().clone().or_else(|| DESKTOP_TEST_PATH.get().cloned()))
+}
+
+// An isolated desktop test process exercises config on both runtime and blocking workers.
+#[cfg(test)]
+static DESKTOP_TEST_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(all(test, windows))]
+pub(crate) fn select_desktop_test_config(path: PathBuf) {
+    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some(FILE_NAME));
+    DESKTOP_TEST_PATH.set(path).expect("one isolated config per test process");
 }
 
 // A side-by-side WinUI host must explicitly select the original config before

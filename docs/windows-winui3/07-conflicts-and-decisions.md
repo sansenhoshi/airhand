@@ -262,6 +262,10 @@ Task不等于自动移出UI线程。事件回调需检查窗口/会话代际；U
 - 本地画面提升与恢复画质关键帧入队独立计时。选中后重新协商编码尺寸时，被控端仍可能短暂停帧；保留预热画面不等于高清瞬时恢复或升清期间持续高帧率。
 - 低清预热为双屏的固定策略，不再提供设置开关，也不读取旧的按需加载偏好。窗口关闭释放后台容器及原会话；能力不足、非双屏、映射收缩或未获确认时安全回退，不扩大为所有屏幕全画质预编码。
 
+2026-12-11 延续双路实时预热。WinUI 在同一个 View 里向后台流请求 540 像素短边和 2 fps，选中屏继承会话画质。兼容的桌面被控端在采集和编码前限频，暂停该路静帧补画质。旧被控端忽略可选的 maxFps 字段。选屏时立即发送画质请求，目标管线唤醒后生成关键帧。控制端在目标画面就绪时切换显示和输入。
+
+隐藏的原生呈现器持续接收低频视频，直接保存解码输出，唤起时可立即呈现。全屏和游戏模式中，旧交换链解除 HWND 绑定后，下一路呈现器可以接管同一子窗口。[DXGI 对 flip 交换链的 HWND 绑定要求](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd)
+
 实现及实际验证见[13](13-source-testing-and-completion.md)。真实双机改善幅度仍由新版本现场日志验收，无网络夹具不是远控时延结论。
 
 ## D19 紧凑顶栏与稳定统计宽度（2026-12-07）
@@ -322,6 +326,18 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 4. **验证与候选**：`ModelTests` 454 项断言通过（exit 0），隔离候选 `stage-20261208-073333-794Z/app-Release` 构建 0 警告、0 错误；`SessionHeaderPreview` / `SessionCaptionPreview` 已同步更新 32 DIP 高度、无重复详情按钮、三档渐进指标、悬浮六项信息及 `16 DIP` 中心 `WM_NCHITTEST` 断言，本轮 `test-session-chrome.ps1` 因桌面活跃保护（`desktop is in use`）暂停建窗，待空闲或手动退出旧实例后可由启动脚本加载该候选实机核验。
 
 2026-12-10 根据截图反馈简化性能行。悬浮卡片及其无障碍摘要使用标题栏的帧率、总接收码率和延迟。点击左侧设备名打开的连接详情继续显示已上报的视频码率、音频码率和统计窗口。
+
+2026-12-10 根据截图反馈落实 [SES01 的 600 × 350 DIP 窗口外框下限、设备名自适应宽度和多屏拖动区](04-session-and-control-center.md#ses01-独立操控窗口)。普通窗口的原生缩放下限随当前显示器 DPI 换算，并在返回窗口模式时应用。旧窗口尺寸在恢复时抬到新下限。[Windows App SDK 1.8 `OverlappedPresenter` 最小宽度](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.preferredminimumwidth?view=windows-app-sdk-1.8) · [最小高度](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.preferredminimumheight?view=windows-app-sdk-1.8)
+
+同日根据截图和用户反馈，采用 WinUI `TabView` 原生模板绘制选中、悬停、圆角和分隔线，通过 `TabViewItem.IsClosable = false` 隐藏关闭按钮。只有一块屏幕时显示选中的「屏幕 1」页签。[Windows App SDK 1.8 的 IsClosable 属性](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.controls.tabviewitem.isclosable?view=windows-app-sdk-1.8)
+
+按用户要求将会话标题栏设为 40 DIP、TabView 和页签设为 35 DIP。TabView 贴底后在顶部留出 5 DIP，页签内容、设备名、统计和控制中心以 40 DIP 标题栏的中线居中。[Windows 标题栏高度设置](https://learn.microsoft.com/windows/apps/develop/title-bar)
+
+按用户要求重绘远控窗口的三个按钮，复用图标库中的 minus、square、copy 和 xmark。按钮覆盖标题栏全高，最大化后显示还原图标。窗口尺寸操作由 OverlappedPresenter 执行，关闭按会话断开确认流程执行。自绘最大化按钮使用 XAML 悬浮反馈，Windows 的悬浮贴靠菜单入口随原生按钮移除。[Windows App SDK 1.8 SetBorderAndTitleBar](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.setborderandtitlebar?view=windows-app-sdk-1.8)
+
+2026-12-11，关闭按钮悬浮右缘的白线在隐藏 DWM 描边后仍可复现。125% 缩放时，页签列和窗口按钮列累计的取整误差会露出一列标题栏底色。将窗口按钮独立锚定到标题栏外侧 Grid 的右缘，由关闭按钮填满按钮组剩余宽度。浅色和深色各验证单屏、双屏和八屏的六种窗口宽度，关闭底色均覆盖到客户区最右一列像素。
+
+同日更新会话图标。控制中心使用扳手，画质菜单的传输分辨率使用摄像机，窗口菜单的全屏使用虚线方框。
 
 ## D25 CON01/CON02/CON06/CON07 控制台操控状态归并、断开确认与被控期间禁止反向远控（2026-12-08）
 

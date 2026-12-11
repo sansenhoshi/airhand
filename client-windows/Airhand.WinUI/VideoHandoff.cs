@@ -27,7 +27,7 @@ internal sealed partial class VideoWindow
         internal ulong DecodedFrames, LastDecodedFrames;
         internal int LastVideoError, RebuildAttempts;
         internal long NextRebuildAt;
-        internal bool Rebuilding;
+        internal Task RebuildTask = Task.CompletedTask;
         internal uint ObservedShortEdge;
         internal double Fps, Kbps;
         internal bool WarmReadyLogged;
@@ -64,7 +64,7 @@ internal sealed partial class VideoWindow
     }
     private void SubmitGeometry(VideoContainer surface)
     {
-        if (closed || surface.Presenter is not { } owned) return;
+        if (closed || surface.Presenter is not { IsClosed: false, IsInvalid: false } owned) return;
         var viewport = surface.Panel.ActualWidth > 0 && surface.Panel.ActualHeight > 0 ? surface.Panel : videoSurfaces.Displayed.Panel;
         if (viewport.ActualWidth <= 0 || viewport.ActualHeight <= 0) return;
         // Magnification is a composition transform, not a request for a 4x GPU
@@ -105,6 +105,7 @@ internal sealed partial class VideoWindow
     private void CommitSurfaceIfReady(VideoContainer candidate)
     {
         if (videoSurfaces.Commit(candidate) is not { } old) return;
+        HideNativeViewport();
         if (candidate.Presenter is { IsClosed: false, IsInvalid: false } promotedHandle)
             NativePresenter.avw_set_visible(promotedHandle, true);
         candidate.Panel.Opacity = 1;
@@ -188,7 +189,7 @@ internal sealed partial class VideoWindow
 
     private void ScheduleSurfaceRebuild(VideoContainer surface, uint stream, int hResult)
     {
-        if (closed || !remote || surface.Rebuilding || VideoMilliseconds < surface.NextRebuildAt) return;
+        if (closed || !remote || SessionId == 0 || !surface.RebuildTask.IsCompleted || VideoMilliseconds < surface.NextRebuildAt) return;
         if (surface.RebuildAttempts >= 6)
         {
             surface.NextRebuildAt = VideoMilliseconds + 10_000;
@@ -199,7 +200,6 @@ internal sealed partial class VideoWindow
             }
             return;
         }
-        surface.Rebuilding = true;
         ++surface.RebuildAttempts;
         if (!warmStreamsEnabled || stream == ActiveVideoStream)
         {
@@ -208,7 +208,15 @@ internal sealed partial class VideoWindow
             RefreshStreamOverlay();
             ShowLocalNotice("视频解码已重置，正在自动恢复画面…");
         }
-        TrackSurfacePreparation(RebuildSurfacePresenterAsync(surface, stream, hResult), displayRequest: false);
+        StartSurfaceRebuild(surface, stream, hResult);
+    }
+
+    private Task StartSurfaceRebuild(VideoContainer surface, uint stream, int hResult)
+    {
+        var rebuild = RebuildSurfacePresenterAsync(surface, stream, hResult);
+        surface.RebuildTask = rebuild;
+        TrackSurfacePreparation(rebuild, displayRequest: false);
+        return rebuild;
     }
 
     private async Task RebuildSurfacePresenterAsync(VideoContainer surface, uint stream, int triggerHResult)
@@ -276,7 +284,6 @@ internal sealed partial class VideoWindow
             if (created is not null) await Task.Run(created.Dispose);
             if (acquired) surfaceCreation.Release();
             surface.NextRebuildAt = VideoMilliseconds + 1000;
-            surface.Rebuilding = false;
         }
     }
 }

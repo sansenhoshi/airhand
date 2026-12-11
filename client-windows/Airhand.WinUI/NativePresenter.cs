@@ -10,6 +10,10 @@ internal struct PresenterStats
     public uint Width, Height;
     public int Error;
     public uint RecoveryState;
+
+    internal readonly bool HasReadyFrame(ulong epoch, ulong recoveryFrame, bool alreadyDisplayed) =>
+        Error == 0 && RecoveryState == 0 && Frames > recoveryFrame && PresentedEpoch == epoch &&
+        GeometryApplied > 0 && (alreadyDisplayed || GeometryApplied >= GeometrySubmitted);
 }
 
 internal sealed class PresenterHandle : SafeHandleZeroOrMinusOneIsInvalid

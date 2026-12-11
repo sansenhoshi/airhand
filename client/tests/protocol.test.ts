@@ -99,7 +99,7 @@ test("输入事件、命令和连接选项的 JSON 形状与 Rust 一致", () =>
   ]);
   // 多屏：第 i 项是第 i 路画面，每一路带着按显示的大小要的短边上限
   const view = commands.find((c) => c.cmd === "view");
-  assert.deepEqual(view, { cmd: "view", sid: 3, streams: [{ display: 1, maxShort: 720 }, { display: 0, maxShort: 0 }] });
+  assert.deepEqual(view, { cmd: "view", sid: 3, streams: [{ display: 1, maxShort: 720, maxFps: 2 }, { display: 0, maxShort: 0 }] });
   assert.ok(fixture.media.some((m: { stream?: number }) => (m.stream ?? 0) > 0), "有一个不是第 0 路的画面包");
   const settings = commands.find((c) => c.cmd === "settings");
   assert.deepEqual(settings, {

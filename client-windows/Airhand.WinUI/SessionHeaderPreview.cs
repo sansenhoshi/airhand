@@ -33,8 +33,12 @@ internal sealed partial class VideoWindow
             await File.WriteAllTextAsync(Path.ChangeExtension(evidence, ".session-ui.json"), JsonSerializer.Serialize(checks));
             var toolbar = sessionToolbar ?? throw new InvalidOperationException("Session toolbar missing");
             var metrics = sessionMetrics ?? throw new InvalidOperationException("Session metrics missing");
-            Check(AppWindow.TitleBar.PreferredHeightOption == Microsoft.UI.Windowing.TitleBarHeightOption.Standard && Math.Abs(toolbar.ActualHeight - SessionChromeLayout.TitleHeight) < 1,
-                "session titlebar uses standard 32 DIP Windows height");
+            int minimumChecksStart = checks.Count;
+            await VerifyMinimumWindowForPreviewAsync(evidence, Check);
+            await File.WriteAllTextAsync(Path.ChangeExtension(evidence, ".minimum.json"), JsonSerializer.Serialize(checks.Skip(minimumChecksStart)));
+            Check(AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { HasTitleBar: false, HasBorder: true } &&
+                Math.Abs(toolbar.ActualHeight - SessionChromeLayout.TitleHeight) < 1,
+                "the 40 DIP titlebar uses app buttons with the system window border");
             Check(toolbar.Children.OfType<Button>().Count() == 2 && sessionMetrics is Border,
                 "redundant details button is removed in favor of a passive hoverable metrics strip");
             Check(displays.Displays.Length == 2 && displays.Current == 0 && displayTabs!.IsEnabled, "two actual metadata displays enable native top tabs");
@@ -127,7 +131,7 @@ internal sealed partial class VideoWindow
             Check(ReferenceEquals(displayTabItems[0].Item, firstTab) && ReferenceEquals(displayTabItems[1].Item, secondTab), "metadata refresh retains native tab instances and focus identity");
             checks.AddRange(await VerifyCaptionForPreviewAsync(evidence));
             checks.AddRange(VerifyCodecForPreview());
-            foreach (var (width, direct) in new[] { (1120, true), (900, false), (720, true), (480, false) })
+            foreach (var (width, direct) in new[] { (1120, true), (900, false), (720, true), (600, false) })
             {
                 Ui.Resize(this, width, 700); await Task.Delay(180); LayoutSessionChrome(); await Task.Delay(100);
                 MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, rttMs = 15, width = 1920, height = 1080, direct }));
@@ -135,39 +139,60 @@ internal sealed partial class VideoWindow
                 Check(Math.Abs(((FrameworkElement)Content).ActualWidth - width) < 1, $"{width} DIP fixture width is measured correctly");
                 Check(linkText.Text == (direct ? "直连" : "中转") && linkText.Parent is null && linkText.Visibility == Visibility.Collapsed, $"{width} DIP transport route remains available to details without a redundant badge");
                 Check(displayText.Text.Contains("2/2") && displayTabs.Visibility == Visibility.Visible && displayTabs.TabItems.Count == 2, $"{width} DIP multiple display tabs remain available without a dropdown replacement");
-                double right = chrome.ActualWidth - chrome.Padding.Right;
+                double right = chrome.ActualWidth - chrome.Padding.Right - SessionCaptionWidth;
                 double previous = -1;
                 var headerControls = new List<FrameworkElement> { sessionIdentity!, displayTabs, sessionMetrics!, controlCenterTrigger! };
-                double centerY = SessionChromeLayout.TitleHeight / 2;
+                double centerY = chrome.ActualHeight / 2;
                 foreach (var control in headerControls)
                 {
                     var p = control.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point(0, 0));
                     Check(p.X >= previous - 1 && p.X + control.ActualWidth <= right + 1, $"{width} DIP controls do not overlap each other or caption buttons");
-                    Check(Math.Abs(p.Y + control.ActualHeight / 2 - centerY) < 1, $"{width} DIP title controls share the 32 DIP native titlebar vertical center");
+                    if (control != displayTabs)
+                        Check(Math.Abs(p.Y + control.ActualHeight / 2 - centerY) < 1, $"{width} DIP title controls are centered in the 40 DIP titlebar");
                     previous = p.X + control.ActualWidth;
                 }
-                Check(Grid.GetRow(displayTabs) == 0 && Grid.GetColumn(displayTabs) == 1 && Math.Abs(chrome.ActualHeight - SessionChromeLayout.TitleHeight) < 1,
-                    $"{width} DIP multi-display sessions retain one 32 DIP titlebar row");
-                var firstHeader = displayTabItems[0].Header;
-                var headerOrigin = firstHeader.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point());
-                Check(firstHeader.ActualHeight >= 14 && Math.Abs(headerOrigin.Y + firstHeader.ActualHeight / 2 - centerY) <= 2,
-                    $"{width} DIP actual tab content fits and aligns with the adjacent 32 DIP titlebar controls");
+                Check(Grid.GetColumn(displayTabs) == 1 && Math.Abs(chrome.ActualHeight - SessionChromeLayout.TitleHeight) < 1 &&
+                    Math.Abs(displayTabs.ActualHeight - SessionChromeLayout.TabViewHeight) < 1,
+                    $"{width} DIP session keeps the 40 DIP titlebar and 35 DIP TabView");
                 var tabPoint = displayTabs.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point(0, 0));
+                double topGap = SessionChromeLayout.TitleHeight - SessionChromeLayout.TabViewHeight;
+                Check(Math.Abs(tabPoint.Y - topGap) < 1 && Math.Abs(tabPoint.Y + displayTabs.ActualHeight - chrome.ActualHeight) < 1,
+                    $"{width} DIP TabView sits flush with the bottom and leaves {topGap} DIP above it");
+                double Baseline(TextBlock text) =>
+                    text.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point(0, text.BaselineOffset)).Y;
+                double titleBaseline = Baseline(remoteName);
+                double pixel = 1 / chrome.XamlRoot.RasterizationScale;
+                var visibleLabels = metricFields.Children.OfType<TextBlock>().Append(controlCenterLabel).Where(label => label.Visibility == Visibility.Visible);
+                foreach (var label in visibleLabels)
+                    Check(Math.Abs(Baseline(label) - titleBaseline) <= pixel + .01,
+                        $"{width} DIP title text baseline matches the device label ({label.Text}: {Baseline(label):F2}, device: {titleBaseline:F2})");
+                foreach (var tab in displayTabItems.Values)
+                {
+                    var origin = tab.Item.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point());
+                    var headerOrigin = tab.Header.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point());
+                    Check(tab.Header.ActualHeight >= 14 && Math.Abs(headerOrigin.Y + tab.Header.ActualHeight / 2 - centerY) <= 2,
+                        $"{width} DIP native tab text and icons share the titlebar centerline");
+                    if (tab.Label.Visibility == Visibility.Visible)
+                        Check(Math.Abs(Baseline(tab.Label) - titleBaseline) <= pixel + .01,
+                            $"{width} DIP tab text baseline matches the device label ({tab.Label.Text}: {Baseline(tab.Label):F2}, device: {titleBaseline:F2})");
+                    Check(Math.Abs(origin.Y - tabPoint.Y) < 1 && Math.Abs(tab.Item.ActualHeight - displayTabs.ActualHeight) < 1,
+                        $"{width} DIP native tab fills the 35 DIP TabView without vertical clipping");
+                }
                 Check(tabPoint.X >= -1 && tabPoint.X + displayTabs.ActualWidth <= right + 1, $"{width} DIP native tab overflow stays inside the available width");
                 Check(fpsField.FontSize >= 13 && remoteCode.FontSize >= 13, $"{width} DIP typography uses readable sizes");
-                double pixel = 1 / chrome.XamlRoot.RasterizationScale;
-                var expectedLayout = SessionChromeLayout.Measure(chrome.ActualWidth, chrome.Padding.Left + chrome.Padding.Right, chrome.ColumnSpacing, displays.Displays.Length);
+                var expectedLayout = SessionChromeLayout.Measure(chrome.ActualWidth, chrome.Padding.Left + chrome.Padding.Right + SessionCaptionWidth,
+                    chrome.ColumnSpacing, displays.Displays.Length);
                 Check((width == 1120 && expectedLayout.MetricTier == SessionMetricTier.Full ||
                        width is 900 or 720 && expectedLayout.MetricTier == SessionMetricTier.RateAndRtt ||
-                       width == 480 && expectedLayout.MetricTier == SessionMetricTier.RttOnly) &&
+                       width == 600 && expectedLayout.MetricTier == SessionMetricTier.RttOnly) &&
                       (fpsField.Visibility == Visibility.Visible) == (expectedLayout.MetricTier == SessionMetricTier.Full) &&
                       (rateField.Visibility == Visibility.Visible) == (expectedLayout.MetricTier >= SessionMetricTier.RateAndRtt) &&
                       rttField.Visibility == Visibility.Visible &&
                       Math.Abs(metrics.ActualWidth - expectedLayout.MetricsWidth) <= pixel,
                     $"{width} DIP metrics progressively disclose FPS/bandwidth/latency and always retain latency");
-                Check(sessionIdentity!.ActualWidth <= SessionChromeLayout.MaxIdentityWidth + pixel &&
-                    (width >= 900 ? remoteName.ActualWidth > 100 : width != 480 || sessionIdentity.ActualWidth < 100),
-                    $"{width} DIP device name expands only when display tabs and controls fit");
+                Check(sessionIdentity!.ActualWidth <= expectedLayout.IdentityWidth + pixel &&
+                    right > sessionIdentity.ActualWidth + SessionChromeLayout.DragWidth,
+                    $"{width} DIP device name stays within its width cap");
                 var beforeStats = metrics.TransformToVisual(chrome).TransformBounds(new Windows.Foundation.Rect(0, 0, metrics.ActualWidth, metrics.ActualHeight));
                 double beforeTabWidth = displayTabs.ActualWidth, beforeTabX = tabPoint.X;
                 foreach (var sample in new[] { (fps: 1, kbps: 9d, rtt: 1), (fps: 99, kbps: 999d, rtt: 99), (fps: 144, kbps: 10000d, rtt: 1000), (fps: 12345, kbps: 99999999d, rtt: 999999) })
@@ -178,23 +203,26 @@ internal sealed partial class VideoWindow
                     var afterTab = displayTabs.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point());
                     Check(Math.Abs(afterStats.X - beforeStats.X) < .1 && Math.Abs(afterStats.Width - beforeStats.Width) < .1 && Math.Abs(afterTab.X - beforeTabX) < .1 && Math.Abs(displayTabs.ActualWidth - beforeTabWidth) < .1, $"{width} DIP digit growth does not move or resize metrics/tabs ({sample.fps}fps)");
                     if (Grid.GetRow(displayTabs) == 0) Check(afterTab.X + displayTabs.ActualWidth <= afterStats.X - chrome.ColumnSpacing + 1, $"{width} DIP growing statistics cannot overlap the native tab viewport");
-                    double previousRight = afterStats.Left;
+                    double slotLeft = afterStats.Left + metrics.Padding.Left;
                     foreach (var field in metricFields.Children.OfType<TextBlock>().Where(f => f.Visibility == Visibility.Visible))
                     {
                         var origin = field.TransformToVisual(chrome).TransformPoint(new Windows.Foundation.Point());
-                        Check(Math.Abs(field.ActualWidth - field.Width) <= pixel && origin.X >= previousRight - pixel && origin.X + field.ActualWidth <= afterStats.Right + pixel, "each visible metric keeps its own width and gap");
-                        previousRight = origin.X + field.ActualWidth + SessionChromeLayout.MetricGap;
+                        // TextBlock.ActualWidth can report the text width inside its fixed layout slot.
+                        Check(Math.Abs(origin.X - slotLeft) <= pixel + .01 && field.ActualWidth <= field.Width + pixel + .01 &&
+                            origin.X + field.Width <= afterStats.Right + pixel + .01,
+                            $"{width} DIP metric {field.Text} stays inside its fixed slot (x={origin.X:F2}, slot={slotLeft:F2})");
+                        slotLeft += field.Width + SessionChromeLayout.MetricGap;
                     }
                 }
                 Check(BuildConnectionDetailsContent().Children.OfType<TextBlock>().Any(t => t.Text == "性能：" + telemetry.Statistics), $"{width} DIP details preserve the complete statistics when header text is ellipsized");
-                await CaptureTreeAsync(chrome, Path.ChangeExtension(evidence, $".{width}.png"));
+                await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, $".{width}.png"));
             }
             var many = Enumerable.Range(0, 8).Select(i => new { index = i, name = "Long physical display " + i, width = 1920, height = 1080, primary = i == 0 }).ToArray();
             MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, displays = many }));
             await Task.Delay(300);
             ((FrameworkElement)Content).UpdateLayout();
             displayTabs.InvalidateMeasure(); displayTabs.UpdateLayout();
-            await CaptureTreeAsync(sessionToolbar!, Path.ChangeExtension(evidence, ".many.png"));
+            await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, ".many.png"));
             await Task.Delay(120); ((FrameworkElement)Content).UpdateLayout();
             Check(displayTabs.TabItems.Count == 8 && displayTabs.ActualWidth < 480, "many displays remain in the native tab collection under constrained width");
             Check(displayTabItems.Values.All(tab => tab.Label.Visibility == Visibility.Collapsed &&
@@ -211,10 +239,26 @@ internal sealed partial class VideoWindow
             Check(overflow is { Visibility: Visibility.Visible, IsEnabled: true, ActualWidth: > 0 }, "native TabView scroll button exposes screens that do not fit");
             var overflowPoint = overflow!.TransformToVisual(displayTabs).TransformPoint(new Windows.Foundation.Point(0, 0));
             Check(overflowPoint.X >= -1 && overflowPoint.X + overflow.ActualWidth <= displayTabs.ActualWidth + 1, "native overflow button fits inside the tab strip");
-            await CaptureTreeAsync(sessionToolbar!, Path.ChangeExtension(evidence, ".many.png"));
+            await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, ".many.png"));
             MediaStatus(JsonSerializer.SerializeToElement(new { type = "displays", current = 1, displays = new[] { many[1] } }));
-            Check(displayTabs.TabItems.Count == 1 && displayTabs.Visibility == Visibility.Collapsed, "unplugged display tabs are removed and a single screen does not leave a redundant strip");
+            await Task.Delay(140);
+            var root = (FrameworkElement)Content;
+            root.UpdateLayout(); UpdateSessionCaptionRegions();
+            Check(displayTabs.TabItems.Count == 1 && displayTabs.Visibility == Visibility.Visible &&
+                ReferenceEquals(displayTabs.SelectedItem, displayTabItems[1].Item), "unplugged displays are removed and the remaining tab stays selected");
+            var singleTab = displayTabItems[1].Item;
+            double singleTabTop = singleTab.TransformToVisual(sessionToolbar).TransformPoint(new Windows.Foundation.Point()).Y;
+            Check(Math.Abs(singleTabTop - (SessionChromeLayout.TitleHeight - SessionChromeLayout.TabViewHeight)) < 1 &&
+                Math.Abs(singleTab.ActualHeight - SessionChromeLayout.TabViewHeight) < 1,
+                "the single-screen tab retains the 5 DIP gap and 35 DIP height");
+            double tabRight = displayTabs.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point()).X + displayTabs.ActualWidth;
+            double metricsLeft = metrics.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point()).X;
+            Check(metricsLeft - tabRight >= SessionChromeLayout.DragWidth - 1 &&
+                ProbeOwnCaption(new Windows.Foundation.Point((tabRight + metricsLeft) / 2, 16)) == 2,
+                "the single-screen tab leaves usable drag space at 600 DIP");
+            await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, ".single.png"));
             Check(actions.Count(a => a.StartsWith("display:", StringComparison.Ordinal)) == 1, "responsive relayout and peer notifications never emit extra screen commands");
+            await VerifyCloseEdgeForPreviewAsync(evidence, Check);
             return checks.ToArray();
         }
         finally { RemoteAction -= actions.Add; }

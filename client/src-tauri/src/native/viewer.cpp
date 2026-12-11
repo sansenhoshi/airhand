@@ -177,7 +177,7 @@ struct Graphics {
         LONG x = (LONG(width) - w) / 2, y = (LONG(height) - h) / 2;
         return {x, y, x + w, y + h};
     }
-    void present(ID3D11Texture2D* texture, UINT slice, UINT sourceWidth, UINT sourceHeight, bool display = true) {
+    bool present(ID3D11Texture2D* texture, UINT slice, UINT sourceWidth, UINT sourceHeight, bool display = true, UINT extraFlags = 0) {
         resize();
         D3D11_TEXTURE2D_DESC input{}; texture->GetDesc(&input);
         if (!processor || inputWidth != input.Width || inputHeight != input.Height) {
@@ -262,7 +262,11 @@ struct Graphics {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = inputView.Get();
         check(videoContext->VideoProcessorBlt(processor.Get(), outputView.Get(), 0, 1, &stream), "VideoProcessorBlt");
-        if (display) check(swap->Present(0, presentFlags), "Present");
+        if (!display) return true;
+        HRESULT hr = swap->Present(0, presentFlags | extraFlags);
+        if ((extraFlags & DXGI_PRESENT_DO_NOT_WAIT) && (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED)) return false;
+        check(hr, "Present");
+        return true;
     }
 };
 
@@ -304,21 +308,17 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* res) override {
-        std::mutex* hm = nullptr;
-        std::condition_variable* hw = nullptr;
-        {
-            std::lock_guard g(state->lock);
-            if (state->closed) return S_OK;
-            state->result = res;
-            state->pending = true;
-            state->armed = false;
-            state->ready.store(true, std::memory_order_release);
-            hm = state->hostMutex;
-            hw = state->hostWake;
-        }
-        if (hm && hw) {
-            { std::lock_guard g(*hm); }
-            hw->notify_one();
+        // detachWake must wait until the callback finishes using the presenter's
+        // mutex and condition variable. Its wait predicate only reads ready atomically.
+        std::lock_guard stateLock(state->lock);
+        if (state->closed) return S_OK;
+        state->result = res;
+        state->pending = true;
+        state->armed = false;
+        state->ready.store(true, std::memory_order_release);
+        if (state->hostMutex && state->hostWake) {
+            std::lock_guard hostLock(*state->hostMutex);
+            state->hostWake->notify_one();
         }
         return S_OK;
     }

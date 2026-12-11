@@ -1,5 +1,8 @@
+using System.Runtime.InteropServices;
 using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
@@ -9,9 +12,102 @@ namespace Airhand.WinUI;
 
 internal sealed partial class VideoWindow
 {
+    private const uint DwmWindowBorderColor = 34;
+    private const uint DwmColorNone = 0xFFFFFFFE;
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmSetWindowAttribute(nint window, uint attribute, in uint value, uint valueSize);
+
     private InputNonClientPointerSource? sessionCaptionInput;
     private RectInt32[] captionPassthrough = [];
     private bool updatingCaptionRegions;
+    private Grid? sessionCaptionButtons;
+    private Button? sessionMaximizeButton;
+    private BitmapIcon? sessionMaximizeIcon, sessionRestoreIcon;
+    private double SessionCaptionWidth => sessionToolbar is null
+        ? 0 : sessionToolbar.ColumnSpacing + (isFullScreen ? 0 : 3 * SessionChromeLayout.CaptionButtonWidth);
+
+    private Grid BuildSessionCaptionButtons()
+    {
+        Button Create(string id, string name, BitmapIcon icon, Action action)
+        {
+            var button = new Button
+            {
+                Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+                Content = icon,
+                Height = SessionChromeLayout.TitleHeight,
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            AutomationProperties.SetAutomationId(button, id);
+            AutomationProperties.SetName(button, name);
+            ToolTipService.SetToolTip(button, name);
+            button.PointerEntered += (_, _) => ReleaseInput();
+            button.Click += (_, _) => { ReleaseInput(); action(); };
+            return button;
+        }
+
+        const double iconSize = 14;
+        var minimize = Create("Session.Minimize", "最小化", Ui.Icon("minus", iconSize), () =>
+        {
+            if (AppWindow.Presenter is OverlappedPresenter presenter) presenter.Minimize();
+        });
+        sessionMaximizeIcon = Ui.Icon("square", iconSize);
+        sessionRestoreIcon = Ui.Icon("copy", iconSize);
+        var maximize = sessionMaximizeButton = Create("Session.Maximize", "最大化", sessionMaximizeIcon, () =>
+        {
+            if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
+            if (presenter.State == OverlappedPresenterState.Maximized) presenter.Restore();
+            else presenter.Maximize();
+            RefreshSessionCaptionButtons();
+        });
+        var close = Create("Session.Close", "关闭", Ui.Icon("xmark", iconSize), RequestDisconnect);
+        close.Style = (Style)Application.Current.Resources["SessionCloseButtonStyle"];
+        // Give the last button the remainder after DPI rounding so its fill reaches the right edge.
+        var buttons = new Grid
+        {
+            Width = 3 * SessionChromeLayout.CaptionButtonWidth,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            UseLayoutRounding = false
+        };
+        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(SessionChromeLayout.CaptionButtonWidth) });
+        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(SessionChromeLayout.CaptionButtonWidth) });
+        buttons.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(maximize, 1);
+        Grid.SetColumn(close, 2);
+        buttons.Children.Add(minimize);
+        buttons.Children.Add(maximize);
+        buttons.Children.Add(close);
+        return sessionCaptionButtons = buttons;
+    }
+
+    private void ConfigureSessionWindowFrame()
+    {
+        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
+        if (presenter.HasTitleBar) presenter.SetBorderAndTitleBar(true, false);
+
+        // Hide the DWM outline while keeping the system resize frame.
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+            DwmSetWindowAttribute(WinRT.Interop.WindowNative.GetWindowHandle(this), DwmWindowBorderColor, DwmColorNone, sizeof(uint));
+    }
+
+    private void RefreshSessionCaptionButtons()
+    {
+        if (sessionCaptionButtons is null || sessionMaximizeButton is null) return;
+        var presenter = AppWindow.Presenter as OverlappedPresenter;
+        sessionCaptionButtons.Visibility = presenter is null ? Visibility.Collapsed : Visibility.Visible;
+        bool maximized = presenter?.State == OverlappedPresenterState.Maximized;
+        var icon = maximized ? sessionRestoreIcon : sessionMaximizeIcon;
+        if (ReferenceEquals(sessionMaximizeButton.Content, icon)) return;
+        sessionMaximizeButton.Content = icon;
+        string name = maximized ? "还原" : "最大化";
+        AutomationProperties.SetName(sessionMaximizeButton, name);
+        ToolTipService.SetToolTip(sessionMaximizeButton, name);
+    }
+
     private void InitializeSessionCaptionInput()
     {
         sessionCaptionInput = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
@@ -55,6 +151,7 @@ internal sealed partial class VideoWindow
                 if (sessionIdentity is not null) Add(sessionIdentity);
                 if (sessionMetrics is { Visibility: Visibility.Visible }) Add(sessionMetrics);
                 if (controlCenterTrigger is not null) Add(controlCenterTrigger);
+                if (sessionCaptionButtons is not null) Add(sessionCaptionButtons);
                 void Visit(DependencyObject parent, Rect viewport)
                 {
                     for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); ++i)
@@ -70,7 +167,8 @@ internal sealed partial class VideoWindow
             var next = rectangles.ToArray();
             int captionLeft = (int)Math.Floor(title.Left * scale), captionTop = (int)Math.Floor(title.Top * scale);
             var area = new CaptionRegion(captionLeft, captionTop, (int)Math.Ceiling(title.Right * scale) - captionLeft, (int)Math.Ceiling(title.Bottom * scale) - captionTop);
-            var drag = isFullScreen ? Array.Empty<RectInt32>() : CaptionRegionLayout.Exclude(area, next.Select(r => new CaptionRegion(r.X, r.Y, r.Width, r.Height))).Select(r => new RectInt32(r.X, r.Y, r.Width, r.Height)).ToArray();
+            var drag = isFullScreen ? [] : CaptionRegionLayout.Exclude(area, next.Select(r => new CaptionRegion(r.X, r.Y, r.Width, r.Height)))
+                .Select(r => new RectInt32(r.X, r.Y, r.Width, r.Height)).ToArray();
             if (!sessionCaptionInput.GetRegionRects(NonClientRegionKind.Caption).SequenceEqual(drag)) sessionCaptionInput.SetRegionRects(NonClientRegionKind.Caption, drag);
             if (!captionPassthrough.SequenceEqual(next) || !sessionCaptionInput.GetRegionRects(NonClientRegionKind.Passthrough).SequenceEqual(next))
             {

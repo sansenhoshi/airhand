@@ -1,6 +1,6 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable,[ValidateSet('light','dark')][string]$Theme='light')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'SafeTestSession.ps1')
@@ -9,7 +9,7 @@ try{
  $exe=(Get-Item -LiteralPath $Executable).FullName
  $run=Join-Path ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../.airhand-build/winui3'))) ('header-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fffZ'))
  [void][IO.Directory]::CreateDirectory($run);$evidence=Join-Path $run 'header.json'
- $arguments=@('--test-session',$session.Token,'--ui-preview','--ui-offscreen','--exit-after-ui-preview','--ui-scenario','session-header','--ui-theme','light','--ui-width','1120','--ui-height','700','--evidence',('"'+$evidence+'"'))
+ $arguments=@('--test-session',$session.Token,'--ui-preview','--ui-offscreen','--exit-after-ui-preview','--ui-scenario','session-header','--ui-theme',$Theme,'--ui-width','1120','--ui-height','700','--evidence',('"'+$evidence+'"'))
  $process=Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
  Register-AirhandTestProcess $session $process $exe '--ui-offscreen' $evidence
  $owned=$session.Owned[$session.Owned.Count-1]

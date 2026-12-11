@@ -15,7 +15,7 @@ This fork publishes the WinUI 3 client for Windows and an Android app. The repos
 | Platform | Package | Installation |
 |---|---|---|
 | Windows 10 version 2004 or later, or Windows 11, x64 | `Airhand_<version>_windows-x64-setup.exe` | Run setup with administrator rights. Setup registers and starts the Windows host service. |
-| Android 7.0 or later | `Airhand_<version>_android.apk` | Install the APK. An in-place upgrade signed with the same key retains app data. |
+| Android 7.0 or later | [Airhand 0.4.5 APK](https://github.com/sansenhoshi/airhand/releases/download/v0.4.5/Airhand_0.4.5_android.apk) | Install the APK. An in-place upgrade signed with the same key retains app data. |
 
 The release page provides the packages and `SHA256SUMS.txt`. A Windows in-place upgrade preserves the existing `config.toml`, which contains the relay settings, host identity and pairings. Public packages default to a loopback relay address. Enter your own relay settings on a fresh installation. [GitHub Releases](https://github.com/sansenhoshi/airhand/releases)
 
@@ -60,7 +60,7 @@ Actual frame rate and input-to-display latency also depend on capture, encoding,
 
 ### Switching displays
 
-When the host has two displays and supports two video streams, WinUI 3 decodes a low-resolution stream for the other display in the same session. Select a display tab once its background stream is ready and the client can show an already decoded frame, route keyboard and mouse input to the selected display, then request the current session quality. This can shorten the wait for the first visible frame. Initial preparation and quality restoration still take time.
+When the host has two displays and supports two video streams, WinUI 3 decodes a low-resolution live stream for the other display in the same session. Desktop hosts with per-stream frame rate support limit the background video to 2 fps. Selecting a tab immediately requests the current session quality. The client shows the decoded preview as soon as it is ready and routes keyboard and mouse input to that display.
 
 When this mode is unavailable, the client prepares the target display on demand, keeps the previous picture visible until the new one is ready, and releases the old presentation resources asynchronously after the switch. [Display controls and status](docs/windows.md#switch-remote-displays)
 

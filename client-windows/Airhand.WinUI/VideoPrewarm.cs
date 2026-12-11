@@ -133,16 +133,21 @@ internal sealed partial class VideoWindow
             if (acquired) surfaceCreation.Release();
         }
     }
-    private void RequestWarmView()
+    private void RequestWarmView(DisplaySwitchMeasurement? timing = null)
     {
         if (!warmStreamsEnabled || !warmSurfaces.ContainsKey(1) || SessionId == 0) return;
         var plan = warmPlan.View;
-        string key = string.Join(';', plan.Select(p => $"{p.Display}:{p.MaxShort}"));
+        string key = string.Join(';', plan.Select(p => $"{p.Display}:{p.MaxShort}:{p.MaxFps}"));
         if (lastWarmView == key) return;
         warmMappingPending = !warmPlan.Confirmed;
         SyncCorePresenters();
+        int requestedDisplay = warmPlan.Pending ?? warmPlan.ActiveDisplay;
+        if (timing is null && warmPlan.Pending.HasValue) timing = Volatile.Read(ref displaySwitchMeasurement);
         RemoteViewRequested?.Invoke(plan);
-        lastWarmView = key; WarmLog("warm-view-requested", ActiveVideoStream);
+        lastWarmView = key;
+        uint requestedStream = warmPlan.StreamFor(requestedDisplay) ?? ActiveVideoStream;
+        WarmLog("warm-view-requested", requestedStream);
+        if (timing?.Display == requestedDisplay) timing.Emit("quality-upgrade-requested", new(Stream: requestedStream));
         if (warmMappingPending) _ = CheckWarmConfirmationAsync(warmVersion);
     }
     private async Task CheckWarmConfirmationAsync(int version)
@@ -215,7 +220,7 @@ internal sealed partial class VideoWindow
         {
             return;
         }
-        if (surface.Epoch != epoch) return;
+        if (Volatile.Read(ref surface.Epoch) != epoch || route != (ulong)Interlocked.Read(ref encodedRoute)) return;
         if (batchPackets != 0) Interlocked.Add(ref surface.Packets, batchPackets);
         if (batchBytes != 0) Interlocked.Add(ref surface.Bytes, batchBytes);
         if (!accepted || width == 0 || height == 0) return;
@@ -224,7 +229,8 @@ internal sealed partial class VideoWindow
         Volatile.Write(ref surface.Geometry, geometry);
         if (!warmStreamsEnabled)
         {
-            if (ReferenceEquals(surface, videoSurfaces.Target) && epoch == Volatile.Read(ref streamEpoch))
+            if (ReferenceEquals(surface, videoSurfaces.Target) && epoch == Volatile.Read(ref streamEpoch) &&
+                route == (ulong)Interlocked.Read(ref encodedRoute))
             {
                 Volatile.Write(ref source, geometry);
                 if (previousGeometry.Width != width || previousGeometry.Height != height) QueueViewportRefresh();
@@ -258,7 +264,9 @@ internal sealed partial class VideoWindow
         {
             if (!NativePresenter.avw_stats(handle, out stats)) return false;
             surface.DecodedFrames = stats.Frames;
-            return stats.Error == 0 && stats.RecoveryState == 0 && stats.Frames > surface.RecoveryFrame && stats.PresentedEpoch == surface.Epoch && surface.Panel.IsLoaded && surface.Panel.ActualWidth > 0 && stats.GeometryApplied >= stats.GeometrySubmitted;
+            bool alreadyDisplayed = videoReady && ReferenceEquals(surface, videoSurfaces.Displayed);
+            return surface.Panel.IsLoaded && surface.Panel.ActualWidth > 0 && surface.Panel.ActualHeight > 0 &&
+                stats.HasReadyFrame(surface.Epoch, surface.RecoveryFrame, alreadyDisplayed);
         }
         catch (ObjectDisposedException) { return false; }
     }
@@ -277,7 +285,11 @@ internal sealed partial class VideoWindow
         if (warmPlan.Confirmed) { timing.MetadataReceived(); timing.UiConfirmed(); }
         statsTimer.Interval = TimeSpan.FromMilliseconds(16);
         TryActivateWarm(); RefreshDisplayChrome(); RefreshStreamOverlay();
-        if (warmPlan.Pending.HasValue) _ = WaitForWarmFrameAsync(display, timing);
+        if (warmPlan.Pending.HasValue)
+        {
+            RequestWarmView(timing);
+            _ = WaitForWarmFrameAsync(display, timing);
+        }
         return true;
     }
     private async Task WaitForWarmFrameAsync(int display, DisplaySwitchMeasurement timing)
@@ -306,14 +318,14 @@ internal sealed partial class VideoWindow
             selected.SwitchId = timing.SwitchId;
         }
         CommitSurfaceIfReady(selected);
+        videoReady = true;
         ApplyVideoViewport();
         displays.SetLocalSelection(display, null); displayFrameFence = false;
-        videoReady = true; allowInput = captureInput && SessionId != 0;
+        allowInput = captureInput && SessionId != 0;
         UpdateCursorVisual();
         timing.PresentObserved(new(StreamEpoch: selected.Epoch, Frames: stats.Frames, Presents: stats.Presents, Stream: stream, ReusedFrame: warmClickWasCached));
-        timing.Emit("quality-upgrade-requested", new(Stream: stream));
         statsTimer.Interval = TimeSpan.FromMilliseconds(250);
-        RequestWarmView(); RefreshWarmTelemetry(); RefreshDisplayChrome();
+        RequestWarmView(timing); RefreshWarmTelemetry(); RefreshDisplayChrome();
     }
     private void TickWarmVideo()
     {
@@ -383,6 +395,7 @@ internal sealed partial class VideoWindow
     private VideoContainer[] OwnedVideoSurfaces() => videoSurfaces.Owned.Concat(warmSurfaces.Values).Distinct().ToArray();
     private void StopWarmVideo(bool restoreSingle)
     {
+        if (warmStreamsEnabled) displayFrameFence = true;
         warmStreamsEnabled = false; warmMappingPending = false; warmMapConfirmed = false; ++warmVersion; warmCancel?.Cancel(); warmCancel?.Dispose(); warmCancel = null;
         SyncCorePresenters();
         AbortSurfaceCandidate();
@@ -397,8 +410,10 @@ internal sealed partial class VideoWindow
         lock (inputSubmission) { SessionInputGeneration.Invalidate(ref inputEpoch); ReleaseInput(); Volatile.Write(ref activeVideoStream, 0); videoReady = false; allowInput = false; }
         if (restoreSingle && SessionId != 0)
         {
-            displays.Cancel(); displayFrameFence = false;
+            displays.Cancel();
             BeginStream((ulong)Interlocked.Read(ref inputRoute));
+            displayFrameFence = false;
+            SyncCorePresenters();
             if (displays.Current is int current) RemoteViewRequested?.Invoke([new(current, 0)]);
             RemoteAction?.Invoke("keyframe");
             statsTimer.Start();

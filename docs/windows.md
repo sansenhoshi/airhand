@@ -59,7 +59,7 @@ For stuttering video, check the route, actual codec and statistics in the connec
 
 Select a display tab in the session title bar or choose **切换下一个屏幕** (Switch to next screen) in Control Center. With keyboard focus on the tabs, use the left or right arrow key to move focus, then press **Enter** or **Space** to select.
 
-- When the host has two displays and supports two video streams, Airhand automatically prepares the other display in the background and requests a short-edge limit of 540 pixels. Hover over a tab to check its status. If the target display is ready, Airhand shows the existing low-resolution picture first and then restores the current quality.
+- When the host has two displays and supports two video streams, Airhand keeps a live stream of the other display with a 540-pixel short-edge limit. Desktop hosts that support per-stream frame rates send up to two frames per second in the background. Hover over a tab to check its status. Selecting a tab requests the session quality and frame rate immediately and shows the decoded preview as soon as it is ready.
 - If the background stream is still starting, the switch waits for the target picture. With more than two displays, a host that supports just one video stream, or a preparation failure, Airhand loads the selected display on demand and keeps the previous picture visible until the target is ready.
 
 For a slow switch, select the device name in the title bar and open **最近一次切屏耗时** (Last display switch timing) in the connection details. With two streams, Airhand tracks when the picture becomes ready and when the keyframe for restoring quality is queued.

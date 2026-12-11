@@ -55,13 +55,14 @@ struct Presenter {
     ComPtr<IDXGISwapChain1> swap;
     AvwStats stats{};
     bool resetRequested=false, detached=false, waitingKeyframe=true, keyframeRequested=false;
+    bool stalledDecodeKeyframeRequested = false;
     std::string diagnostic;
     bool flushStream=false;
     bool visible=true, visibilityChanged=false;
     std::optional<std::array<float, 4>> pendingCrop;
     HWND requestedWindow = nullptr;
     bool outputChanged = false;
-    unsigned outputState = 0; // 0: composition or pending, 1: HWND ready, 2: HWND unavailable.
+    unsigned outputState = AVW_HWND_DETACHED;
 
     void run(std::promise<bool> ready) noexcept {
         HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -73,7 +74,11 @@ struct Presenter {
             Graphics graphics; graphics.initialize(nullptr, true);
             Decoder decoder; decoder.bindWake(&mutex, &wake);
             ComPtr<ID3D11Texture2D> retained;
-            UINT retainedSlice = 0, videoWidth = 0, videoHeight = 0;
+            UINT retainedSlice = 0, retainedWidth = 0, retainedHeight = 0;
+            uint64_t retainedEpoch = 0;
+            bool redrawPending = false;
+            std::chrono::steady_clock::time_point nextRedraw{};
+            UINT videoWidth = 0, videoHeight = 0;
             unsigned inFlight = 0;
             swap = graphics.swap;
             stats.deviceGeneration=1;
@@ -101,25 +106,40 @@ struct Presenter {
                 if (!activeOutput) return;
                 activeOutput = nullptr;
                 graphics.useSurface(swap, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, 0);
+                windowSurface.Reset();
+                // DXGI permits one flip-model swap chain per HWND. Flush deferred releases
+                // before acknowledging detach and letting another presenter attach to it.
+                graphics.context->Flush();
+                publishOutput(nullptr, AVW_HWND_DETACHED);
                 applyGeometry();
             };
             const auto present = [&](ID3D11Texture2D* texture, UINT slice) {
                 try {
-                    graphics.present(texture, slice, videoWidth, videoHeight);
-                    if (activeOutput) publishOutput(activeOutput, 1);
+                    if (!graphics.present(texture, slice, retainedWidth, retainedHeight, true, DXGI_PRESENT_DO_NOT_WAIT)) return false;
+                    if (activeOutput) publishOutput(activeOutput, AVW_HWND_READY);
+                    return true;
                 } catch (const Failure&) {
                     if (!activeOutput || FAILED(graphics.device->GetDeviceRemovedReason())) throw;
                     HWND failed = activeOutput;
                     switchToComposition();
-                    windowSurface.Reset();
-                    publishOutput(failed, 2);
-                    graphics.present(texture, slice, videoWidth, videoHeight);
+                    publishOutput(failed, AVW_HWND_UNAVAILABLE);
+                    return graphics.present(texture, slice, retainedWidth, retainedHeight, true, DXGI_PRESENT_DO_NOT_WAIT);
                 }
             };
             std::deque<std::chrono::steady_clock::time_point> recoveries;
             unsigned consecutiveDecoderFailures = 0;
             std::chrono::steady_clock::time_point lastKeyframeSignal{};
             std::chrono::steady_clock::time_point blockedSince{};
+            using Clock = std::chrono::steady_clock;
+            constexpr auto decodeRetryInterval = std::chrono::milliseconds(650);
+            constexpr unsigned decodeRetryLimit = 3;
+            Clock::time_point decodeRetryAt{};
+            unsigned decodeRetries = 0, inputsWithoutOutput = 0;
+            uint64_t decodedOutputs = 0;
+            auto resetDecodeRecovery = [&] {
+                decodeRetryAt = {};
+                decodeRetries = inputsWithoutOutput = 0;
+            };
             uint64_t decoderEpoch=1;
             ComPtr<ID3D11Texture2D> latestTexture;
             UINT latestSlice = 0;
@@ -133,13 +153,18 @@ struct Presenter {
                     std::lock_guard lock(mutex);
                     if (decoderEpoch != stats.streamEpoch) return;
                     ++stats.frames;
+                    stalledDecodeKeyframeRequested = false;
                 }
+                ++decodedOutputs;
+                resetDecodeRecovery();
                 latestTexture = texture;
                 latestSlice = slice;
                 hasPendingFrame = true;
                 pendingEpoch = decoderEpoch;
             };
             for (;;) {
+                bool surfaceWork = false;
+                try {
                 std::optional<Geometry> size;
                 std::optional<Replay> file;
                 std::optional<Packet> packet;
@@ -152,25 +177,28 @@ struct Presenter {
                 bool isVisibleNow = true;
                 bool switchOutput = false;
                 HWND window = nullptr;
-                bool decoderBlocked = !decoder.asynchronous ? false : (decoder.requestedInput == 0);
-                if (inFlight > 0 && decoder.transform) {
+                // An async MFT may request its very first input after push declined it.
+                // Arm even with no accepted input while an access unit is waiting.
+                const bool inputWaiting = blockedSince != std::chrono::steady_clock::time_point{};
+                if (decoder.transform && (inFlight > 0 || inputWaiting)) {
                     decoder.armWake(output);
                 }
+                const bool decoderBlocked = inputWaiting && decoder.asynchronous && decoder.requestedInput == 0;
                 {
                     std::unique_lock lock(mutex);
                     auto pred = [&] {
                         return stopping || geometry || replay || resetRequested || flushStream
                             || visibilityChanged || pendingCrop || outputChanged
-                            || (!decoderBlocked && !packets.empty()) || decoder.hasWakeEvent();
+                            || (!decoderBlocked && !packets.empty()) || decoder.hasWakeEvent() || hasPendingFrame;
                     };
-                    if (!fixture.empty())
-                        wake.wait_until(lock, nextFrame, pred);
-                    else if (inFlight > 0)
+                    if (!fixture.empty() || redrawPending) {
+                        auto deadline = fixture.empty() ? nextRedraw : nextFrame;
+                        if (redrawPending) deadline = std::min(deadline, nextRedraw);
+                        wake.wait_until(lock, deadline, pred);
+                    } else if (inFlight > 0 || (inputWaiting && !packets.empty()))
                         wake.wait_for(lock, std::chrono::milliseconds(50), pred);
                     else if (waitingKeyframe)
                         wake.wait_for(lock, std::chrono::milliseconds(250), pred);
-                    else if (hasPendingFrame)
-                        wake.wait_for(lock, std::chrono::milliseconds(4), pred);
                     else
                         wake.wait(lock, pred);
                     if (stopping) break;
@@ -189,9 +217,9 @@ struct Presenter {
                         packet = std::move(packets.front()); packets.pop_front(); counted = true;
                     }
                 }
-                try {
                 if(reset)throw Failure(DXGI_ERROR_DEVICE_REMOVED,"explicit presentation device reset");
-                if(flush){retained.Reset();latestTexture.Reset();hasPendingFrame=false;decoder=Decoder{};decoder.bindWake(&mutex,&wake);inFlight=0;consecutiveDecoderFailures=0;blockedSince={};lastKeyframeSignal={};decoderEpoch=epoch;}
+                if(flush){retained.Reset();latestTexture.Reset();hasPendingFrame=false;redrawPending=false;nextRedraw={};decoder=Decoder{};decoder.bindWake(&mutex,&wake);inFlight=0;consecutiveDecoderFailures=0;blockedSince={};lastKeyframeSignal={};decoderEpoch=epoch;decodedOutputs=0;resetDecodeRecovery();}
+                surfaceWork = true;
                 if (size) {
                     lastGeometry = size;
                     graphics.surfaceWidth = size->width;
@@ -208,16 +236,25 @@ struct Presenter {
                         if (windowSurface) {
                             graphics.useSurface(windowSurface, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_PRESENT_ALLOW_TEARING);
                             activeOutput = window;
-                        } else publishOutput(window, 2);
+                        } else publishOutput(window, AVW_HWND_UNAVAILABLE);
                     }
+                }
+                if (switchOutput && !window) {
+                    attemptedWindow = nullptr;
+                    publishOutput(nullptr, AVW_HWND_DETACHED);
                 }
                 if (cropUpdate) {
                     graphics.crop = *cropUpdate;
-                    if (retained && isVisibleNow && !size && !switchOutput) {
-                        present(retained.Get(), retainedSlice);
-                        std::lock_guard lock(mutex); ++stats.presents;
-                    }
                 }
+                if (size) {
+                    applyGeometry();
+                    std::lock_guard lock(mutex);
+                    stats.width = size->width; stats.height = size->height;
+                    stats.geometryApplied = size->generation;
+                    ++stats.geometryProcessed;
+                }
+                if (retained && (size || cropUpdate || becameVisible || switchOutput)) redrawPending = true;
+                surfaceWork = false;
                 if (awaitingKey && !packet) {
                     auto now = std::chrono::steady_clock::now();
                     if (lastKeyframeSignal == std::chrono::steady_clock::time_point{} || now - lastKeyframeSignal >= std::chrono::milliseconds(500)) {
@@ -225,19 +262,6 @@ struct Presenter {
                         std::lock_guard lock(mutex);
                         if (waitingKeyframe) keyframeRequested = true;
                     }
-                }
-                if (size) {
-                    if (!activeOutput || !retained || !isVisibleNow) applyGeometry();
-                    if (retained && isVisibleNow) present(retained.Get(), retainedSlice);
-                    std::lock_guard lock(mutex);
-                    stats.width = size->width; stats.height = size->height;
-                    stats.geometryApplied = size->generation;
-                    ++stats.geometryProcessed;
-                    if (retained && isVisibleNow) ++stats.presents;
-                } else if ((becameVisible || switchOutput) && retained && isVisibleNow) {
-                    present(retained.Get(), retainedSlice);
-                    std::lock_guard lock(mutex);
-                    ++stats.presents;
                 }
                 if (file) {
                     // Explicit diagnostic input; never read config, identity or credentials.
@@ -257,7 +281,8 @@ struct Presenter {
                     }
                     if (starts.empty()) throw Failure(E_INVALIDARG, "fixture requires access-unit delimiters");
                     starts.front() = 0; starts.push_back(data.size()); fixture.clear();
-                    retained.Reset(); decoder.events.Reset(); decoder.transform.Reset(); inFlight = 0;
+                    retained.Reset(); redrawPending = false; nextRedraw = {};
+                    decoder.events.Reset(); decoder.transform.Reset(); inFlight = 0;
                     for (size_t i = 0; i + 1 < starts.size(); ++i)
                         fixture.push_back(Packet{std::vector<BYTE>(data.begin()+starts[i], data.begin()+starts[i+1]),
                             file->codec, file->width, file->height, unsigned(i), i == 0, i * 16667});
@@ -275,10 +300,11 @@ struct Presenter {
                             if (counted) { bytes -= packet->data.size(); --queuedPackets; }
                             continue;
                         }
-                        retained.Reset(); latestTexture.Reset(); hasPendingFrame = false; inFlight = 0; decoder.initialize(graphics, packet->codec, packet->width, packet->height);
+                        latestTexture.Reset(); hasPendingFrame = false; inFlight = 0; decoder.initialize(graphics, packet->codec, packet->width, packet->height);
                         videoWidth = packet->width; videoHeight = packet->height;
                     }
                     if(packet->key)lastKeyframeSignal={};
+                    const auto outputsBeforeInput = decodedOutputs;
                     ++inFlight;
                     if (!decoder.push(packet->data, packet->key, packet->timestamp, output)) {
                         --inFlight;
@@ -290,26 +316,53 @@ struct Presenter {
                         else fixture.push_front(std::move(*packet));
                     } else {
                         blockedSince = {};
+                        if (decodedOutputs == outputsBeforeInput && decodeRetryAt == Clock::time_point{}) {
+                            // Once video has started, tolerate one buffered input after a quiet
+                            // period. Start the timer only after a second input without output.
+                            if (++inputsWithoutOutput >= (decodedOutputs == 0 ? 1u : 2u))
+                                decodeRetryAt = Clock::now() + decodeRetryInterval;
+                        }
                         if (counted) {
                             std::lock_guard lock(mutex); bytes -= packet->data.size(); --queuedPackets;
                         }
                     }
                 }
-                if (hasPendingFrame) {
-                    bool readyToPresent = true;
-                    if (!activeOutput && graphics.latencyWaitable.h) {
-                        readyToPresent = (WaitForSingleObject(graphics.latencyWaitable.h, 0) == WAIT_OBJECT_0);
+                // An MFT can accept input without making progress. Bound the recovery
+                // requests until it outputs again or the video epoch changes.
+                if (decodeRetries < decodeRetryLimit && decodeRetryAt != Clock::time_point{} && Clock::now() >= decodeRetryAt) {
+                    std::lock_guard lock(mutex);
+                    if (decoderEpoch == stats.streamEpoch) {
+                        stalledDecodeKeyframeRequested = true;
+                        ++decodeRetries;
+                        decodeRetryAt = Clock::now() + decodeRetryInterval;
                     }
-                    if (readyToPresent) {
-                        hasPendingFrame = false;
-                        retained = latestTexture;
-                        retainedSlice = latestSlice;
-                        if (isVisibleNow) {
-                            present(retained.Get(), retainedSlice);
-                        }
+                }
+                if (hasPendingFrame) {
+                    hasPendingFrame = false;
+                    retained = std::move(latestTexture);
+                    retainedSlice = latestSlice;
+                    retainedWidth = videoWidth;
+                    retainedHeight = videoHeight;
+                    retainedEpoch = pendingEpoch;
+                    redrawPending = true;
+                }
+                if (redrawPending && !isVisibleNow) {
+                    redrawPending = false;
+                    nextRedraw = {};
+                    std::lock_guard lock(mutex);
+                    stats.presentedEpoch = retainedEpoch;
+                } else if (redrawPending && std::chrono::steady_clock::now() >= nextRedraw) {
+                    surfaceWork = true;
+                    redrawPending = !present(retained.Get(), retainedSlice);
+                    if (redrawPending) {
+                        // The DXGI queue can be busy during a size/move. Keep only the
+                        // latest decoded frame, then retry even if the host is static.
+                        nextRedraw = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+                    } else {
+                        nextRedraw = {};
                         std::lock_guard lock(mutex);
-                        if (isVisibleNow) ++stats.presents;
-                        stats.presentedEpoch = pendingEpoch;
+                        ++stats.presents;
+                        stats.presentedEpoch = retainedEpoch;
                     }
                 }
                 } catch(const Failure& failure) {
@@ -317,14 +370,15 @@ struct Presenter {
                     char detail[256];sprintf_s(detail,"%s: hr=0x%08lx removed=0x%08lx",failure.what(),failure.hr,removed);
                     {std::lock_guard lock(mutex);diagnostic=detail;}
                     bool deviceLost=failure.hr==DXGI_ERROR_DEVICE_REMOVED||failure.hr==DXGI_ERROR_DEVICE_RESET||failure.hr==DXGI_ERROR_DEVICE_HUNG||FAILED(removed);
-                    if(!deviceLost){
+                    if(!deviceLost && !surfaceWork){
                         if(++consecutiveDecoderFailures>12)throw;
                         decoder=Decoder{};decoder.bindWake(&mutex,&wake);inFlight=0;blockedSince={};
                         latestTexture.Reset();hasPendingFrame=false;
                         lastKeyframeSignal=std::chrono::steady_clock::now();
                         std::lock_guard lock(mutex);
                         packets.clear();bytes=0;queuedPackets=0;
-                        waitingKeyframe=true;keyframeRequested=true;
+                        waitingKeyframe=true;keyframeRequested=true;stalledDecodeKeyframeRequested=false;
+                        decodeRetryAt={}; inputsWithoutOutput=0;
                         continue;
                     }
                     auto now=std::chrono::steady_clock::now();
@@ -333,13 +387,15 @@ struct Presenter {
                     recoveries.push_back(now);
                     {
                         std::unique_lock lock(mutex);stats.recoveryState=1;waitingKeyframe=true;detached=false;
-                        outputState = 0;
+                        outputState = 0; stalledDecodeKeyframeRequested = false;
                         packets.clear();bytes=0;queuedPackets=0;
                         if(!wake.wait_for(lock,std::chrono::seconds(8),[&]{return detached||stopping;}))throw Failure(E_ABORT,"XAML swap-chain detach acknowledgement timed out");
                         if(stopping)break;
                         stats.recoveryState=2;
                     }
-                    retained.Reset();latestTexture.Reset();hasPendingFrame=false;decoder=Decoder{};decoder.bindWake(&mutex,&wake);inFlight=0;
+                    retained.Reset();latestTexture.Reset();hasPendingFrame=false;redrawPending=false;nextRedraw={};decoder=Decoder{};decoder.bindWake(&mutex,&wake);inFlight=0;
+                    decodedOutputs = 0;
+                    resetDecodeRecovery();
                     ComPtr<IDXGISwapChain1> retired;
                     {std::lock_guard lock(mutex);retired=std::move(swap);}
                     windowSurface.Reset();
@@ -351,7 +407,15 @@ struct Presenter {
                         ComPtr<IDXGISwapChain2> chain;check(graphics.swap.As(&chain),"recovery IDXGISwapChain2");
                         DXGI_MATRIX_3X2_F matrix{1/lastGeometry->scaleX,0,0,1/lastGeometry->scaleY,0,0};check(chain->SetMatrixTransform(&matrix),"recovery SetMatrixTransform");
                     }
-                    {std::lock_guard lock(mutex);swap=graphics.swap;++stats.deviceGeneration;++stats.deviceRecoveries;stats.recoveryState=0;keyframeRequested=true;outputChanged=requestedWindow!=nullptr;}
+                    {
+                        std::lock_guard lock(mutex);
+                        swap=graphics.swap;++stats.deviceGeneration;++stats.deviceRecoveries;stats.recoveryState=0;keyframeRequested=true;outputChanged=requestedWindow!=nullptr;outputState=outputChanged?AVW_HWND_PENDING:AVW_HWND_DETACHED;
+                        if (lastGeometry && stats.geometryApplied < lastGeometry->generation) {
+                            stats.width = lastGeometry->width; stats.height = lastGeometry->height;
+                            stats.geometryApplied = lastGeometry->generation;
+                            ++stats.geometryProcessed;
+                        }
+                    }
                 }
             }
         } catch (const Failure& failure) {
@@ -429,20 +493,27 @@ void avw_close(void* handle) noexcept {
     if (p->thread.joinable()) p->thread.join(); delete p;
 }
 void avw_device_detached(void* handle) noexcept {auto p=static_cast<Presenter*>(handle);if(!p)return;std::lock_guard lock(p->mutex);p->detached=true;p->wake.notify_one();}
-bool avw_keyframe_requested(void* handle) noexcept {auto p=static_cast<Presenter*>(handle);if(!p)return false;std::lock_guard lock(p->mutex);bool requested=p->keyframeRequested;p->keyframeRequested=false;return requested;}
+bool avw_keyframe_requested(void* handle) noexcept {
+    auto p = static_cast<Presenter*>(handle);
+    if (!p) return false;
+    std::lock_guard lock(p->mutex);
+    bool requested = p->keyframeRequested || p->stalledDecodeKeyframeRequested;
+    p->keyframeRequested = p->stalledDecodeKeyframeRequested = false;
+    return requested;
+}
 bool avw_reset_device(void* handle) noexcept {auto p=static_cast<Presenter*>(handle);if(!p)return false;std::lock_guard lock(p->mutex);if(p->stopping||p->stats.error)return false;p->resetRequested=true;p->wake.notify_one();return true;}
 size_t avw_diagnostic(void* handle,char* buffer,size_t capacity) noexcept {auto p=static_cast<Presenter*>(handle);if(!p||!buffer||!capacity)return 0;std::lock_guard lock(p->mutex);size_t n=std::min(p->diagnostic.size(),capacity-1);memcpy(buffer,p->diagnostic.data(),n);buffer[n]=0;return n;}
 uint64_t avw_begin_stream(void* handle,uint64_t epoch) noexcept {auto p=static_cast<Presenter*>(handle);if(!p||!epoch)return 0;std::lock_guard lock(p->mutex);if(p->stopping||p->stats.error||epoch<p->stats.streamEpoch)return 0;
-    for(const auto& packet:p->packets){p->bytes-=packet.data.size();--p->queuedPackets;}p->packets.clear();p->waitingKeyframe=true;p->flushStream=true;p->stats.streamEpoch=epoch;p->wake.notify_one();return epoch;}
+    for(const auto& packet:p->packets){p->bytes-=packet.data.size();--p->queuedPackets;}p->packets.clear();p->waitingKeyframe=true;p->stalledDecodeKeyframeRequested=false;p->flushStream=true;p->stats.streamEpoch=epoch;p->wake.notify_one();return epoch;}
 unsigned avw_hwnd(void* handle, HWND window) noexcept {
     auto p = static_cast<Presenter*>(handle);
     if (!p) return 0;
     std::lock_guard lock(p->mutex);
-    if (p->stopping || p->stats.error) return 2;
+    if (p->stopping || p->stats.error) return AVW_HWND_UNAVAILABLE;
     if (p->requestedWindow != window) {
         p->requestedWindow = window;
         p->outputChanged = true;
-        p->outputState = 0;
+        p->outputState = AVW_HWND_PENDING;
         p->wake.notify_one();
     }
     return p->outputState;

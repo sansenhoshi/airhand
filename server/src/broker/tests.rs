@@ -660,6 +660,116 @@ async fn controller_service_waits_for_the_host() {
     assert!(connect(token).await.is_ok());
 }
 
+/// 同一控制端在被控端重新注册后携带旧凭证重拨，恢复视频、声音和往返测量。
+#[tokio::test]
+async fn host_restart_resumes_media_and_rtt() {
+    use airhand_proto::media::{self, AudioHeader, VideoHeader};
+    use airhand_proto::session::Codec;
+
+    struct Ui {
+        packets: mpsc::UnboundedSender<Vec<u8>>,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    }
+    impl SessionUi for Ui {
+        fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+            self.packets.send(packet).map_err(|_| UiClosed)
+        }
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+            self.events.send(event).map_err(|_| UiClosed)
+        }
+    }
+
+    let (broker, cfg) = start().await;
+    let (mut host, id) = register(&cfg, None).await;
+    let gate = KnownGate(Identity::generate());
+    let (online_tx, mut online_rx) = mpsc::unbounded_channel();
+    let svc = ControllerService::start(
+        Arc::new(cfg.clone()),
+        tokio::runtime::Handle::current(),
+        Arc::new(|_| {}),
+        Arc::new(move |code| { let _ = online_tx.send(code); }),
+        Identity::generate(),
+    );
+    let code = id.code.to_string();
+    let mut options = ConnectOptions { audio: true, force_relay: true, ..Default::default() };
+    let mut prior_sid = None;
+    for generation in [1, 2] {
+        let (packets, mut media_rx) = mpsc::unbounded_channel();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let ui = Arc::new(Ui { packets, events });
+        let (router, _router_task) = Router::start(&host.conn);
+        let dial = async {
+            loop {
+                match svc.connect(&code, options.clone(), ui.clone(), Frontend::Browser).await {
+                    Err(Problem::NotConnected) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    result => break result.unwrap(),
+                }
+            }
+        };
+        let accept = async {
+            let msg = next(&mut host).await;
+            let (inc, kick) = incoming(&host, &router, id.code, msg);
+            let (io, admitted) = HostStreams::open(&inc, 2, 16, &gate).await.unwrap();
+            assert!(admitted.audio, "reconnect lost audio preference");
+            (io, kick)
+        };
+        let (session, (io, _kick)) = timeout(Duration::from_secs(5), async { tokio::join!(dial, accept) })
+            .await.expect("handshake timed out");
+        assert_ne!(prior_sid, Some(session.sid));
+        prior_sid = Some(session.sid);
+        let video = VideoHeader {
+            seq: 1, stream: 0, key: true, codec: Codec::H264, width: 8, height: 8,
+            capture_us: 1, reference: None,
+        };
+        let audio = AudioHeader { seq: 1, start: true, capture_us: 1 };
+        io.video[0].send(media::frame(&video.encode(), &[&[generation]]).into()).await.unwrap();
+        io.audio.send(media::frame(&audio.encode(), &[&[generation]]).into()).await.unwrap();
+
+        let mut got_video = false;
+        let mut got_audio = false;
+        while !got_video || !got_audio {
+            let packet = timeout(Duration::from_secs(5), media_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(media::payload(&packet).unwrap(), [generation]);
+            if VideoHeader::decode(&packet) == Some(video) {
+                svc.ack(session.sid, 0, video.seq).unwrap();
+                got_video = true;
+            }
+            got_audio |= AudioHeader::decode(&packet) == Some(audio);
+        }
+        let rtt = timeout(Duration::from_secs(5), async {
+            loop {
+                if let SessionEvent::Stats { rtt_ms: Some(rtt), frames, .. } = event_rx.recv().await.unwrap()
+                    && frames > 0 {
+                    break rtt;
+                }
+            }
+        }).await.expect("no RTT after receiving first video frame");
+        assert!(rtt.is_finite() && rtt >= 0.0);
+        println!("generation {generation}: validated video, audio, and RTT {rtt:.3} ms");
+
+        if generation == 1 {
+            options.resume = Some(session.resume);
+            options.host_key = Some(session.host_key);
+            host.conn.close(VarInt::from_u32(0), b"");
+            drop((io, host));
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let SessionEvent::Closed { retry, .. } = event_rx.recv().await.unwrap() {
+                        assert!(retry, "transport loss must allow automatic retry");
+                        break;
+                    }
+                }
+            }).await.expect("controller did not detect host disconnect");
+            wait_until("the host is gone", || broker.stats().hosts == 0).await;
+            assert_eq!(svc.connect(&code, options.clone(), ui, Frontend::Browser).await.unwrap_err(), Problem::HostOffline);
+            let again;
+            (host, again) = register(&cfg, Some(id)).await;
+            assert_eq!(again, id);
+            assert_eq!(timeout(Duration::from_secs(5), online_rx.recv()).await.unwrap(), Some(id.code));
+        }
+    }
+}
+
 /// 未知视频编码仍经过真实控制端会话转发给界面并确认；后面的已知帧继续接收。
 #[tokio::test]
 async fn unknown_video_codec_does_not_end_the_controller_session() {

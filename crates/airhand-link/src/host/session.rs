@@ -871,6 +871,7 @@ mod tests {
         let sized = [StreamView {
             display: 1,
             max_short: 720,
+            max_fps: 2,
         }];
         assert_eq!(resolve_view(&sized, 2, 4), sized);
     }

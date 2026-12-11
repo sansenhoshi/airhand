@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace Airhand.WinUI;
 
@@ -24,14 +25,17 @@ internal sealed partial class VideoWindow
         // mode; the existing shared video surface remains the session owner.
         var tabs = displayTabs = new TabView
         {
-            IsAddTabButtonVisible = false, CanDragTabs = false, CanReorderTabs = false, AllowDrop = false,
+            IsAddTabButtonVisible = false,
+            CanDragTabs = false,
+            CanReorderTabs = false,
+            AllowDrop = false,
             TabWidthMode = TabViewWidthMode.Equal,
-            Height = SessionChromeLayout.TitleHeight, MinHeight = 0, MinWidth = 0, Padding = new Thickness(0, 2, 0, 0), HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
-            Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            Height = SessionChromeLayout.TabViewHeight,
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Visibility = Visibility.Collapsed
         };
-        tabs.Resources["TabViewItemHeaderPadding"] = new Thickness(8, 2, 8, 2);
-        tabs.Resources["TabViewItemMinHeight"] = 28d;
         AutomationProperties.SetAutomationId(tabs, "Session.DisplayTabs");
         AutomationProperties.SetName(tabs, "远端显示器页签");
         tabs.GotFocus += (_, _) => ReleaseInput();
@@ -225,7 +229,15 @@ internal sealed partial class VideoWindow
             {
                 if (!displayTabItems.TryGetValue(monitor.Index, out var tab))
                 {
-                    var header = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 2) };
+                    var header = new Grid
+                    {
+                        VerticalAlignment = VerticalAlignment.Center,
+                        // Center the content in the titlebar while the tab surface meets the bottom edge.
+                        RenderTransform = new TranslateTransform
+                        {
+                            Y = (SessionChromeLayout.TabViewHeight - SessionChromeLayout.TitleHeight) / 2
+                        }
+                    };
                     header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     header.ColumnDefinitions.Add(new ColumnDefinition());
                     var iconSlot = new Grid { Width = 15, Height = 15, VerticalAlignment = VerticalAlignment.Center };
@@ -235,15 +247,21 @@ internal sealed partial class VideoWindow
                     var progress = new ProgressRing { Width = 13, Height = 13, IsActive = false, Visibility = Visibility.Collapsed };
                     iconSlot.Children.Add(icon); iconSlot.Children.Add(progress); header.Children.Add(iconSlot);
                     Grid.SetColumn(label, 1); header.Children.Add(label);
-                    var item = new TabViewItem { Tag = monitor.Index, Header = header, Height = 30, MinHeight = 28, MinWidth = 40,
-                        Padding = new Thickness(8, 2, 8, 2),
-                        HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center,
-                        CornerRadius = new CornerRadius(6), IsClosable = false };
+                    var item = new TabViewItem
+                    {
+                        Tag = monitor.Index,
+                        Header = header,
+                        Height = SessionChromeLayout.TabViewHeight,
+                        MinWidth = 40,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        IsClosable = false
+                    };
                     AutomationProperties.SetAutomationId(item, "Session.Display." + monitor.Index);
                     tab = (item, header, icon, label, progress); displayTabItems.Add(monitor.Index, tab);
                 }
                 int position = displays.Position(monitor.Index);
-                string text = $"屏幕 {position}" + (monitor.Primary ? " · 主屏" : "");
+                string text = $"屏幕 {position}" + (monitor.Primary && displays.Displays.Length > 1 ? " · 主屏" : "");
                 tab.Label.Text = text;
                 string description = $"显示器 {position}：{monitor.Name} · {monitor.Width} × {monitor.Height}" + (monitor.Primary ? " · 主屏" : "");
                 bool pending = displays.Pending == monitor.Index || IsDisplayWarming(monitor.Index) || IsDisplayRestoringQuality(monitor.Index) || (videoSurfaces.HasCandidate || !displayPreparationTask.IsCompleted) && Volatile.Read(ref displaySwitchMeasurement) is { Complete: false } switching && switching.Display == monitor.Index;
@@ -257,26 +275,29 @@ internal sealed partial class VideoWindow
                 int old = displayTabs.TabItems.IndexOf(tab.Item);
                 if (old != desired) { if (old >= 0) displayTabs.TabItems.RemoveAt(old); displayTabs.TabItems.Insert(desired, tab.Item); }
             }
-            int? selected = displays.Pending ?? displays.Current;
+            int? selected = displays.Pending ?? displays.ActiveMonitor?.Index;
             displayTabs.SelectedItem = selected is int selectedIndex && displayTabItems.TryGetValue(selectedIndex, out var active) ? active.Item : null;
             displayTabs.IsEnabled = SessionId != 0;
-            displayTabs.Visibility = displays.Displays.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
-            AutomationProperties.SetHelpText(displayTabs, caption + "。使用左右方向键移动焦点，Enter 或空格选择。屏幕较多时使用原生滚动箭头。");
+            displayTabs.Visibility = displays.Displays.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            AutomationProperties.SetHelpText(displayTabs, displays.Displays.Length > 1
+                ? caption + "。使用左右方向键移动焦点，Enter 或空格选择。屏幕较多时使用原生滚动箭头。"
+                : caption);
         }
         finally { updatingDisplayTabs = false; }
         LayoutDisplayTabs();
     }
     private void LayoutDisplayTabs()
     {
-        if (displayTabs is null || sessionToolbar is null || displayTabItems.Count < 2) return;
-        // Reserve the caption buttons and fixed controls before distributing the tab strip.
+        if (displayTabs is null || sessionToolbar is null || displayTabItems.Count == 0) return;
+        // Keep a continuous caption drag area even when the tabs need to scroll.
         var toolbar = sessionToolbar;
         double available = toolbar.ActualWidth - toolbar.Padding.Left - toolbar.Padding.Right -
-            toolbar.ColumnDefinitions[0].Width.Value - toolbar.ColumnDefinitions[2].Width.Value -
-            toolbar.ColumnDefinitions[3].Width.Value - 3 * toolbar.ColumnSpacing;
-        double width = Math.Clamp(available, 0, displayTabItems.Count * 180d + 4);
+            (sessionIdentity?.ActualWidth ?? 0) - toolbar.ColumnDefinitions[2].Width.Value -
+            toolbar.ColumnDefinitions[3].Width.Value - 3 * toolbar.ColumnSpacing - SessionCaptionWidth - SessionChromeLayout.DragWidth;
+        double maxWidth = displayTabItems.Count == 1 ? SessionChromeLayout.SingleTabWidth : displayTabItems.Count * 180d + 4;
+        double width = Math.Clamp(available, 0, maxWidth);
         displayTabs.Width = width;
-        bool iconsOnly = (width - 4) / displayTabItems.Count < 84;
+        bool iconsOnly = (width - 4) / displayTabItems.Count < SessionChromeLayout.TabLabelMinWidth;
         foreach (var tab in displayTabItems.Values)
         {
             tab.Label.Visibility = iconsOnly ? Visibility.Collapsed : Visibility.Visible;

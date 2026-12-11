@@ -11,6 +11,8 @@ internal sealed partial class VideoWindow
     private readonly List<ViewportMouse> viewportMouse = [];
     private readonly object viewportMouseSync = new();
     private PresenterHandle? nativeOutput;
+    private PresenterHandle? detachingNativeOutput;
+    private const uint NativeOutputReady = 1, NativeOutputUnavailable = 2, NativeOutputDetached = 3;
     private uint nativeOutputState;
     private bool nativeViewportVisible, viewportMouseQueued;
     private static readonly Lazy<bool> HasPenOrTouch = new(() => (GetSystemMetrics(94) & 0x4f) != 0); // SM_DIGITIZER
@@ -31,13 +33,15 @@ internal sealed partial class VideoWindow
         // Finish WinUI-captured drags before allowing the child to take over hit testing.
         if (!nativeViewportVisible && (mouseButtons != 0 || inputPolicy.SwallowingClick)) return;
 
-        var window = NativeInput.awi_viewport(keys, NativeViewportCallback, GCHandle.ToIntPtr(inputGcHandle));
-        if (window == 0) return;
         if (!ReferenceEquals(nativeOutput, output))
         {
             HideNativeViewport();
+            if (detachingNativeOutput is { } previous && !HasDetachedNativeOutput(previous)) return;
+            detachingNativeOutput = null;
             nativeOutput = output;
         }
+        var window = NativeInput.awi_viewport(keys, NativeViewportCallback, GCHandle.ToIntPtr(inputGcHandle));
+        if (window == 0) return;
         var offset = inputLayer.TransformToVisual(root).TransformPoint(default);
         double scale = Ui.WindowScale(this);
         int x = (int)Math.Round(offset.X * scale), y = (int)Math.Round(offset.Y * scale);
@@ -45,7 +49,7 @@ internal sealed partial class VideoWindow
         int height = (int)Math.Ceiling(inputLayer.ActualHeight * scale);
         if (width <= 0 || height <= 0) { HideNativeViewport(); return; }
         uint state = NativePresenter.avw_hwnd(output, window);
-        bool visible = state == 1;
+        bool visible = state == NativeOutputReady;
         NativeInput.awi_viewport_bounds(keys, visible, x, y, width, height);
         if (visible != nativeViewportVisible)
         {
@@ -55,7 +59,7 @@ internal sealed partial class VideoWindow
         if (state != nativeOutputState)
         {
             nativeOutputState = state;
-            RecordReadiness(state == 1 ? "hwnd-tearing-ready" : state == 2 ? "hwnd-tearing-unavailable" : "hwnd-tearing-pending", 0);
+            RecordReadiness(visible ? "hwnd-tearing-ready" : state == NativeOutputUnavailable ? "hwnd-tearing-unavailable" : "hwnd-tearing-pending", 0);
         }
     }
 
@@ -70,7 +74,14 @@ internal sealed partial class VideoWindow
             NativeInput.awi_viewport_bounds(keys, false, 0, 0, 0, 0);
             NativeInput.awi_viewport_cursor(keys, 0);
         }
-        if (!output.IsClosed && !output.IsInvalid) NativePresenter.avw_hwnd(output, 0);
+        if (!HasDetachedNativeOutput(output)) detachingNativeOutput = output;
+    }
+
+    private static bool HasDetachedNativeOutput(PresenterHandle presenter)
+    {
+        if (presenter.IsClosed || presenter.IsInvalid) return true;
+        try { return NativePresenter.avw_hwnd(presenter, 0) is NativeOutputDetached or NativeOutputUnavailable; }
+        catch (ObjectDisposedException) { return true; }
     }
 
     private void SetNativeViewportVisible(bool visible)

@@ -23,7 +23,7 @@
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer" Version="0.8.0" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
-    <AirhandIcon Include="arrow-right;arrow-right-to-square;arrows-expand;arrows-rotate-right;check;chevrons-collapse-from-lines;circle-check;circle-exclamation;circle-info;copy;cpu;display;ellipsis-vertical;eye;eye-slash;folder-open;gear;globe;hand-point-up;house;key;keyboard;layers;layout-header;link;link-slash;logo-android;logo-apple;logo-linux;logo-macos;logo-windows;magnifier-minus;magnifier-plus;minus;palette;pencil;pin;pin-slash;plug-connection;power;shield-keyhole;sliders;smartphone;terminal;thunderbolt;trash-bin;triangle-exclamation;volume;xmark" />
+    <AirhandIcon Include="arrow-right;arrow-right-to-square;arrows-expand;arrows-rotate-right;check;chevrons-collapse-from-lines;circle-check;circle-exclamation;circle-info;copy;cpu;display;ellipsis-vertical;eye;eye-slash;folder-open;gear;globe;hand-point-up;house;key;keyboard;layers;layout-header;link;link-slash;logo-android;logo-apple;logo-linux;logo-macos;logo-windows;magnifier-minus;magnifier-plus;minus;palette;pencil;pin;pin-slash;plug-connection;power;shield-keyhole;sliders;smartphone;square;square-dashed;terminal;thunderbolt;trash-bin;triangle-exclamation;video;volume;wrench;xmark" />
     <Content Include="@(AirhandIcon->'$(AirhandIconDir)/%(Identity).png');$(AirhandIconDir)/Airhand.png"
              Link="Assets/Icons/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(ApplicationIcon)" Link="Airhand.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

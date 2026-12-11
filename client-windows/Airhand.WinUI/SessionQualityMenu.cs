@@ -75,7 +75,7 @@ internal sealed partial class VideoWindow
         foreach (int rate in ConnectionQuality.FrameRates) menu.Items.Add(Radio(rate + " 帧", "fps", "Menu.Quality.Fps." + rate, q => q.Fps == rate, q => q with { Name = "自定义", Fps = rate }));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        var resolution = branch("quality-resolution", "传输分辨率", "arrows-expand", true);
+        var resolution = branch("quality-resolution", "传输分辨率", "video", true);
         ToolTipService.SetToolTip(resolution, "仅缩放传输视频流以节省带宽，不改变被控端桌面排版与系统缩放");
         int srcW = displays.ActiveMonitor?.Width ?? 0, srcH = displays.ActiveMonitor?.Height ?? 0;
         foreach (int size in ConnectionQuality.VisibleStreamResolutions(srcW, srcH, requestedQuality.MaxShort))

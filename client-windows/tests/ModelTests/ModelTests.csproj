@@ -5,6 +5,7 @@
  <ItemGroup><Compile Include="../../Airhand.WinUI/CursorPolicyTrace.cs" Link="CursorPolicyTrace.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/VideoProgressTrace.cs" Link="VideoProgressTrace.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/VideoHandoffState.cs" Link="VideoHandoffState.cs"/></ItemGroup>
+ <ItemGroup><Compile Include="../../Airhand.WinUI/NativePresenter.cs" Link="NativePresenter.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/DisplayRequestFence.cs" Link="DisplayRequestFence.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/DesktopRetryPolicy.cs" Link="DesktopRetryPolicy.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/TerminalPastePolicy.cs" Link="TerminalPastePolicy.cs"/></ItemGroup>

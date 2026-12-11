@@ -9,6 +9,7 @@ internal readonly record struct WindowSizePixels(int Width, int Height);
 // Outer-window dimensions in DIPs, independent of the previous monitor's DPI.
 internal sealed record WindowSizeSnapshot(double WidthDip, double HeightDip)
 {
+    internal static readonly WindowSizeSnapshot SessionMinimum = new(600, 350);
     internal bool IsValid => double.IsFinite(WidthDip) && double.IsFinite(HeightDip) && WidthDip is >= 160 and <= 32768 && HeightDip is >= 100 and <= 32768;
     internal WindowSizePixels Fit(double dpi, int workWidth, int workHeight)
     {

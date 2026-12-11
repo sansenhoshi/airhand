@@ -407,7 +407,7 @@ pub struct DxgiCapturer {
     /// 画面留在显卡上（显卡支持视频处理器时）；`None` 时每帧读回内存
     gpu: Option<Arc<D3dSource>>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
-    first: bool,
+    first_frame_by: Option<Instant>,
     shape_buf: Vec<u8>,
     /// 桌面复制上一次报告的硬件光标是否可见。系统光标的实际状态见 [`cursor_visibility`]。
     hw_cursor: bool,
@@ -794,7 +794,7 @@ impl DxgiCapturer {
                 pixels: hdr::DesktopPixels::new(o.desc.DeviceName),
                 gpu,
                 staging: None,
-                first: true,
+                first_frame_by: Some(Instant::now() + FIRST_FRAME_TIMEOUT),
                 shape_buf: Vec::new(),
                 hw_cursor: true,
                 desktop: o.desc.DesktopCoordinates,
@@ -854,6 +854,15 @@ enum Copied {
     Staging(ID3D11Texture2D, u32, u32),
 }
 
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn check_first_frame_timeout(deadline: Option<Instant>, now: Instant) -> Result<()> {
+    if deadline.is_some_and(|deadline| now >= deadline) {
+        bail!("desktop duplication timed out before the first frame");
+    }
+    Ok(())
+}
+
 impl Capturer for DxgiCapturer {
     fn next(
         &mut self,
@@ -882,6 +891,9 @@ impl Capturer for DxgiCapturer {
                 .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
         } {
             if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                // An idle desktop can legitimately stop producing updates after
+                // the first frame. Before that, reopen the capture on timeout.
+                check_first_frame_timeout(self.first_frame_by, Instant::now())?;
                 let mut update = CaptureUpdate::default();
                 self.update_cursor_visibility(&mut update);
                 if draw
@@ -921,7 +933,7 @@ impl Capturer for DxgiCapturer {
         }
 
         // 仅鼠标移动（画面未变）时 LastPresentTime 为 0
-        let copied = if info.LastPresentTime == 0 && !self.first {
+        let copied = if info.LastPresentTime == 0 && self.first_frame_by.is_none() {
             Ok(None)
         } else {
             res.take()
@@ -944,8 +956,6 @@ impl Capturer for DxgiCapturer {
             }
             return Ok(update);
         };
-        self.first = false;
-
         let mut frame = match copied {
             Copied::Gpu(frame) => frame,
             Copied::Staging(staging, w, h) => {
@@ -972,6 +982,7 @@ impl Capturer for DxgiCapturer {
         }
         pool.keep(&frame);
         self.last = Some(frame.clone());
+        self.first_frame_by = None;
         if draw {
             update.drawn = Some(self.draw_pointer(&frame, frame.captured, pool));
             self.drawn_fresh = true;
@@ -1560,6 +1571,15 @@ fn outline_inverted(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dxgi_reopens_after_first_frame_timeout_and_allows_established_idle() {
+        let opened = Instant::now();
+        let deadline = opened + FIRST_FRAME_TIMEOUT;
+        assert!(check_first_frame_timeout(Some(deadline), opened).is_ok());
+        assert!(check_first_frame_timeout(Some(deadline), deadline).is_err());
+        assert!(check_first_frame_timeout(None, deadline + FIRST_FRAME_TIMEOUT).is_ok());
+    }
 
     #[test]
     fn game_recenter_is_detected_even_when_each_capture_sees_the_same_position() {

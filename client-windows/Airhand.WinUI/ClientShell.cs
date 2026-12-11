@@ -533,8 +533,8 @@ internal sealed partial class ClientShell
         try
         {
             session.Window.SetRequestedQuality(session.Quality);
-            session.Window.ResetRemoteMetadata();
-            session.Window.BeginStream(route);
+            await session.Window.PrepareConnectionVideoAsync(route);
+            if (session.Closed || session.Route != route || session.ClosedRoute == route) return;
             await core.RequestAsync(new { op = "connect", window = route, code = session.Code, fresh = session.Fresh, autoRetry, options = new
             {
                 pairing = string.IsNullOrWhiteSpace(session.Pairing) ? null : session.Pairing,

@@ -134,7 +134,8 @@ Check(hoverSummary.Contains("设备：办公室电脑（DESKTOP-WORK）") &&
       hoverSummary.Contains("丢包影响：0%"),
       "metrics hover summary omitted one of the six required session fields");
 media.Reset(); Check(media.Direct is null && media.Link == "协商中" && media.LossImpactPercent is null && media.LossSummary == "—", "reconnect retained a stale direct/relay or packet-loss state");
-Check(SessionChromeLayout.TitleHeight == 32, "session titlebar must match standard 32 DIP Windows caption height");
+Check(SessionChromeLayout.TitleHeight == 40 && SessionChromeLayout.TabViewHeight == 35 &&
+    SessionChromeLayout.CaptionButtonWidth == 46, "the 40 DIP session titlebar fits the 35 DIP tab strip and 46 DIP window buttons");
 const double chromePad = 10 + 8 + 138, chromeGap = 6;
 var singleWide = SessionChromeLayout.Measure(900, chromePad, chromeGap, 1);
 var singleMid = SessionChromeLayout.Measure(560, chromePad, chromeGap, 1);
@@ -255,6 +256,8 @@ var diskLog = new DisplaySwitchLog(logTestDirectory);
 var progressTrace = new VideoProgressTrace(12, 1_000);
 Check(progressTrace.IsDue(1_000) && !progressTrace.IsDue(10_999) && progressTrace.IsDue(11_000) &&
     progressTrace.IsDue(45_000) && !progressTrace.IsDue(45_001), "video progress is sampled every ten seconds without backfilling a delayed UI tick");
+Check(progressTrace.IsDue(46_000, true) && !progressTrace.IsDue(46_250, true) && progressTrace.IsDue(46_500),
+    "waiting overlay transitions are sampled immediately even before the next periodic observation");
 progressTrace.Note(11, 0, 45, true, false);
 progressTrace.Note(12, 9, 46, true, false);
 Check(progressTrace.Stream0.Received == 0 && progressTrace.Stream1.LastReceivedSequence is null, "stale routes and unsupported streams cannot pollute session video evidence");
@@ -265,9 +268,12 @@ Check(progressTrace.Stream0 == new VideoPacketProgress(2, 1, 1, 0, uint.MaxValue
     progressTrace.Stream1 == new VideoPacketProgress(1, 0, 0, 7, null), "video evidence distinguishes received, queued and fenced packets across routes, sequence wrap and warm streams");
 await diskLog.Ready.WaitAsync(TimeSpan.FromSeconds(5));
 Check(diskLog.Failure is null && File.Exists(diskLog.FilePath), "asynchronous switch log did not create its file");
-var sampleSurface = new VideoSurfaceProgress(17, 3, true, 2, 2, true, true, true, 1, 640, 360, 3, 3, 40, 43, 0, 0);
+var sampleSurface = new VideoSurfaceProgress(17, 3, true, 2, 2, true, true, true, 1, 640, 360, 3, 3, 40, 43, 0, 0,
+    GeometrySubmitted: 12, GeometryApplied: 11, GeometryProcessed: 8, WorkerWakeups: 72);
 diskLog.RecordVideoProgress(new(1, DateTimeOffset.UtcNow, Environment.ProcessId, 12, "video-progress", 10_000,
-    0, 0, false, false, true, 1, sampleSurface, null, progressTrace.Stream0, progressTrace.Stream1, null));
+    0, 0, false, false, true, 1, sampleSurface, null, progressTrace.Stream0, progressTrace.Stream1, null,
+    VideoReady: false, MappingReady: true, WaitingOverlayVisible: true, NativeViewportVisible: false,
+    NativeOutputState: null, NativeOutputDetaching: true));
 Parallel.For(0, 24, _ =>
 {
     var sample = new DisplaySwitchMeasurement(0, record: diskLog.Record);
@@ -288,8 +294,12 @@ using (var progressRecord = JsonDocument.Parse(logLines[1]))
         row.GetProperty("displayed").GetProperty("swapChainAttached").GetBoolean() &&
         row.GetProperty("displayed").GetProperty("freshFramePresents").GetUInt64() == 40 &&
         row.GetProperty("displayed").GetProperty("presentsIncludingRedraw").GetUInt64() == 43 &&
+        row.GetProperty("displayed").GetProperty("geometrySubmitted").GetUInt64() == 12 &&
+        row.GetProperty("displayed").GetProperty("geometryApplied").GetUInt64() == 11 &&
+        row.GetProperty("displayed").GetProperty("workerWakeups").GetUInt64() == 72 &&
+        row.GetProperty("waitingOverlayVisible").GetBoolean() && row.GetProperty("nativeOutputDetaching").GetBoolean() &&
         row.GetProperty("stream0").GetProperty("lastReceivedSequence").GetUInt32() == 0,
-        "structured video progress preserves native binding, fresh-versus-redraw and ingress sequence evidence");
+        "structured video progress preserves ingress, geometry, output handoff and overlay state");
 }
 var diskRecords = logLines[2..^1].Select(line => JsonSerializer.Deserialize<DisplaySwitchSample>(line, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!).ToArray();
 Check(diskRecords.GroupBy(r => r.SwitchId).Count() == 24 && diskRecords.GroupBy(r => r.SwitchId).All(g => g.Count() == 5 && g.Last().Phase == "first-present-observed"), "JSONL records interleaved or switched operation identity");
@@ -316,6 +326,13 @@ Check(ReferenceEquals(handoff.Commit(replacementSurface), visibleSurface) && Ref
 Check(handoff.Commit(replacementSurface) is null, "duplicate first-frame callbacks retired the displayed resource twice");
 bool sameRejected = false; try { handoff.Prepare(replacementSurface); } catch (InvalidOperationException) { sameRejected = true; }
 Check(sameRejected && ReferenceEquals(handoff.Target, replacementSurface), "handoff silently reused the old container instead of preparing an independent one");
+var resizing = new PresenterStats { Frames = 8, PresentedEpoch = 2, GeometryApplied = 4, GeometrySubmitted = 5 };
+Check(resizing.HasReadyFrame(2, 0, alreadyDisplayed: true), "resizing a displayed stream discarded its existing frame");
+Check(!resizing.HasReadyFrame(2, 0, alreadyDisplayed: false), "a candidate became ready before its initial layout was applied");
+Check(!resizing.HasReadyFrame(3, 0, alreadyDisplayed: true) && !resizing.HasReadyFrame(2, 8, alreadyDisplayed: true),
+    "a stale frame survived a new stream or device recovery");
+resizing.RecoveryState = 1;
+Check(!resizing.HasReadyFrame(2, 0, alreadyDisplayed: true), "a recovering presenter reported a usable frame");
 var displayFence = new DisplayRequestFence();
 var firstCommand = displayFence.Begin(1); var nextCommandWait = displayFence.WaitAsync(CancellationToken.None);
 Check(!nextCommandWait.IsCompleted, "a second display command could overtake its predecessor's confirmation");
@@ -341,15 +358,16 @@ var warm = new DisplayWarmPlan();
 RemoteDisplay[] warmDisplays = [new(0, "A", 1920, 1080, true), new(1, "B", 1920, 1080, false)];
 Check(!warm.Configure(warmDisplays, 0, 1) && !warm.Enabled, "single-stream peer was forced into prewarming");
 Check(warm.Configure(warmDisplays, 0, 2) && warm.ActiveStream == 0 && warm.ActiveDisplay == 0 && !warm.Confirmed, "initial warm view did not preserve the remote primary stream");
-Check(warm.View.SequenceEqual(new[] { new DisplayStreamRequest(0, 0), new DisplayStreamRequest(1, 540) }), "background preview does not have its explicit 540px bound");
+Check(warm.View.SequenceEqual(new[] { new DisplayStreamRequest(0, 0), new DisplayStreamRequest(1, 540, 2) }), "background preview must request both the 540px and 2 fps limits");
 using (var wireView = JsonDocument.Parse(JsonSerializer.Serialize(warm.View)))
 {
-    Check(wireView.RootElement[1].GetProperty("display").GetInt32() == 1 && wireView.RootElement[1].GetProperty("maxShort").GetInt32() == 540 && !wireView.RootElement[1].TryGetProperty("Display", out _), "typed view requests use CLR casing instead of the existing protocol casing");
+    Check(wireView.RootElement[1].GetProperty("display").GetInt32() == 1 && wireView.RootElement[1].GetProperty("maxShort").GetInt32() == 540 && wireView.RootElement[1].GetProperty("maxFps").GetInt32() == 2 && !wireView.RootElement[0].TryGetProperty("maxFps", out _), "typed view requests must encode only the background fps limit using protocol casing");
 }
 Check(!warm.Confirm(new[] { 1, 0 }), "reordered peer stream identities were silently accepted");
 Check(warm.Request(1) && warm.ActiveStream == 0 && warm.Pending == 1 && !warm.Activate(1), "a not-yet-confirmed warm frame changed input routing");
+Check(warm.View.SequenceEqual(new[] { new DisplayStreamRequest(0, 540, 2), new DisplayStreamRequest(1, 0) }), "pending selection must request foreground quality before local activation");
 Check(warm.Confirm(new[] { 0, 1 }) && warm.Activate(1) && warm.ActiveStream == 1, "ready screen B did not select stream 1 for input");
-Check(warm.View.SequenceEqual(new[] { new DisplayStreamRequest(0, 540), new DisplayStreamRequest(1, 0) }), "tab selection reordered streams or did not request foreground quality");
+Check(warm.View.SequenceEqual(new[] { new DisplayStreamRequest(0, 540, 2), new DisplayStreamRequest(1, 0) }), "tab selection reordered streams or did not request foreground quality");
 Check(!warm.Request(1) && !warm.Request(99) && warm.ActiveStream == 1, "duplicate/unknown warm tabs changed the active stream");
 Check(warm.Request(0) && warm.Pending == 0 && warm.ActiveStream == 1 && warm.Activate(0) && warm.ActiveStream == 0, "pending warm switch changed input before promotion or did not return correctly");
 Check(warm.Request(1) && warm.Request(0) && warm.Activate(0), "returning to the visible screen did not cancel a not-ready selection");

@@ -62,7 +62,9 @@ internal sealed class WindowSizeMemory
             var monitor = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
             if (GetMonitorInfo(MonitorFromWindow(WinRT.Interop.WindowNative.GetWindowHandle(window), 2), ref monitor) && monitor.Work.Right > monitor.Work.Left && monitor.Work.Bottom > monitor.Work.Top)
             {
-                var work = monitor.Work; var pixels = size.Fit(Ui.WindowScale(window), work.Right - work.Left, work.Bottom - work.Top);
+                var minimum = WindowSizeSnapshot.SessionMinimum;
+                var bounded = new WindowSizeSnapshot(Math.Max(size.WidthDip, minimum.WidthDip), Math.Max(size.HeightDip, minimum.HeightDip));
+                var work = monitor.Work; var pixels = bounded.Fit(Ui.WindowScale(window), work.Right - work.Left, work.Bottom - work.Top);
                 var position = appWindow.Position;
                 appWindow.MoveAndResize(new Windows.Graphics.RectInt32(
                     Math.Clamp(position.X, work.Left, work.Right - pixels.Width), Math.Clamp(position.Y, work.Top, work.Bottom - pixels.Height), pixels.Width, pixels.Height));

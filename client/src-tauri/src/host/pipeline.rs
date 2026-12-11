@@ -13,8 +13,8 @@
 //! 编码器只需要补残差，几帧之内就接近原画（实测 VideoToolbox H.264、4 Mbps、2880×1800 缩到 1080p 的文字：
 //! 42 dB → 58 dB，补的几帧一共约 40 KB）。编码器偶尔丢掉的帧（返回空）也靠这一步补发。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use airhand_link::flow::Flow;
@@ -46,11 +46,12 @@ pub struct Pipeline {
 struct Ctrl {
     #[cfg(windows)]
     output: super::pipeline_output::OutputFence,
-    settings: Mutex<QualitySettings>,
+    settings: Mutex<(QualitySettings, Option<u8>)>,
     settings_ver: AtomicU64,
+    capture_slot: Mutex<Weak<capture::FrameSlot>>,
     force_key: AtomicBool,
-    /// 最近发出去的关键帧的序号（0：还没有）：控制端要的关键帧已经在路上了就不再编（见 [`Pipeline::request_keyframe`]）
-    last_key: AtomicU32,
+    /// 最近提交发送的关键帧和时间，用于合并短时间内重复的请求。
+    last_key: Mutex<Option<(u32, Instant)>>,
     stop: AtomicBool,
     flow: Arc<Flow>,
     /// 会话的光标（整个会话一份，几路画面谁报的算数见 [`SharedCursor`]）
@@ -65,6 +66,8 @@ pub struct Config {
     pub display: u8,
     /// 这一路的画质（短边上限已经和这一路按显示的大小要的取了较严的）
     pub settings: QualitySettings,
+    /// Limit capture and encoding cadence for a background stream.
+    pub max_fps: Option<u8>,
     /// 这一路画面的发送队列
     pub video: mpsc::Sender<Bytes>,
     /// 控制消息（编码器、采集失败和光标状态走控制通道，光标图像走大块通道：形状图像有几十 KB，不能挡控制消息）
@@ -80,6 +83,7 @@ impl Pipeline {
             stream,
             display,
             settings,
+            max_fps,
             video,
             out,
             flow,
@@ -88,10 +92,11 @@ impl Pipeline {
         let ctrl = Arc::new(Ctrl {
             #[cfg(windows)]
             output: Default::default(),
-            settings: Mutex::new(settings),
+            settings: Mutex::new((settings, max_fps)),
             settings_ver: AtomicU64::new(0),
+            capture_slot: Mutex::new(Weak::new()),
             force_key: AtomicBool::new(true),
-            last_key: AtomicU32::new(0),
+            last_key: Mutex::new(None),
             stop: AtomicBool::new(false),
             flow,
             cursor,
@@ -99,7 +104,9 @@ impl Pipeline {
         let c = ctrl.clone();
         let thread = std::thread::Builder::new()
             .name(format!("airhand-encoder-{stream}"))
-            .spawn(move || run(c, stream, display, video, out))
+            .spawn(move || {
+                run(c, stream, display, video, out, capture::subscribe, Encoder::new)
+            })
             .expect("spawn encoder");
         Self {
             ctrl,
@@ -107,28 +114,34 @@ impl Pipeline {
         }
     }
 
-    pub fn update_settings(&self, s: QualitySettings) {
-        *self.ctrl.settings.lock().unwrap() = s;
-        self.ctrl.settings_ver.fetch_add(1, Ordering::Release);
+    pub fn update_settings(&self, settings: QualitySettings, max_fps: Option<u8>) {
+        {
+            let mut current = self.ctrl.settings.lock().unwrap();
+            *current = (settings, max_fps);
+            self.ctrl.settings_ver.fetch_add(1, Ordering::Release);
+        }
+        self.ctrl.wake_encoder();
     }
 
-    /// 要一个关键帧。`after`：控制端收到的最后一帧：在那之后已经发过关键帧（还在路上）就不再编。
+    /// 要一个关键帧。`after`：控制端收到的最后一帧。在那之后发过的关键帧只在短时间内视为还在路上。
     /// 解码出错、换路缺了帧、界面切回来各自会要，一个往返里的几次请求只编一个；`None`：一定要编
     pub fn request_keyframe(&self, after: Option<u32>) {
-        let sent = self.ctrl.last_key.load(Ordering::Acquire);
         if let Some(after) = after
-            && sent != 0
+            && let Some((sent, sent_at)) = *self.ctrl.last_key.lock().unwrap()
             && sent.wrapping_sub(after) as i32 > 0
+            && sent_at.elapsed() < airhand_link::refs::recover_wait(0.0)
         {
             return;
         }
         self.ctrl.force_key.store(true, Ordering::Release);
+        self.ctrl.wake_encoder();
     }
 
     /// Join off the async worker before replacing a pipeline: old encoded frames
     /// must not interleave with the new encoder's keyframe.
     pub async fn stop(mut self) {
         self.ctrl.stop.store(true, Ordering::Release);
+        self.ctrl.wake_encoder();
         self.ctrl.flow.wake();
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
@@ -141,6 +154,7 @@ impl Pipeline {
     #[cfg(windows)]
     pub fn retire(mut self) -> (tokio::sync::oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
         self.ctrl.stop.store(true, Ordering::Release);
+        self.ctrl.wake_encoder();
         self.ctrl.flow.wake();
         let ctrl = self.ctrl.clone();
         let thread = self.thread.take();
@@ -157,7 +171,20 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.ctrl.stop.store(true, Ordering::Release);
+        self.ctrl.wake_encoder();
         self.ctrl.flow.wake();
+    }
+}
+
+impl Ctrl {
+    fn wake_encoder(&self) {
+        if let Some(slot) = self.capture_slot.lock().unwrap().upgrade() {
+            slot.wake();
+        }
+    }
+
+    fn settings_changed(&self, version: u64) -> bool {
+        self.settings_ver.load(Ordering::Acquire) != version
     }
 }
 
@@ -207,13 +234,23 @@ fn drop_encoder(enc: &mut Option<Encoder>) {
     }
 }
 
-fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out: Outbox) {
+fn run(
+    ctrl: Arc<Ctrl>,
+    stream: u8,
+    screen: u8,
+    video: mpsc::Sender<Bytes>,
+    out: Outbox,
+    subscribe: impl Fn(u8, u8, u16, bool) -> capture::Subscription,
+    create_encoder: impl Fn(&Frame, &QualitySettings, u32, bool, bool) -> anyhow::Result<Encoder>,
+) {
     capture::raise_priority();
-    let mut settings = *ctrl.settings.lock().unwrap();
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
+    let (mut settings, mut max_fps) = *ctrl.settings.lock().unwrap();
+    let mut pacing_fps = max_fps.map_or(settings.fps, |cap| settings.fps.min(cap));
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
-    let mut sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
+    let mut sub = subscribe(screen, pacing_fps, settings.max_short, draw);
+    *ctrl.capture_slot.lock().unwrap() = sub.weak_slot();
     let mut enc: Option<Encoder> = None;
     // 硬件编码器连续失败时改用软件编码；GPU 零拷贝连续失败时硬件编码器改用内存里的画面
     let mut hw_failures = 0u32;
@@ -222,8 +259,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     // 光标有变化还没发出去（大块通道的队列满了）：下一轮再发最新的
     let mut cursor_pending = false;
     let mut last_frame: Option<Arc<Frame>> = None;
-    let mut pacer = Pacer::new(settings.fps);
-    // 本路编码器在实际采样窗口内输出的纯视频字节。
+    let mut pacer = Pacer::new(pacing_fps);
+    // 本路编码器在实际采样窗口内输出的帧数和纯视频字节。
+    let mut encoded_frames = 0u64;
     let mut encoded_bytes = 0u64;
     let mut rate_logged = Instant::now();
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
@@ -236,7 +274,14 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     // 补画质：还要补几次、最早什么时候补
     let mut refine_left = 0u8;
     let mut refine_due = Instant::now();
-    info!(stream, screen, ?settings, "encoding pipeline started");
+    info!(
+        stream,
+        screen,
+        ?settings,
+        pacing_fps,
+        background = max_fps.is_some(),
+        "encoding pipeline started"
+    );
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
     let send = |msg: &HostMsg| {
@@ -246,12 +291,26 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     };
     let notice = |n: Notice| send(&HostMsg::Notice(Some(n)));
 
-    while !ctrl.stop.load(Ordering::Acquire) {
+    'encode: while !ctrl.stop.load(Ordering::Acquire) {
         let v = ctrl.settings_ver.load(Ordering::Acquire);
         if v != ver {
             ver = v;
             let prev_short = settings.max_short;
-            settings = *ctrl.settings.lock().unwrap();
+            let previous_cap = max_fps;
+            (settings, max_fps) = *ctrl.settings.lock().unwrap();
+            pacing_fps = max_fps.map_or(settings.fps, |cap| settings.fps.min(cap));
+            if previous_cap.is_some() && max_fps.is_none() {
+                pacer.reset();
+                ctrl.force_key.store(true, Ordering::Release);
+            }
+            if previous_cap != max_fps {
+                encoded_frames = 0;
+                encoded_bytes = 0;
+                rate_logged = Instant::now();
+            }
+            if max_fps.is_some() {
+                refine_left = 0;
+            }
             // 只有 macOS 在采集时缩放，其余平台改分辨率不用换采集
             let resized = cfg!(target_os = "macos") && settings.max_short != prev_short;
             if resized || settings.draw_cursor != draw {
@@ -264,15 +323,16 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 );
                 ctrl.force_key.store(true, Ordering::Release);
                 draw = settings.draw_cursor;
-                sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
+                sub = subscribe(screen, pacing_fps, settings.max_short, draw);
+                *ctrl.capture_slot.lock().unwrap() = sub.weak_slot();
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
                 if resized {
                     last_frame = None;
                 }
                 refine_left = 0;
             }
-            sub.set_fps(settings.fps);
-            pacer.set_fps(settings.fps);
+            sub.set_fps(pacing_fps);
+            pacer.set_fps(pacing_fps);
             {
                 #[cfg(windows)]
                 let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
@@ -288,7 +348,13 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     ctrl.force_key.store(true, Ordering::Release);
                 }
             }
-            info!(?settings, "quality settings updated");
+            info!(
+                stream,
+                screen,
+                ?settings,
+                pacing_fps,
+                "quality settings updated"
+            );
         }
 
         let wait = if refine_left > 0 {
@@ -299,7 +365,13 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             Duration::from_millis(40)
         };
         let slot = sub.slot();
-        let (fs, cs) = slot.wait_change(frame_seq, cursor_seq, wait, draw);
+        let changed = || ctrl.stop.load(Ordering::Acquire) || ctrl.settings_changed(ver);
+        let (fs, cs) = slot.wait_change(frame_seq, cursor_seq, wait, draw, || {
+            changed() || (last_frame.is_some() && ctrl.force_key.load(Ordering::Acquire))
+        });
+        if changed() {
+            continue;
+        }
 
         // 光标变化：可见性和形状引用走控制通道（只留最新值）；控制端还没有的形状（动画光标第一次转到的帧）
         // 先把图像排进大块通道，和剪贴板共用：队列满了不等，下一轮再发最新形状（见 CursorCache）。
@@ -367,16 +439,30 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         }
 
         // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻
-        let wait = pacer.wait(Instant::now());
-        super::pace::sleep(wait);
+        // Promotion resets the pacer once. Force-key retries still honor it,
+        // including when an asynchronous encoder has yet to return output.
+        if max_fps.is_some() {
+            let wait = pacer.wait_capped(Instant::now());
+            if !wait.is_zero() {
+                slot.wait_pacing(wait, changed);
+            }
+        } else {
+            super::pace::sleep(pacer.wait(Instant::now()));
+        }
+        if changed() {
+            continue;
+        }
         // 在途控制：网络跟不上时在这里等待（期间新的画面会覆盖旧画面，不会排队）
         while !ctrl
             .flow
             .wait_window(settings.fps, &ctrl.stop, Duration::from_millis(50))
         {
-            if ctrl.stop.load(Ordering::Acquire) {
-                return;
+            if changed() {
+                continue 'encode;
             }
+        }
+        if changed() {
+            continue;
         }
         // 取等待期间到达的最新一帧；没有的话重新编码上一帧（关键帧、补画质）
         let (frame, fresh) = match slot.try_newer(frame_seq, draw) {
@@ -390,7 +476,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             },
         };
         let started = Instant::now();
-        pacer.done(if fresh { frame.captured } else { started });
+        pacer.done(if fresh && max_fps.is_none() {
+            frame.captured
+        } else {
+            started
+        });
 
         let mut force = ctrl.force_key.swap(false, Ordering::AcqRel);
         if !enc
@@ -398,7 +488,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             .is_some_and(|e| e.compatible(&frame, &settings))
         {
             drop_encoder(&mut enc);
-            match Encoder::new(
+            match create_encoder(
                 &frame,
                 &settings,
                 ctrl.flow.bitrate_kbps(),
@@ -416,6 +506,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 }
                 Err(e) => {
                     warn!("can't create the encoder: {e:#}");
+                    // We already consumed this capture sequence. A static desktop
+                    // may not publish another frame before the retry.
+                    last_frame = Some(frame);
                     ctrl.force_key.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
@@ -448,7 +541,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         };
 
         // 新画面、关键帧之后从头开始补；补的帧本身只减次数
-        if fresh || force {
+        if max_fps.is_some() {
+            refine_left = 0;
+        } else if fresh || force {
             refine_left = REFINE_FRAMES;
             refine_due = started + REFINE_AFTER;
         } else {
@@ -460,6 +555,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     break;
                 }
                 let size = media::HEADER_LEN + ef.data.len();
+                encoded_frames += 1;
                 encoded_bytes += ef.data.len() as u64;
                 if size > media::MAX_VIDEO_PACKET {
                     notice(Notice::CaptureFailed {
@@ -481,7 +577,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
                 let (seq, reference) = ctrl.flow.sent_frame(size, ef.key, plan, ef.ltr);
                 if ef.key {
-                    ctrl.last_key.store(seq, Ordering::Release);
+                    *ctrl.last_key.lock().unwrap() = Some((seq, Instant::now()));
                 }
                 let info = e.info();
                 let len = ef.data.len();
@@ -528,6 +624,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         let now = Instant::now();
         if now.duration_since(rate_logged) >= Duration::from_secs(1) {
             let bytes = std::mem::take(&mut encoded_bytes);
+            let frames = std::mem::take(&mut encoded_frames);
             let secs = now.duration_since(rate_logged).as_secs_f64().max(0.001);
             let encoder = enc
                 .as_ref()
@@ -537,6 +634,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 stream,
                 screen,
                 stats_window_ms = secs * 1000.0,
+                output_fps = frames as f64 / secs,
+                pacing_fps,
+                background = max_fps.is_some(),
                 video_kbps = bytes as f64 * 8.0 / 1000.0 / secs,
                 target_kbps = settings.bitrate_kbps,
                 applied_kbps = ctrl.flow.bitrate_kbps(),
@@ -554,6 +654,75 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[tokio::test]
+    async fn a_static_first_frame_is_retried_after_initialization_failure_and_frame_loss() {
+        let frame = Arc::new(Frame::from_pixels(64, 64, vec![0; 64 * 64 * 4], Instant::now()));
+        let (video, mut received) = mpsc::channel(2);
+        let (out, _control, _bulk) = airhand_link::host::queue::channel();
+        let ctrl = Arc::new(Ctrl {
+            #[cfg(windows)]
+            output: Default::default(),
+            settings: Mutex::new((QualitySettings::default(), Some(3))),
+            settings_ver: AtomicU64::new(0),
+            capture_slot: Mutex::new(Weak::new()),
+            force_key: AtomicBool::new(true),
+            last_key: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            flow: Arc::default(),
+            cursor: Arc::default(),
+        });
+        let worker_ctrl = ctrl.clone();
+        let worker = std::thread::spawn(move || {
+            let attempts = AtomicU32::new(0);
+            run(
+                worker_ctrl,
+                0,
+                0,
+                video,
+                out,
+                |_, _, _, _| capture::Subscription::with_test_frame(frame.clone()),
+                |input, settings, bitrate, _, _| {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        anyhow::bail!("injected transient encoder startup error");
+                    }
+                    Encoder::new(input, settings, bitrate, false, false)
+                },
+            );
+            attempts.into_inner()
+        });
+        let pipeline = Pipeline {
+            ctrl: ctrl.clone(),
+            thread: None,
+        };
+        let first = tokio::time::timeout(Duration::from_secs(4), received.recv()).await;
+        // The packet was queued but was lost before arriving at the controller.
+        // Repeated requests are coalesced while it may still be in flight.
+        pipeline.request_keyframe(Some(0));
+        let coalesced = !ctrl.force_key.load(Ordering::Acquire);
+        tokio::time::sleep(airhand_link::refs::recover_wait(0.0)).await;
+        pipeline.request_keyframe(Some(0));
+        let retry = tokio::time::timeout(Duration::from_secs(1), received.recv()).await;
+        ctrl.stop.store(true, Ordering::Release);
+        ctrl.wake_encoder();
+        ctrl.flow.wake();
+        let attempts = worker.join().unwrap();
+        let packet = first
+            .expect("static first frame timed out")
+            .expect("encoder stopped");
+        let header = VideoHeader::decode_any(&packet[4..]).unwrap();
+        assert!(header.key);
+        assert_eq!((header.seq, header.width, header.height), (1, 64, 64));
+        assert_eq!(attempts, 2);
+        assert!(coalesced, "an immediate duplicate request must not re-encode");
+        let packet = retry
+            .expect("expired keyframe was not retried")
+            .expect("encoder stopped");
+        let header = VideoHeader::decode_any(&packet[4..]).unwrap();
+        assert!(header.key);
+        assert_eq!((header.seq, header.width, header.height), (2, 64, 64));
+    }
     #[test]
     fn stopping_encoder_interrupts_a_full_output_queue() {
         let (tx, _rx) = mpsc::channel(1);
