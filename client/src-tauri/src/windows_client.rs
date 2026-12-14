@@ -208,9 +208,27 @@ impl airhand_link::files::Provider for ObservedOffer {
     }
 }
 struct Binding { live: Arc<AtomicBool>, sid: Arc<AtomicU32>, code: String, terminal:bool, cancel: Arc<tokio::sync::Notify>, audio:Option<Arc<audio::AudioPlayer>>,mic:Option<Arc<audio::Microphone>> }
-struct Ui { window: u64, code: String, client: Weak<WindowsClient>, mailbox: Arc<Mailbox>, live: Arc<AtomicBool>, sid: Arc<AtomicU32>, service: Weak<ControllerService>, ended:Arc<Mutex<Option<(airhand_link::Problem,bool)>>>,audio:Option<Arc<audio::AudioPlayer>>,mic:Option<Arc<audio::Microphone>> }
+struct Ui {
+    window: u64,
+    code: String,
+    client: Weak<WindowsClient>,
+    mailbox: Arc<Mailbox>,
+    live: Arc<AtomicBool>,
+    sid: Arc<AtomicU32>,
+    service: Weak<ControllerService>,
+    ended: Arc<Mutex<Option<(airhand_link::Problem, bool)>>>,
+    audio: Option<Arc<audio::AudioPlayer>>,
+    mic: Option<Arc<audio::Microphone>>,
+    // The session task owns this lease, including when the user closes the window.
+    awake: Option<std::sync::OnceLock<crate::host::power::Awake>>,
+}
 impl SessionUi for Ui {
-    fn connected(&self, sid: u32) { self.sid.store(sid, Ordering::Release); }
+    fn connected(&self, sid: u32) {
+        self.sid.store(sid, Ordering::Release);
+        if let Some(awake) = &self.awake {
+            awake.get_or_init(crate::host::power::keep_awake);
+        }
+    }
     fn packet(&self, data: Vec<u8>) -> Result<(),UiClosed> {
         if !self.live.load(Ordering::Acquire) { return Err(UiClosed); }
         if media::AudioHeader::decode(&data).is_some(){if let Some(player)=&self.audio{player.push(data);}return Ok(());}
@@ -820,8 +838,20 @@ impl WindowsClient {
         }
         let ended=Arc::new(Mutex::new(None));
         let cancel_reason=||{ended.lock().unwrap().as_ref().map(|(reason,retry)|format!("{} {reason:?}",if *retry {""}else{"nonRetryable"})).unwrap_or_else(||"connection cancelled by window close".into())};
-        let ui=Arc::new(Ui { window,code:code.clone(),client:Arc::downgrade(self),mailbox:self.mailbox.clone(),live:live.clone(),sid,service:Arc::downgrade(&service),ended:ended.clone(),audio:player,mic:microphone });
         let terminal=options.terminal;
+        let ui = Arc::new(Ui {
+            window,
+            code: code.clone(),
+            client: Arc::downgrade(self),
+            mailbox: self.mailbox.clone(),
+            live: live.clone(),
+            sid,
+            service: Arc::downgrade(&service),
+            ended: ended.clone(),
+            audio: player,
+            mic: microphone,
+            awake: (!terminal).then(std::sync::OnceLock::new),
+        });
         let retry_options=options.clone();
         let make_frontend=||Frontend::Desktop { clipboard:Box::new(crate::clipboard::ClipSync::new()),sync:!self.isolated&&!terminal };
         let result=tokio::select! { result=service.connect(&code,options,ui.clone(),make_frontend())=>result,

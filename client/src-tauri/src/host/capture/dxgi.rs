@@ -408,6 +408,7 @@ pub struct DxgiCapturer {
     gpu: Option<Arc<D3dSource>>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     first_frame_by: Option<Instant>,
+    last_present: i64,
     shape_buf: Vec<u8>,
     /// 桌面复制上一次报告的硬件光标是否可见。系统光标的实际状态见 [`cursor_visibility`]。
     hw_cursor: bool,
@@ -795,6 +796,7 @@ impl DxgiCapturer {
                 gpu,
                 staging: None,
                 first_frame_by: Some(Instant::now() + FIRST_FRAME_TIMEOUT),
+                last_present: 0,
                 shape_buf: Vec::new(),
                 hw_cursor: true,
                 desktop: o.desc.DesktopCoordinates,
@@ -855,6 +857,59 @@ enum Copied {
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const WAKE_REFRESH_WAIT: Duration = Duration::from_millis(650);
+const RECENT_WAKE: Duration = Duration::from_secs(5);
+
+/// 唤醒时 DXGI 可能只返回一张旧桌面，随后一直超时或只返回鼠标更新。
+/// 探测属于一次共享采集，重开 DuplicateOutput 时保留重试次数。
+#[derive(Default)]
+pub(super) struct WakeCheck {
+    wake: Option<Instant>,
+    deadline: Option<Instant>,
+    has_texture: bool,
+    retried: bool,
+}
+
+impl WakeCheck {
+    pub(super) fn should_reopen(
+        &mut self,
+        wake: Option<Instant>,
+        now: Instant,
+        update: &CaptureUpdate,
+    ) -> bool {
+        if update.first_texture {
+            self.has_texture = true;
+        }
+        if self.wake != wake {
+            self.wake = wake;
+            self.retried = false;
+            // 新会话与唤醒通知可能先后到达。已经稳定亮屏时正常静止不需要探测。
+            self.deadline = wake
+                .filter(|&at| now.saturating_duration_since(at) <= RECENT_WAKE)
+                .map(|_| now + WAKE_REFRESH_WAIT);
+        }
+        let Some(due) = self.deadline else {
+            return false;
+        };
+        if update.first_texture {
+            // 第一张纹理可能在显示器启动后较晚才到，给这次采集完整的刷新时间。
+            let wait = if self.retried { FIRST_FRAME_TIMEOUT } else { WAKE_REFRESH_WAIT };
+            self.deadline = Some(now + wait);
+            return false;
+        }
+        if update.frame.is_some() {
+            self.deadline = None;
+            return false;
+        }
+        if !self.has_texture || now < due {
+            return false;
+        }
+        self.has_texture = false;
+        self.deadline = (!self.retried).then_some(now + FIRST_FRAME_TIMEOUT);
+        self.retried = true;
+        true
+    }
+}
 
 fn check_first_frame_timeout(deadline: Option<Instant>, now: Instant) -> Result<()> {
     if deadline.is_some_and(|deadline| now >= deadline) {
@@ -932,8 +987,9 @@ impl Capturer for DxgiCapturer {
             pointer_changed = true;
         }
 
-        // 仅鼠标移动（画面未变）时 LastPresentTime 为 0
-        let copied = if info.LastPresentTime == 0 && self.first_frame_by.is_none() {
+        // 第一个鼠标更新也能带回一张可用纹理，之后只复制真正变化的桌面。
+        let desktop_changed = info.LastPresentTime != 0 && info.LastPresentTime != self.last_present;
+        let copied = if !desktop_changed && self.first_frame_by.is_none() {
             Ok(None)
         } else {
             res.take()
@@ -981,6 +1037,8 @@ impl Capturer for DxgiCapturer {
             Arc::get_mut(&mut frame).expect("unique frame").captured = t;
         }
         pool.keep(&frame);
+        self.last_present = info.LastPresentTime;
+        update.first_texture = self.last.is_none();
         self.last = Some(frame.clone());
         self.first_frame_by = None;
         if draw {
@@ -1579,6 +1637,78 @@ mod tests {
         assert!(check_first_frame_timeout(Some(deadline), opened).is_ok());
         assert!(check_first_frame_timeout(Some(deadline), deadline).is_err());
         assert!(check_first_frame_timeout(None, deadline + FIRST_FRAME_TIMEOUT).is_ok());
+    }
+
+    #[test]
+    fn a_single_wake_texture_and_cursor_updates_do_not_hide_a_stalled_desktop() {
+        let now = Instant::now();
+        let mut probe = WakeCheck::default();
+        let mut update = CaptureUpdate {
+            first_texture: true,
+            frame: Some(Arc::new(Frame::from_pixels(1, 1, vec![0; 4], now))),
+            ..Default::default()
+        };
+        assert!(!probe.should_reopen(Some(now), now, &update));
+        let cursor = CaptureUpdate {
+            drawn: update.frame.clone(),
+            cursor_here: Some(true),
+            ..Default::default()
+        };
+        let due = now + WAKE_REFRESH_WAIT;
+        assert!(!probe.should_reopen(Some(now), due - Duration::from_millis(1), &cursor));
+        assert!(probe.should_reopen(Some(now), due, &cursor));
+        // 一次重开只有首帧，第二次仍允许恢复。之后长期静止也不能一直重建。
+        assert!(!probe.should_reopen(Some(now), due, &update));
+        let retry = due + FIRST_FRAME_TIMEOUT;
+        assert!(probe.should_reopen(Some(now), retry, &CaptureUpdate::default()));
+        assert!(!probe.should_reopen(Some(now), retry, &update));
+        assert!(!probe.should_reopen(Some(now), retry + FIRST_FRAME_TIMEOUT, &cursor));
+        // 真正的另一次屏幕唤醒有自己的探测预算。
+        let later = retry + Duration::from_secs(10);
+        assert!(!probe.should_reopen(Some(later), later, &update));
+        assert!(probe.should_reopen(Some(later), later + WAKE_REFRESH_WAIT, &cursor));
+        update.first_texture = false;
+        assert!(!probe.should_reopen(Some(later), later + Duration::from_secs(1), &update));
+        assert!(!probe.should_reopen(Some(later), later + Duration::from_secs(5), &cursor));
+    }
+
+    #[test]
+    fn normal_idle_and_the_second_desktop_frame_cancel_wake_recovery() {
+        let now = Instant::now();
+        let idle = CaptureUpdate::default();
+        let mut first = CaptureUpdate {
+            first_texture: true,
+            frame: Some(Arc::new(Frame::from_pixels(1, 1, vec![0; 4], now))),
+            ..Default::default()
+        };
+        for wake in [None, now.checked_sub(RECENT_WAKE + Duration::from_secs(1))] {
+            let mut probe = WakeCheck::default();
+            assert!(!probe.should_reopen(wake, now, &first));
+            assert!(!probe.should_reopen(wake, now + Duration::from_secs(60), &idle));
+        }
+        let mut probe = WakeCheck::default();
+        assert!(!probe.should_reopen(Some(now), now, &first));
+        first.first_texture = false;
+        assert!(!probe.should_reopen(Some(now), now + WAKE_REFRESH_WAIT, &first));
+        assert!(!probe.should_reopen(Some(now), now + Duration::from_secs(60), &idle));
+    }
+
+    #[test]
+    fn wake_refresh_timeout_starts_when_the_first_texture_arrives() {
+        let wake = Instant::now();
+        let mut probe = WakeCheck::default();
+        let empty = CaptureUpdate::default();
+        assert!(!probe.should_reopen(Some(wake), wake, &empty));
+        let later = wake + Duration::from_millis(1200);
+        assert!(!probe.should_reopen(Some(wake), later, &empty));
+        let first = CaptureUpdate {
+            first_texture: true,
+            frame: Some(Arc::new(Frame::from_pixels(1, 1, vec![0; 4], later))),
+            ..Default::default()
+        };
+        assert!(!probe.should_reopen(Some(wake), later, &first));
+        assert!(!probe.should_reopen(Some(wake), later + Duration::from_millis(100), &empty));
+        assert!(probe.should_reopen(Some(wake), later + WAKE_REFRESH_WAIT, &empty));
     }
 
     #[test]

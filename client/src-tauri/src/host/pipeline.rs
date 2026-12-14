@@ -256,6 +256,7 @@ fn run(
     let mut hw_failures = 0u32;
     let mut gpu_failures = 0u32;
     let (mut frame_seq, mut cursor_seq, mut shape_seq) = (0u64, 0u64, 0u64);
+    let mut capture_generation = 0;
     // 光标有变化还没发出去（大块通道的队列满了）：下一轮再发最新的
     let mut cursor_pending = false;
     let mut last_frame: Option<Arc<Frame>> = None;
@@ -465,13 +466,15 @@ fn run(
             continue;
         }
         // 取等待期间到达的最新一帧；没有的话重新编码上一帧（关键帧、补画质）
-        let (frame, fresh) = match slot.try_newer(frame_seq, draw) {
-            Some((s, f)) => {
+        let (frame, fresh, restarted) = match slot.for_encoder(frame_seq, draw) {
+            Some((s, f, generation)) => {
                 frame_seq = s;
-                (f, true)
+                let restarted = generation != capture_generation;
+                capture_generation = generation;
+                (f, true, restarted)
             }
             None => match &last_frame {
-                Some(f) => (f.clone(), false),
+                Some(f) => (f.clone(), false, false),
                 None => continue,
             },
         };
@@ -483,6 +486,7 @@ fn run(
         });
 
         let mut force = ctrl.force_key.swap(false, Ordering::AcqRel);
+        force |= restarted;
         if !enc
             .as_ref()
             .is_some_and(|e| e.compatible(&frame, &settings))
@@ -656,15 +660,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    #[tokio::test]
-    async fn a_static_first_frame_is_retried_after_initialization_failure_and_frame_loss() {
-        let frame = Arc::new(Frame::from_pixels(64, 64, vec![0; 64 * 64 * 4], Instant::now()));
-        let (video, mut received) = mpsc::channel(2);
-        let (out, _control, _bulk) = airhand_link::host::queue::channel();
-        let ctrl = Arc::new(Ctrl {
+    fn test_control(max_fps: Option<u8>) -> Arc<Ctrl> {
+        Arc::new(Ctrl {
             #[cfg(windows)]
             output: Default::default(),
-            settings: Mutex::new((QualitySettings::default(), Some(3))),
+            settings: Mutex::new((QualitySettings::default(), max_fps)),
             settings_ver: AtomicU64::new(0),
             capture_slot: Mutex::new(Weak::new()),
             force_key: AtomicBool::new(true),
@@ -672,7 +672,57 @@ mod tests {
             stop: AtomicBool::new(false),
             flow: Arc::default(),
             cursor: Arc::default(),
+        })
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_wake_recovers_with_a_decodable_new_desktop_without_reconnecting() {
+        use openh264::formats::YUVSource;
+        let (video, mut received) = mpsc::channel(16);
+        let (out, _control, _bulk) = airhand_link::host::queue::channel();
+        let ctrl = test_control(None);
+        let worker_ctrl = ctrl.clone();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            run(
+                worker_ctrl, 0, 0, video, out,
+                |_, _, _, _| capture::Subscription::with_stalled_wake(),
+                |frame, settings, bitrate, _, _| Encoder::new(frame, settings, bitrate, false, false),
+            );
         });
+        let pipeline = Pipeline { ctrl: ctrl.clone(), thread: Some(worker) };
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut first_at = None;
+            while let Some(packet) = received.recv().await {
+                let header = VideoHeader::decode_any(&packet[4..]).unwrap();
+                ctrl.flow.ack(header.seq, None);
+                if !header.key {
+                    continue;
+                }
+                // 分别使用全新的解码器，第二张画面不能依赖旧桌面。
+                let mut decoder = openh264::decoder::Decoder::new().unwrap();
+                let frame = decoder.decode(media::payload(&packet[4..]).unwrap()).unwrap().unwrap();
+                if let Some(first) = first_at {
+                    return Some((first, start.elapsed(), frame.y()[0]));
+                }
+                assert!(frame.y()[0] < 32);
+                first_at = Some(start.elapsed());
+            }
+            None
+        }).await;
+        pipeline.stop().await;
+        let (first, recovered, luma) = result.expect("wake recovery timed out").unwrap();
+        assert!(luma > 210, "the replacement IDR still showed the old desktop");
+        println!("first frame {first:?}, recovered frame {recovered:?}");
+    }
+
+    #[tokio::test]
+    async fn a_static_first_frame_is_retried_after_initialization_failure_and_frame_loss() {
+        let frame = Arc::new(Frame::from_pixels(64, 64, vec![0; 64 * 64 * 4], Instant::now()));
+        let (video, mut received) = mpsc::channel(2);
+        let (out, _control, _bulk) = airhand_link::host::queue::channel();
+        let ctrl = test_control(Some(3));
         let worker_ctrl = ctrl.clone();
         let worker = std::thread::spawn(move || {
             let attempts = AtomicU32::new(0);

@@ -267,6 +267,9 @@ impl FramePool {
 /// 采集器一次产出的更新。
 #[derive(Default)]
 pub struct CaptureUpdate {
+    /// 首张桌面纹理可立即显示，但还不能证明唤醒后的桌面在继续刷新。
+    #[cfg(windows)]
+    first_texture: bool,
     /// 新的原始画面
     pub frame: Option<Arc<Frame>>,
     /// 新的带光标的画面（见模块说明）：只在要的时候有
@@ -301,6 +304,7 @@ pub struct FrameSlot {
 
 struct SlotState {
     seq: u64,
+    capture_generation: u64,
     frame: Option<Arc<Frame>>,
     /// 带光标的画面（见模块说明）：各自的序号
     drawn_seq: u64,
@@ -314,6 +318,7 @@ impl FrameSlot {
         Self {
             state: Mutex::new(SlotState {
                 seq: 0,
+                capture_generation: 0,
                 frame: None,
                 drawn_seq: 0,
                 drawn: None,
@@ -332,6 +337,10 @@ impl FrameSlot {
 
     fn publish(&self, u: CaptureUpdate) {
         let mut st = self.state.lock().unwrap();
+        #[cfg(windows)]
+        if u.first_texture {
+            st.capture_generation += 1;
+        }
         if let Some(f) = u.frame {
             st.seq += 1;
             st.frame = Some(f);
@@ -424,11 +433,16 @@ impl FrameSlot {
 
     /// 非阻塞地取最新帧（如果比 `after` 新）。`drawn`：带光标的那一路（见 [`FrameSlot::wait_change`]）
     pub fn try_newer(&self, after: u64, drawn: bool) -> Option<(u64, Arc<Frame>)> {
+        self.for_encoder(after, drawn).map(|(seq, frame, _)| (seq, frame))
+    }
+
+    /// 在同一把锁内取帧和采集代际，避免编码线程错过重建后被新帧覆盖的首帧。
+    pub(super) fn for_encoder(&self, after: u64, drawn: bool) -> Option<(u64, Arc<Frame>, u64)> {
         let st = self.state.lock().unwrap();
         let seq = st.seq_of(drawn);
         if seq > after {
             let f = if drawn { &st.drawn } else { &st.frame };
-            f.clone().map(|f| (seq, f))
+            f.clone().map(|f| (seq, f, st.capture_generation))
         } else {
             None
         }
@@ -507,6 +521,16 @@ pub struct Subscription {
 impl Subscription {
     #[cfg(test)]
     pub(super) fn with_test_frame(frame: Arc<Frame>) -> Self {
+        let sub = Self::test_subscription();
+        sub.shared.slot.publish(CaptureUpdate {
+            frame: Some(frame),
+            ..Default::default()
+        });
+        sub
+    }
+
+    #[cfg(test)]
+    fn test_subscription() -> Self {
         let shared = Arc::new(CaptureShared {
             key: (u8::MAX, u16::MAX, true),
             slot: Arc::new(FrameSlot::new()),
@@ -514,11 +538,40 @@ impl Subscription {
             subs: Mutex::default(),
             pacing_changed: Condvar::new(),
         });
-        shared.slot.publish(CaptureUpdate {
-            frame: Some(frame),
-            ..Default::default()
-        });
         Self { shared, id: 0 }
+    }
+
+    /// 第一张纹理后只剩光标更新。重开后给出另一种颜色，便于验证编码的确是新桌面。
+    #[cfg(all(test, windows))]
+    pub(super) fn with_stalled_wake() -> Self {
+        struct SingleTexture(Option<u8>);
+        impl Capturer for SingleTexture {
+            fn next(&mut self, timeout: Duration, _: &mut FramePool, _: bool) -> Result<CaptureUpdate> {
+                if let Some(color) = self.0.take() {
+                    return Ok(CaptureUpdate {
+                        first_texture: true,
+                        frame: Some(Arc::new(Frame::from_pixels(
+                            64, 64, vec![color; 64 * 64 * 4], Instant::now(),
+                        ))),
+                        ..Default::default()
+                    });
+                }
+                std::thread::sleep(timeout);
+                Ok(CaptureUpdate { cursor_here: Some(true), ..Default::default() })
+            }
+        }
+        let sub = Self::test_subscription();
+        let shared = sub.shared.clone();
+        std::thread::spawn(move || {
+            let wake = Instant::now();
+            let mut color = 0;
+            capture_loop(shared, |_, _, _, _| {
+                let source = SingleTexture(Some(color));
+                color = 255;
+                Ok(Box::new(source))
+            }, || Some(wake));
+        });
+        sub
     }
 
     pub fn slot(&self) -> &FrameSlot {
@@ -587,7 +640,12 @@ pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription
     let thread_shared = shared.clone();
     std::thread::Builder::new()
         .name(format!("airhand-capture-{index}"))
-        .spawn(move || capture_loop(thread_shared))
+        .spawn(move || capture_loop(
+            thread_shared,
+            open,
+            #[cfg(windows)]
+            super::power::last_wake,
+        ))
         .expect("spawn capture thread");
     Subscription { shared, id }
 }
@@ -597,7 +655,11 @@ const REPORT_AFTER: u32 = 4;
 /// 打开成功但连续抓帧失败这么多次（每次间隔 50 ms，约 1 秒）同样上报采集失败
 const REPORT_NEXT_AFTER: u32 = 20;
 
-fn capture_loop(shared: Arc<CaptureShared>) {
+fn capture_loop(
+    shared: Arc<CaptureShared>,
+    mut open: impl FnMut(u8, u8, u16, bool) -> Result<Box<dyn Capturer>>,
+    #[cfg(windows)] last_wake: impl Fn() -> Option<Instant>,
+) {
     let (index, max_short, system_cursor) = shared.key;
     info!(screen = index, max_short, system_cursor, "capture started");
     raise_priority();
@@ -615,6 +677,8 @@ fn capture_loop(shared: Arc<CaptureShared>) {
     let mut next_failures = 0u32;
     let mut fps = shared.max_fps();
     let mut pacer = Pacer::new(fps);
+    #[cfg(windows)]
+    let mut wake_check = dxgi::WakeCheck::default();
     while !shared.stop.load(Ordering::Acquire) {
         let c = match cap.as_mut() {
             Some(c) => c,
@@ -674,6 +738,14 @@ fn capture_loop(shared: Arc<CaptureShared>) {
         }
         match c.next(Duration::from_millis(100), &mut pool, draw) {
             Ok(u) => {
+                #[cfg(windows)]
+                if wake_check.should_reopen(last_wake(), Instant::now(), &u) {
+                    info!(screen = index, "desktop did not refresh after wake, reopening capture");
+                    cap = None;
+                    pool = FramePool::default();
+                    pacer.reset();
+                    continue;
+                }
                 if next_failures > 0 {
                     next_failures = 0;
                     shared.slot.set_error(None);

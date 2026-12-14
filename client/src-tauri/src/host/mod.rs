@@ -19,7 +19,7 @@ mod pace;
 mod pipeline;
 #[cfg(windows)]
 mod pipeline_output;
-mod power;
+pub(crate) mod power;
 mod preview;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
@@ -192,7 +192,7 @@ pub struct HostService {
     task: JoinHandle<()>,
     cmd: mpsc::UnboundedSender<HostCmd>,
     gate: Arc<DesktopGate>,
-    /// 被控端运行期间按"不自动睡眠"不让电脑空闲睡眠（macOS，见 [`power`]）
+    /// 监听 Windows 显示器电源状态，或按 macOS 的“不自动睡眠”偏好管理电源。
     _hosting: power::Hosting,
 }
 
@@ -216,12 +216,13 @@ impl HostService {
         });
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
+        let hosting = power::hosting();
         let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx));
         Self {
             task,
             cmd,
             gate,
-            _hosting: power::hosting(),
+            _hosting: hosting,
         }
     }
 

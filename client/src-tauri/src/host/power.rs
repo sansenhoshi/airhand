@@ -9,7 +9,7 @@
 //! ## Windows
 //!
 //! 支持现代待机（S0 低功耗空闲）的电脑熄屏就等于待机，进程被暂停、网络断开，会话也就断了。有会话的时候
-//! 向系统要两个电源请求（`PowerSetRequest`）：
+//! 被控端和 WinUI 主控端各自向系统要两个电源请求（`PowerSetRequest`）：
 //!
 //! * `PowerRequestDisplayRequired`：不因为没人碰键盘鼠标而关闭显示器；
 //! * `PowerRequestSystemRequired`：不因为空闲而睡眠（微软的文档：要保持屏幕亮着，两个都要）。
@@ -53,9 +53,17 @@ use std::time::Duration;
 /// 有会话期间保持亮屏、不睡眠。所有的都丢掉了才放开
 pub struct Awake(());
 
-/// 被控端在运行（`HostService` 拿着它）：打开了"不自动睡眠"时电脑不因为空闲而睡眠（macOS，见模块说明）。
-/// 所有的都丢掉了才放开
-pub struct Hosting(());
+/// 跟随被控端生命周期。Windows 在连接前就要能区分已经亮屏和从息屏唤醒。
+pub struct Hosting {
+    #[cfg(windows)]
+    _display: Option<display::Notification>,
+}
+
+#[cfg(windows)]
+mod display;
+
+#[cfg(windows)]
+pub(super) use display::last_wake;
 
 /// "不自动睡眠"开着时多久看一次用的是不是外接电源
 #[cfg(target_os = "macos")]
@@ -63,29 +71,38 @@ const POWER_CHECK: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, mpsc};
 
     use tracing::{info, warn};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Power::{
-        ES_DISPLAY_REQUIRED, PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
-        PowerRequestSystemRequired, PowerSetRequest, SetThreadExecutionState,
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, PowerClearRequest, PowerCreateRequest,
+        PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest, SetThreadExecutionState,
     };
     use windows::Win32::System::Threading::{
         POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
     };
     use windows::core::{PWSTR, w};
 
-    /// 有几个 [`super::Awake`]，电源请求的句柄（`HANDLE` 不能跨线程，存它的值）
-    static STATE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    struct Requests {
+        sessions: usize,
+        handle: usize,
+        fallback: Option<mpsc::Sender<()>>,
+    }
+
+    static STATE: Mutex<Requests> = Mutex::new(Requests {
+        sessions: 0,
+        handle: 0,
+        fallback: None,
+    });
 
     const REQUESTS: [windows::Win32::System::Power::POWER_REQUEST_TYPE; 2] =
         [PowerRequestSystemRequired, PowerRequestDisplayRequired];
 
     pub fn acquire() {
         let mut st = STATE.lock().unwrap();
-        st.0 += 1;
-        if st.0 > 1 {
+        st.sessions += 1;
+        if st.sessions > 1 {
             return;
         }
         let reason = REASON_CONTEXT {
@@ -101,25 +118,57 @@ mod imp {
         };
         match unsafe { PowerCreateRequest(&reason) } {
             Ok(h) => {
+                let mut complete = true;
                 for r in REQUESTS {
                     if let Err(e) = unsafe { PowerSetRequest(h, r) } {
+                        complete = false;
                         warn!("can't keep the computer awake ({r:?}): {e}");
                     }
                 }
-                st.1 = h.0 as usize;
-                info!("keeping the display on while controllers are connected");
+                st.handle = h.0 as usize;
+                if complete {
+                    info!("keeping the display on during desktop control");
+                    return;
+                }
             }
             Err(e) => warn!("can't create a power request: {e}"),
         }
+        st.fallback = execution_state_fallback();
+    }
+
+    // ES_CONTINUOUS 属于调用线程。仅在系统电源请求失败时为它保留一个专用线程，
+    // 避免异步会话在另一个运行时线程上释放时留下常亮请求。
+    fn execution_state_fallback() -> Option<mpsc::Sender<()>> {
+        let (stop, stopped) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("airhand-keep-awake".into())
+            .spawn(move || {
+                let flags = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+                if unsafe { SetThreadExecutionState(flags) }.0 == 0 {
+                    warn!("the fallback display and system power request failed");
+                    return;
+                }
+                let _ = stopped.recv();
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            });
+        if let Err(error) = worker {
+            warn!("can't start the fallback power request: {error}");
+            return None;
+        }
+        Some(stop)
     }
 
     pub fn release() {
         let mut st = STATE.lock().unwrap();
-        st.0 = st.0.saturating_sub(1);
-        if st.0 > 0 || st.1 == 0 {
+        st.sessions = st.sessions.saturating_sub(1);
+        if st.sessions > 0 {
             return;
         }
-        let h = HANDLE(std::mem::take(&mut st.1) as *mut _);
+        st.fallback = None;
+        if st.handle == 0 {
+            return;
+        }
+        let h = HANDLE(std::mem::take(&mut st.handle) as *mut _);
         unsafe {
             for r in REQUESTS {
                 let _ = PowerClearRequest(h, r);
@@ -130,8 +179,11 @@ mod imp {
     }
 
     pub fn wake_display() {
+        super::display::note_wake_request();
         // 不带 ES_CONTINUOUS：只是当作有人碰了一下，熄了的屏幕亮起来、显示器的空闲计时从头开始
-        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
+        if unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) }.0 == 0 {
+            warn!("the display wake request failed");
+        }
     }
 
     /// 只要 `PowerRequestSystemRequired` 的电源请求（终端会话，见 [`super::stay_up`]）：句柄的值，0 是没要到
@@ -171,6 +223,33 @@ mod imp {
                 let _ = PowerClearRequest(h, PowerRequestSystemRequired);
                 let _ = CloseHandle(h);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        #[ignore = "uses real Windows power requests; run alone"]
+        fn desktop_power_request_lasts_until_the_last_session_closes() {
+            let a = super::super::keep_awake();
+            let handle = STATE.lock().unwrap().handle;
+            assert_ne!(handle, 0);
+            let b = super::super::keep_awake();
+            assert_eq!(STATE.lock().unwrap().sessions, 2);
+            drop(a);
+            {
+                let guard = STATE.lock().unwrap();
+                assert_eq!(guard.sessions, 1);
+                assert_eq!(guard.handle, handle);
+                assert!(guard.fallback.is_none());
+            }
+            std::thread::spawn(move || drop(b)).join().unwrap();
+            let guard = STATE.lock().unwrap();
+            assert_eq!(guard.sessions, 0);
+            assert_eq!(guard.handle, 0);
+            assert!(guard.fallback.is_none());
         }
     }
 }
@@ -521,7 +600,10 @@ pub fn set_prevent_sleep(on: bool) {
 pub fn hosting() -> Hosting {
     #[cfg(target_os = "macos")]
     imp::host_started();
-    Hosting(())
+    Hosting {
+        #[cfg(windows)]
+        _display: display::Notification::register(),
+    }
 }
 
 impl Drop for Hosting {

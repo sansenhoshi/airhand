@@ -42,6 +42,8 @@ Use **停止共享** (Stop sharing) in the host card or tray to disconnect curre
 
 Each desktop session opens in its own window. The title bar contains the device name, display tabs, performance statistics and **控制中心** (Control Center). Select the device name for connection details or hover over the statistics for a summary.
 
+During desktop control, the Windows controller and host ask Windows to keep the display on and prevent idle sleep. The normal idle policy resumes after the last desktop session ends. When connecting to a PC with its display off, Airhand can show the first available image while the display wakes. If only pointer updates follow, Airhand restarts desktop capture within the same session.
+
 | Task | Where to find it |
 |---|---|
 | Fullscreen and local zoom | Use **控制中心 → 窗口** (Control Center → Window). Choose fullscreen, fit to window, actual size at 1:1, or a zoom level. Scroll when the image is larger than the window. |

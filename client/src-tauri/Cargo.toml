@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -99,6 +99,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Performance",
   # 有会话时不熄屏、不睡眠（PowerSetRequest，见 src/host/power.rs）
   "Win32_System_Power",
+  "Win32_System_SystemServices",
   # 远程控制结束后锁屏（LockWorkStation，见 src/host/ending.rs）
   "Win32_System_Shutdown",
   "Win32_System_Registry",
