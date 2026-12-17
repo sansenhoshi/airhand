@@ -195,7 +195,7 @@ internal sealed partial class VideoWindow
             surface.NextRebuildAt = VideoMilliseconds + 10_000;
             if ((!warmStreamsEnabled || stream == ActiveVideoStream) && SessionId != 0)
             {
-                ShowLocalNotice("视频解码持续异常，正在自动重新连接…");
+                ShowLocalNotice(L.Text("视频解码持续异常，正在自动重新连接…", "Video decoding keeps failing. Reconnecting…"));
                 RemoteAction?.Invoke("reconnect");
             }
             return;
@@ -206,7 +206,7 @@ internal sealed partial class VideoWindow
             videoReady = false;
             ReleaseInput();
             RefreshStreamOverlay();
-            ShowLocalNotice("视频解码已重置，正在自动恢复画面…");
+            ShowLocalNotice(L.Text("视频解码已重置，正在自动恢复画面…", "The video decoder was reset. Restoring video…"));
         }
         StartSurfaceRebuild(surface, stream, hResult);
     }

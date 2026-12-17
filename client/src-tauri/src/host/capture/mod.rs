@@ -42,6 +42,8 @@ use super::pace::Pacer;
 
 #[cfg(windows)]
 pub use dxgi::{D3dSource, GpuFrame, ignore_gpu_preference};
+#[cfg(windows)]
+pub(super) use dxgi::cursor_diagnostics;
 #[cfg(all(windows, test))]
 pub(crate) use dxgi::{Rotation, create_device};
 #[cfg(target_os = "macos")]
@@ -431,9 +433,20 @@ impl FrameSlot {
         self.state.lock().unwrap().error.clone()
     }
 
+    #[cfg(windows)]
+    pub(super) fn diagnostics(&self, drawn: bool) -> Option<(u64, u64, bool)> {
+        let state = self.state.try_lock().ok()?;
+        Some((
+            state.seq_of(drawn),
+            state.capture_generation,
+            state.error.is_some(),
+        ))
+    }
+
     /// 非阻塞地取最新帧（如果比 `after` 新）。`drawn`：带光标的那一路（见 [`FrameSlot::wait_change`]）
     pub fn try_newer(&self, after: u64, drawn: bool) -> Option<(u64, Arc<Frame>)> {
-        self.for_encoder(after, drawn).map(|(seq, frame, _)| (seq, frame))
+        self.for_encoder(after, drawn)
+            .map(|(seq, frame, _)| (seq, frame))
     }
 
     /// 在同一把锁内取帧和采集代际，避免编码线程错过重建后被新帧覆盖的首帧。
@@ -546,18 +559,29 @@ impl Subscription {
     pub(super) fn with_stalled_wake() -> Self {
         struct SingleTexture(Option<u8>);
         impl Capturer for SingleTexture {
-            fn next(&mut self, timeout: Duration, _: &mut FramePool, _: bool) -> Result<CaptureUpdate> {
+            fn next(
+                &mut self,
+                timeout: Duration,
+                _: &mut FramePool,
+                _: bool,
+            ) -> Result<CaptureUpdate> {
                 if let Some(color) = self.0.take() {
                     return Ok(CaptureUpdate {
                         first_texture: true,
                         frame: Some(Arc::new(Frame::from_pixels(
-                            64, 64, vec![color; 64 * 64 * 4], Instant::now(),
+                            64,
+                            64,
+                            vec![color; 64 * 64 * 4],
+                            Instant::now(),
                         ))),
                         ..Default::default()
                     });
                 }
                 std::thread::sleep(timeout);
-                Ok(CaptureUpdate { cursor_here: Some(true), ..Default::default() })
+                Ok(CaptureUpdate {
+                    cursor_here: Some(true),
+                    ..Default::default()
+                })
             }
         }
         let sub = Self::test_subscription();
@@ -565,11 +589,15 @@ impl Subscription {
         std::thread::spawn(move || {
             let wake = Instant::now();
             let mut color = 0;
-            capture_loop(shared, |_, _, _, _| {
-                let source = SingleTexture(Some(color));
-                color = 255;
-                Ok(Box::new(source))
-            }, || Some(wake));
+            capture_loop(
+                shared,
+                |_, _, _, _| {
+                    let source = SingleTexture(Some(color));
+                    color = 255;
+                    Ok(Box::new(source))
+                },
+                || Some(wake),
+            );
         });
         sub
     }
@@ -640,12 +668,14 @@ pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription
     let thread_shared = shared.clone();
     std::thread::Builder::new()
         .name(format!("airhand-capture-{index}"))
-        .spawn(move || capture_loop(
-            thread_shared,
-            open,
-            #[cfg(windows)]
-            super::power::last_wake,
-        ))
+        .spawn(move || {
+            capture_loop(
+                thread_shared,
+                open,
+                #[cfg(windows)]
+                super::power::last_wake,
+            )
+        })
         .expect("spawn capture thread");
     Subscription { shared, id }
 }
@@ -740,7 +770,10 @@ fn capture_loop(
             Ok(u) => {
                 #[cfg(windows)]
                 if wake_check.should_reopen(last_wake(), Instant::now(), &u) {
-                    info!(screen = index, "desktop did not refresh after wake, reopening capture");
+                    info!(
+                        screen = index,
+                        "desktop did not refresh after wake, reopening capture"
+                    );
                     cap = None;
                     pool = FramePool::default();
                     pacer.reset();
@@ -767,7 +800,10 @@ fn capture_loop(
                 // 常见于：分辨率变化、UAC/锁屏导致的桌面切换、显卡驱动重置
                 next_failures += 1;
                 if next_failures == 1 || next_failures.is_multiple_of(20) {
-                    info!(screen = index, next_failures, "capture interrupted, reopening: {e:#}");
+                    info!(
+                        screen = index,
+                        next_failures, "capture interrupted, reopening: {e:#}"
+                    );
                 }
                 let permission = super::missing_permission(&e);
                 if permission || next_failures >= REPORT_NEXT_AFTER {

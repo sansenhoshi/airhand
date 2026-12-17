@@ -11,7 +11,7 @@ internal sealed partial class VideoWindow
     private readonly TextBlock streamMessage = new() { TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
     private Button? retryDisplay, returnDisplay;
     private int? lastVisibleDisplay, failedDisplay;
-    private string? displayFailureReason;
+    private Func<string>? displayFailureReason;
     private long connectedAt, lastOperableSwitch;
     private long? disconnectedAt, firstVisibleMs, recoveryMs;
 
@@ -40,8 +40,8 @@ internal sealed partial class VideoWindow
         AutomationProperties.SetLiveSetting(streamMessage, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         var stack = new StackPanel { Spacing = 12 };
         stack.Children.Add(streamMessage);
-        retryDisplay = Ui.Button("重试切换");
-        returnDisplay = Ui.Button("返回原屏幕");
+        retryDisplay = Ui.Button(L.Text("重试切换", "Retry switch"));
+        returnDisplay = Ui.Button(L.Text("返回原屏幕", "Return to previous screen"));
         retryDisplay.Click += (_, _) => { if (failedDisplay is int target) SelectDisplay(target); };
         returnDisplay.Click += (_, _) => { if (lastVisibleDisplay is int shown) SelectDisplay(shown); };
         var actions = Ui.Row(retryDisplay, returnDisplay); actions.HorizontalAlignment = HorizontalAlignment.Center;
@@ -50,9 +50,9 @@ internal sealed partial class VideoWindow
     private string ScreenName(int index)
     {
         int position = displays.Position(index);
-        return position > 0 ? $"屏幕 {position}" : "原屏幕";
+        return position > 0 ? L.Format("屏幕 {0}", "Screen {0}", position) : L.Text("原屏幕", "Previous screen");
     }
-    private void FailDisplaySwitch(int index, string reason)
+    private void FailDisplaySwitch(int index, Func<string> reason)
     {
         failedDisplay = index; displayFailureReason = reason;
         displays.Cancel(); displayFrameFence = true; SyncCorePresenters(); allowInput = false; videoReady = false;
@@ -62,14 +62,14 @@ internal sealed partial class VideoWindow
     {
         if (failedDisplay is int failed)
         {
-            string shown = lastVisibleDisplay is int previous ? $"仍显示{ScreenName(previous)}" : "没有已确认的画面";
-            return $"未切换到{ScreenName(failed)}：{displayFailureReason}。当前{shown}，键鼠已暂停。";
+            string shown = lastVisibleDisplay is int previous ? L.Format("仍显示{0}", "still showing {0}", ScreenName(previous)) : L.Text("没有已确认的画面", "waiting for confirmed video");
+            return L.Format("未切换到{0}：{1}。当前{2}，键鼠已暂停。", "Could not switch to {0}: {1}. The session is {2}. Keyboard and mouse input is paused.", ScreenName(failed), displayFailureReason?.Invoke(), shown);
         }
-        if (displays.Pending is int pending) return $"正在切换至{ScreenName(pending)}，等待远端确认或新画面。键鼠已暂停。";
+        if (displays.Pending is int pending) return L.Format("正在切换至{0}，等待远端确认或新画面。键鼠已暂停。", "Switching to {0}. Waiting for remote confirmation or new video. Keyboard and mouse input is paused.", ScreenName(pending));
         if (!videoReady && displaySwitchMeasurement is { Complete: false, UiConfirmedMs: >= 0 } switchTiming)
-            return $"已确认{ScreenName(switchTiming.Display)}，正在等待新画面。键鼠已暂停。";
-        if (!videoReady) return "已连接，正在等待画面。";
-        if (!MappingReady || displayFrameFence || videoSurfaces.HasCandidate) return "已收到画面，正在等待显示器和输入坐标准备就绪。";
+            return L.Format("已确认{0}，正在等待新画面。键鼠已暂停。", "{0} confirmed. Waiting for new video. Keyboard and mouse input is paused.", ScreenName(switchTiming.Display));
+        if (!videoReady) return L.Text("已连接，正在等待画面。", "Connected. Waiting for video.");
+        if (!MappingReady || displayFrameFence || videoSurfaces.HasCandidate) return L.Text("已收到画面，正在等待显示器和输入坐标准备就绪。", "Video received. Waiting for display and input mapping.");
         return "";
     }
     private void RefreshStreamOverlay()
@@ -87,7 +87,7 @@ internal sealed partial class VideoWindow
         returnDisplay.Visibility = failed && lastVisibleDisplay is int previous && displays.Position(previous) > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (returnDisplay.Visibility == Visibility.Visible)
         {
-            string caption = "返回" + ScreenName(lastVisibleDisplay!.Value);
+            string caption = L.Format("返回{0}", "Back to {0}", ScreenName(lastVisibleDisplay!.Value));
             if (returnDisplay.Content as string != caption) Ui.SetButtonLabel(returnDisplay, caption, null);
         }
         if (videoReady && !videoSurfaces.HasCandidate && !displayFrameFence && !failed && connectedAt != 0 && firstVisibleMs is null)
@@ -117,14 +117,26 @@ internal sealed partial class VideoWindow
     private void RecordReadiness(string phase, long duration) =>
         DisplaySwitchLog.Current?.Record(new(1, DateTimeOffset.UtcNow, Environment.ProcessId, (long)SessionId, displays.Current ?? -1,
             phase, duration, -1, -1, -1, -1, 0, 0, 0, 0));
-    private string StreamReadinessDescription()
+    private string ConnectionDetailsStatus()
     {
-        string detail = SessionId == 0 ? sessionStatus ?? "尚未连接" : StreamWaitReason();
-        string next = failedDisplay.HasValue ? "可重试切换或返回原屏幕。" :
-            SessionId == 0 ? "请查看会话窗口中的连接操作。" : detail.Length > 0 ? "请等待；如长时间不变，请提供诊断日志。" : "画面与输入映射已就绪。若仍感觉卡顿，仅凭当前数据暂无法判断原因。";
-        string Since(long? ms) => ms is long value ? value + " ms" : "尚无样本";
-        string elapsed = SessionId != 0 && firstVisibleMs is null && connectedAt > 0 ? $"（已等待 {VideoMilliseconds - connectedAt} ms）" :
-            displaySwitchMeasurement is { OperableMs: < 0 } waiting && detail.Length > 0 ? $"（已等待 {waiting.ElapsedMs} ms）" : "";
-        return detail + elapsed + (detail.Length > 0 ? "\n" : "") + next + $"\n连通至首帧：{Since(firstVisibleMs)} · 切屏至可操作：{Since(displaySwitchMeasurement is { OperableMs: >= 0 } timing ? timing.OperableMs : null)} · 断线至恢复可操作：{Since(recoveryMs)}";
+        if (sessionStatus is not null && sessionOverlay.Visibility == Visibility.Visible) return overlayText.Text;
+        if (SessionId == 0) return L.Text("尚未连接", "Not connected");
+        string wait = StreamWaitReason();
+        if (wait.Length == 0) return "";
+        if (failedDisplay.HasValue) return wait + L.Text("可重试切换或返回原屏幕。", " Retry the switch or return to the previous screen.");
+        long? elapsed = firstVisibleMs is null && connectedAt > 0 ? VideoMilliseconds - connectedAt :
+            displaySwitchMeasurement is { OperableMs: < 0 } switching ? switching.ElapsedMs : null;
+        return elapsed is long ms ? wait + L.Format("（已等待 {0:0} 秒）", " ({0:0} s elapsed)", ms / 1000d) : wait;
+    }
+    private string StreamTimingDescription()
+    {
+        var samples = new List<string>(3);
+        if (firstVisibleMs is long firstFrame)
+            samples.Add(L.Format("连通至首帧 {0} ms", "Connection to first frame {0} ms", firstFrame));
+        if (displaySwitchMeasurement is { OperableMs: >= 0 } timing)
+            samples.Add(L.Format("切屏至可操作 {0} ms", "Display switch to input ready {0} ms", timing.OperableMs));
+        if (recoveryMs is long recovery)
+            samples.Add(L.Format("断线至恢复可操作 {0} ms", "Disconnection to input recovery {0} ms", recovery));
+        return string.Join(" · ", samples);
     }
 }

@@ -14,7 +14,7 @@
 //! 42 dB → 58 dB，补的几帧一共约 40 KB）。编码器偶尔丢掉的帧（返回空）也靠这一步补发。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use airhand_link::flow::Flow;
@@ -31,6 +31,15 @@ use super::cursor::{Reported, SharedCursor};
 use super::encoder::{Encoder, LtrControl};
 use super::pace::Pacer;
 
+#[cfg(windows)]
+#[path = "pipeline_diagnostics.rs"]
+mod diagnostics;
+
+#[cfg(windows)]
+pub(super) use diagnostics::start as start_diagnostics;
+#[cfg(windows)]
+pub(super) use diagnostics::{enabled as diagnostics_enabled, set_enabled as set_diagnostics};
+
 /// 画面停下来之后，同一帧最多再编这么多次
 const REFINE_FRAMES: u8 = 8;
 /// 画面静止这么久之后才开始补：画面还在连续变化（打字、播放）时不和新画面抢编码器
@@ -46,6 +55,12 @@ pub struct Pipeline {
 struct Ctrl {
     #[cfg(windows)]
     output: super::pipeline_output::OutputFence,
+    #[cfg(windows)]
+    diagnostics: OnceLock<diagnostics::Progress>,
+    #[cfg(windows)]
+    diagnostic_stream: u8,
+    #[cfg(windows)]
+    diagnostic_display: u8,
     settings: Mutex<(QualitySettings, Option<u8>)>,
     settings_ver: AtomicU64,
     capture_slot: Mutex<Weak<capture::FrameSlot>>,
@@ -89,9 +104,23 @@ impl Pipeline {
             flow,
             cursor,
         } = config;
+        #[cfg(windows)]
+        let diagnostics = {
+            let diagnostics = OnceLock::new();
+            if let Some(progress) = diagnostics::progress(stream, display) {
+                let _ = diagnostics.set(progress);
+            }
+            diagnostics
+        };
         let ctrl = Arc::new(Ctrl {
             #[cfg(windows)]
             output: Default::default(),
+            #[cfg(windows)]
+            diagnostics,
+            #[cfg(windows)]
+            diagnostic_stream: stream,
+            #[cfg(windows)]
+            diagnostic_display: display,
             settings: Mutex::new((settings, max_fps)),
             settings_ver: AtomicU64::new(0),
             capture_slot: Mutex::new(Weak::new()),
@@ -101,11 +130,21 @@ impl Pipeline {
             flow,
             cursor,
         });
+        #[cfg(windows)]
+        diagnostics::register(&ctrl);
         let c = ctrl.clone();
         let thread = std::thread::Builder::new()
             .name(format!("airhand-encoder-{stream}"))
             .spawn(move || {
-                run(c, stream, display, video, out, capture::subscribe, Encoder::new)
+                run(
+                    c,
+                    stream,
+                    display,
+                    video,
+                    out,
+                    capture::subscribe,
+                    Encoder::new,
+                )
             })
             .expect("spawn encoder");
         Self {
@@ -133,6 +172,12 @@ impl Pipeline {
         {
             return;
         }
+        #[cfg(windows)]
+        if diagnostics::active()
+            && let Some(progress) = self.ctrl.diagnostics.get()
+        {
+            progress.key_requested();
+        }
         self.ctrl.force_key.store(true, Ordering::Release);
         self.ctrl.wake_encoder();
     }
@@ -152,7 +197,12 @@ impl Pipeline {
     /// then join/destroy the old encoder independently of new-screen startup.
     /// The caller bounds retirements per stream and joins them on session exit.
     #[cfg(windows)]
-    pub fn retire(mut self) -> (tokio::sync::oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+    pub fn retire(
+        mut self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         self.ctrl.stop.store(true, Ordering::Release);
         self.ctrl.wake_encoder();
         self.ctrl.flow.wake();
@@ -162,7 +212,9 @@ impl Pipeline {
         let join = tokio::task::spawn_blocking(move || {
             ctrl.output.wait();
             let _ = ready.send(());
-            if let Some(thread) = thread { let _ = thread.join(); }
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
         });
         (fenced, join)
     }
@@ -243,12 +295,27 @@ fn run(
     subscribe: impl Fn(u8, u8, u16, bool) -> capture::Subscription,
     create_encoder: impl Fn(&Frame, &QualitySettings, u32, bool, bool) -> anyhow::Result<Encoder>,
 ) {
+    macro_rules! diag {
+        ($method:ident($($args:expr),*)) => {
+            #[cfg(windows)]
+            if diagnostics::active()
+                && let Some(progress) = ctrl.diagnostics.get()
+            {
+                progress.$method($($args),*);
+            }
+        };
+    }
+    #[cfg(windows)]
+    let _record_stop = diagnostics::RecordStop(&ctrl.diagnostics);
+
     capture::raise_priority();
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
     let (mut settings, mut max_fps) = *ctrl.settings.lock().unwrap();
     let mut pacing_fps = max_fps.map_or(settings.fps, |cap| settings.fps.min(cap));
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
+    diag!(set_drawn(draw));
+    diag!(set_stage(diagnostics::Stage::Subscribe));
     let mut sub = subscribe(screen, pacing_fps, settings.max_short, draw);
     *ctrl.capture_slot.lock().unwrap() = sub.weak_slot();
     let mut enc: Option<Encoder> = None;
@@ -268,8 +335,11 @@ fn run(
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
     {
         #[cfg(windows)]
-        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { return; };
-        ctrl.flow.set_target(settings.bitrate_kbps, settings.adaptive);
+        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+            return;
+        };
+        ctrl.flow
+            .set_target(settings.bitrate_kbps, settings.adaptive);
     }
     let mut reported_error: Option<String> = None;
     // 补画质：还要补几次、最早什么时候补
@@ -286,8 +356,11 @@ fn run(
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
     let send = |msg: &HostMsg| {
+        diag!(set_stage(diagnostics::Stage::SendControl));
         #[cfg(windows)]
-        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { return false; };
+        let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+            return false;
+        };
         send_msg_cancellable(&out, &ctrl.stop, msg)
     };
     let notice = |n: Notice| send(&HostMsg::Notice(Some(n)));
@@ -297,6 +370,7 @@ fn run(
         if v != ver {
             ver = v;
             let prev_short = settings.max_short;
+            let previous_bitrate = settings.bitrate_kbps;
             let previous_cap = max_fps;
             (settings, max_fps) = *ctrl.settings.lock().unwrap();
             pacing_fps = max_fps.map_or(settings.fps, |cap| settings.fps.min(cap));
@@ -304,7 +378,7 @@ fn run(
                 pacer.reset();
                 ctrl.force_key.store(true, Ordering::Release);
             }
-            if previous_cap != max_fps {
+            if previous_cap != max_fps || previous_bitrate != settings.bitrate_kbps {
                 encoded_frames = 0;
                 encoded_bytes = 0;
                 rate_logged = Instant::now();
@@ -324,6 +398,8 @@ fn run(
                 );
                 ctrl.force_key.store(true, Ordering::Release);
                 draw = settings.draw_cursor;
+                diag!(set_drawn(draw));
+                diag!(set_stage(diagnostics::Stage::Subscribe));
                 sub = subscribe(screen, pacing_fps, settings.max_short, draw);
                 *ctrl.capture_slot.lock().unwrap() = sub.weak_slot();
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
@@ -336,17 +412,21 @@ fn run(
             pacer.set_fps(pacing_fps);
             {
                 #[cfg(windows)]
-                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
-                ctrl.flow.set_target(settings.bitrate_kbps, settings.adaptive);
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+                    break;
+                };
+                ctrl.flow
+                    .set_target(settings.bitrate_kbps, settings.adaptive);
             }
             if let Some(e) = &mut enc {
-                e.set_bitrate(ctrl.flow.bitrate_kbps(), settings.bitrate_kbps);
                 // 需要重建编码器（例如换了编码格式）：用上一帧马上重建，画面静止时也立即生效，
                 // 控制端也能马上收到新的 HostMsg::Encoder（界面上显示的是实际在用的格式）
                 if let Some(f) = &last_frame
                     && !e.compatible(f, &settings)
                 {
                     ctrl.force_key.store(true, Ordering::Release);
+                } else {
+                    e.set_bitrate(ctrl.flow.bitrate_kbps(), settings.bitrate_kbps);
                 }
             }
             info!(
@@ -367,6 +447,7 @@ fn run(
         };
         let slot = sub.slot();
         let changed = || ctrl.stop.load(Ordering::Acquire) || ctrl.settings_changed(ver);
+        diag!(set_stage(diagnostics::Stage::WaitCapture));
         let (fs, cs) = slot.wait_change(frame_seq, cursor_seq, wait, draw, || {
             changed() || (last_frame.is_some() && ctrl.force_key.load(Ordering::Acquire))
         });
@@ -389,7 +470,9 @@ fn run(
             };
             let reported = {
                 #[cfg(windows)]
-                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+                    break;
+                };
                 ctrl.cursor
                     .lock()
                     .unwrap()
@@ -442,6 +525,7 @@ fn run(
         // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻
         // Promotion resets the pacer once. Force-key retries still honor it,
         // including when an asynchronous encoder has yet to return output.
+        diag!(set_stage(diagnostics::Stage::Pacing));
         if max_fps.is_some() {
             let wait = pacer.wait_capped(Instant::now());
             if !wait.is_zero() {
@@ -454,6 +538,7 @@ fn run(
             continue;
         }
         // 在途控制：网络跟不上时在这里等待（期间新的画面会覆盖旧画面，不会排队）
+        diag!(set_stage(diagnostics::Stage::WaitFlowWindow));
         while !ctrl
             .flow
             .wait_window(settings.fps, &ctrl.stop, Duration::from_millis(50))
@@ -468,6 +553,7 @@ fn run(
         // 取等待期间到达的最新一帧；没有的话重新编码上一帧（关键帧、补画质）
         let (frame, fresh, restarted) = match slot.for_encoder(frame_seq, draw) {
             Some((s, f, generation)) => {
+                diag!(consumed(s));
                 frame_seq = s;
                 let restarted = generation != capture_generation;
                 capture_generation = generation;
@@ -491,6 +577,11 @@ fn run(
             .as_ref()
             .is_some_and(|e| e.compatible(&frame, &settings))
         {
+            diag!(set_stage(diagnostics::Stage::CreateEncoder));
+            #[cfg(windows)]
+            if enc.is_some() {
+                diag!(encoder_restarted());
+            }
             drop_encoder(&mut enc);
             match create_encoder(
                 &frame,
@@ -509,6 +600,7 @@ fn run(
                     force = true;
                 }
                 Err(e) => {
+                    diag!(encode_failed());
                     warn!("can't create the encoder: {e:#}");
                     // We already consumed this capture sequence. A static desktop
                     // may not publish another frame before the retry.
@@ -520,12 +612,20 @@ fn run(
             }
         }
         let e = enc.as_mut().unwrap();
+        diag!(set_stage(diagnostics::Stage::ConfigureEncoder));
         // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的。峰值以画质设置里的码率为上限
         e.set_bitrate(ctrl.flow.bitrate_kbps(), settings.bitrate_kbps);
+        diag!(bitrate(
+            settings.bitrate_kbps,
+            ctrl.flow.bitrate_kbps(),
+            settings.adaptive
+        ));
         // 参考帧：控制端等不到帧时从它有的长期参考帧恢复（做不到就编关键帧），平时隔一阵标一个长期参考帧
         let plan = {
             #[cfg(windows)]
-            let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
+            let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+                break;
+            };
             ctrl.flow.plan(e.ltr_slots())
         };
         force |= plan.key;
@@ -553,8 +653,10 @@ fn run(
         } else {
             refine_left = refine_left.saturating_sub(1);
         }
+        diag!(encoding(force));
         match e.encode(&frame, force) {
             Ok(Some(ef)) => {
+                diag!(encoded(ef.key));
                 if ctrl.stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -567,6 +669,7 @@ fn run(
                     });
                     break;
                 }
+                diag!(set_stage(diagnostics::Stage::WaitFlowRoom));
                 while !ctrl
                     .flow
                     .wait_room(size, &ctrl.stop, Duration::from_millis(50))
@@ -578,7 +681,9 @@ fn run(
                 // Fence the entire commit/send/rollback. A retired producer
                 // must never roll back bytes belonging to the new pipeline.
                 #[cfg(windows)]
-                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else { break; };
+                let Some(_publish) = ctrl.output.enter(&ctrl.stop) else {
+                    break;
+                };
                 let (seq, reference) = ctrl.flow.sent_frame(size, ef.key, plan, ef.ltr);
                 if ef.key {
                     *ctrl.last_key.lock().unwrap() = Some((seq, Instant::now()));
@@ -601,17 +706,21 @@ fn run(
                     reference,
                 };
                 let packet = Bytes::from(media::frame(&header.encode(), &[&ef.data]));
+                diag!(set_stage(diagnostics::Stage::EnqueueVideo));
                 if !send_cancellable(&video, &ctrl.stop, packet) {
                     ctrl.flow.discard(seq);
                     break;
                 }
+                diag!(enqueued(seq, ef.key));
             }
             Ok(None) => {
+                diag!(no_output());
                 if force {
                     ctrl.force_key.store(true, Ordering::Release);
                 }
             }
             Err(err) => {
+                diag!(encode_failed());
                 warn!(
                     gpu = e.uses_gpu(),
                     "encoding failed, recreating the encoder: {err:#}"
@@ -621,6 +730,8 @@ fn run(
                 } else if e.info().hardware {
                     hw_failures += 1;
                 }
+                #[cfg(windows)]
+                diag!(encoder_restarted());
                 drop_encoder(&mut enc);
                 ctrl.force_key.store(true, Ordering::Release);
             }
@@ -655,15 +766,29 @@ fn run(
     info!(stream, screen, "encoding pipeline stopped");
 }
 
+#[cfg(all(windows, test))]
+fn test_control_for_diagnostics() -> Arc<Ctrl> {
+    let mut ctrl = tests::test_control(Some(3));
+    let inner = Arc::get_mut(&mut ctrl).unwrap();
+    let _ = inner.diagnostics.set(diagnostics::Progress::new(0, 0));
+    ctrl
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    fn test_control(max_fps: Option<u8>) -> Arc<Ctrl> {
+    pub(super) fn test_control(max_fps: Option<u8>) -> Arc<Ctrl> {
         Arc::new(Ctrl {
             #[cfg(windows)]
             output: Default::default(),
+            #[cfg(windows)]
+            diagnostics: OnceLock::new(),
+            #[cfg(windows)]
+            diagnostic_stream: 0,
+            #[cfg(windows)]
+            diagnostic_display: 0,
             settings: Mutex::new((QualitySettings::default(), max_fps)),
             settings_ver: AtomicU64::new(0),
             capture_slot: Mutex::new(Weak::new()),
@@ -677,6 +802,94 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    #[ignore = "requires a hardware Media Foundation encoder"]
+    async fn changing_bitrate_restarts_only_the_encoder_on_a_static_stream() {
+        for codec in super::super::encoder::available_codecs() {
+            let settings = QualitySettings {
+                codec,
+                bitrate_kbps: 8000,
+                adaptive: false,
+                ..Default::default()
+            };
+            let frame = Arc::new(Frame::from_pixels(
+                640,
+                360,
+                [32, 96, 192, 255].repeat(640 * 360),
+                Instant::now(),
+            ));
+            let (video, mut received) = mpsc::channel(4);
+            let (out, _control, _bulk) = airhand_link::host::queue::channel();
+            // A capped stream disables refinement, so only the original frame
+            // and the two explicit bitrate changes can generate output.
+            let ctrl = test_control(Some(30));
+            ctrl.settings.lock().unwrap().0 = settings;
+            let worker_ctrl = ctrl.clone();
+            let (created, mut rates) = mpsc::unbounded_channel();
+            let worker = std::thread::spawn(move || {
+                run(
+                    worker_ctrl,
+                    0,
+                    0,
+                    video,
+                    out,
+                    |_, _, _, _| capture::Subscription::with_test_frame(frame.clone()),
+                    |input, quality, bitrate, _, _| {
+                        let encoder = Encoder::new(input, quality, bitrate, true, false)?;
+                        assert!(encoder.info().hardware);
+                        assert_eq!(encoder.info().codec, codec);
+                        created.send((quality.bitrate_kbps, bitrate)).unwrap();
+                        Ok(encoder)
+                    },
+                );
+            });
+            let pipeline = Pipeline {
+                ctrl: ctrl.clone(),
+                thread: Some(worker),
+            };
+            let result = tokio::time::timeout(Duration::from_secs(8), async {
+                for (seq, kbps) in [(1, 8000), (2, 2000), (3, 6000)] {
+                    let started = Instant::now();
+                    if seq > 1 {
+                        pipeline.update_settings(
+                            QualitySettings {
+                                bitrate_kbps: kbps,
+                                ..settings
+                            },
+                            Some(30),
+                        );
+                    }
+                    let packet = received.recv().await.unwrap();
+                    let header = VideoHeader::decode_any(&packet[4..]).unwrap();
+                    assert_eq!((header.seq, header.stream, header.key), (seq, 0, true));
+                    assert_eq!(rates.try_recv().unwrap(), (kbps, kbps));
+                    println!(
+                        "{codec:?} seq {seq} key at {kbps} kbps in {:?}",
+                        started.elapsed()
+                    );
+                    ctrl.flow.ack(header.seq, None);
+                }
+                pipeline.update_settings(
+                    QualitySettings {
+                        bitrate_kbps: 6000,
+                        ..settings
+                    },
+                    Some(30),
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), received.recv())
+                        .await
+                        .is_err()
+                );
+                assert!(rates.try_recv().is_err());
+            })
+            .await;
+            pipeline.stop().await;
+            result.expect("no keyframe after live bitrate change");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn a_stalled_wake_recovers_with_a_decodable_new_desktop_without_reconnecting() {
         use openh264::formats::YUVSource;
         let (video, mut received) = mpsc::channel(16);
@@ -686,12 +899,21 @@ mod tests {
         let start = Instant::now();
         let worker = std::thread::spawn(move || {
             run(
-                worker_ctrl, 0, 0, video, out,
+                worker_ctrl,
+                0,
+                0,
+                video,
+                out,
                 |_, _, _, _| capture::Subscription::with_stalled_wake(),
-                |frame, settings, bitrate, _, _| Encoder::new(frame, settings, bitrate, false, false),
+                |frame, settings, bitrate, _, _| {
+                    Encoder::new(frame, settings, bitrate, false, false)
+                },
             );
         });
-        let pipeline = Pipeline { ctrl: ctrl.clone(), thread: Some(worker) };
+        let pipeline = Pipeline {
+            ctrl: ctrl.clone(),
+            thread: Some(worker),
+        };
         let result = tokio::time::timeout(Duration::from_secs(4), async {
             let mut first_at = None;
             while let Some(packet) = received.recv().await {
@@ -702,7 +924,10 @@ mod tests {
                 }
                 // 分别使用全新的解码器，第二张画面不能依赖旧桌面。
                 let mut decoder = openh264::decoder::Decoder::new().unwrap();
-                let frame = decoder.decode(media::payload(&packet[4..]).unwrap()).unwrap().unwrap();
+                let frame = decoder
+                    .decode(media::payload(&packet[4..]).unwrap())
+                    .unwrap()
+                    .unwrap();
                 if let Some(first) = first_at {
                     return Some((first, start.elapsed(), frame.y()[0]));
                 }
@@ -710,16 +935,25 @@ mod tests {
                 first_at = Some(start.elapsed());
             }
             None
-        }).await;
+        })
+        .await;
         pipeline.stop().await;
         let (first, recovered, luma) = result.expect("wake recovery timed out").unwrap();
-        assert!(luma > 210, "the replacement IDR still showed the old desktop");
+        assert!(
+            luma > 210,
+            "the replacement IDR still showed the old desktop"
+        );
         println!("first frame {first:?}, recovered frame {recovered:?}");
     }
 
     #[tokio::test]
     async fn a_static_first_frame_is_retried_after_initialization_failure_and_frame_loss() {
-        let frame = Arc::new(Frame::from_pixels(64, 64, vec![0; 64 * 64 * 4], Instant::now()));
+        let frame = Arc::new(Frame::from_pixels(
+            64,
+            64,
+            vec![0; 64 * 64 * 4],
+            Instant::now(),
+        ));
         let (video, mut received) = mpsc::channel(2);
         let (out, _control, _bulk) = airhand_link::host::queue::channel();
         let ctrl = test_control(Some(3));
@@ -765,7 +999,10 @@ mod tests {
         assert!(header.key);
         assert_eq!((header.seq, header.width, header.height), (1, 64, 64));
         assert_eq!(attempts, 2);
-        assert!(coalesced, "an immediate duplicate request must not re-encode");
+        assert!(
+            coalesced,
+            "an immediate duplicate request must not re-encode"
+        );
         let packet = retry
             .expect("expired keyframe was not retried")
             .expect("encoder stopped");

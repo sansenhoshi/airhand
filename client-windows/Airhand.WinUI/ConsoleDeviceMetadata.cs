@@ -83,15 +83,15 @@ internal sealed partial class ConsoleWindow
         body.Children.Add(devicePresence);
         var controlIcon = Ui.Icon("display", 16);
         controlIcon.Foreground = Ui.Resource("AccentTextFillColorPrimaryBrush");
-        deviceControlTitle = Ui.Text("本机正在控制此设备", 13);
+        deviceControlTitle = Ui.Text(L.Text("本机正在控制此设备", "This computer is controlling this device"), 13);
         deviceControlTitle.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         deviceControlTitle.VerticalAlignment = VerticalAlignment.Center;
         var controlInfo = Ui.Row(controlIcon, deviceControlTitle);
-        deviceFocusTerminal = Ui.Button("打开终端", "terminal");
+        deviceFocusTerminal = Ui.Button(L.Text("打开终端", "Open terminal"), "terminal");
         AutomationProperties.SetAutomationId(deviceFocusTerminal, "Device.OpenTerminalPane");
         deviceFocusTerminal.Visibility = Visibility.Collapsed;
         deviceFocusTerminal.Click += (_, _) => { if (metadataDevice is { } target) shell.FocusDeviceTerminal(target); };
-        deviceDisconnect = Ui.Button("断开连接", "link-slash");
+        deviceDisconnect = Ui.Button(L.Text("断开连接", "Disconnect"), "link-slash");
         AutomationProperties.SetAutomationId(deviceDisconnect, "Device.Disconnect");
         deviceDisconnect.Click += async (_, _) => { if (metadataDevice is { } target) await ConfirmAndDisconnectDeviceAsync(target); };
         var controlActions = Ui.Row(deviceFocusTerminal, deviceDisconnect);
@@ -115,12 +115,13 @@ internal sealed partial class ConsoleWindow
         AutomationProperties.SetAutomationId(deviceOutgoingBlockedBar, "Device.OutgoingBlocked");
         body.Children.Add(deviceOutgoingBlockedBar);
         body.Children.Add(entry);
-        AutomationProperties.SetName(snapshotImage, "设备桌面快照");
-        deviceRepair = Ui.Button("重新配对", "key"); AutomationProperties.SetAutomationId(deviceRepair, "Device.Repair");
+        AutomationProperties.SetName(snapshotImage, L.Text("设备桌面快照", "Device screenshot"));
+        deviceRepair = Ui.Button(L.Text("重新配对", "Pair again"), "key"); AutomationProperties.SetAutomationId(deviceRepair, "Device.Repair");
         deviceRepair.Click += (_, _) =>
         {
-            string number = metadataDevice ?? ""; selectedDevice = null; selectedPage = "connect"; code.Text = number; pairing.Text = ""; pairingArea.Visibility = Visibility.Visible;
-            notice.Information("请向对端获取配对码并填入；重新配对仍会核验已保存的设备身份。"); RenderPage(); if (!offscreenConsolePreview) pairing.Focus(FocusState.Programmatic);
+            string number = metadataDevice ?? ""; selectedDevice = null; selectedPage = "connect"; temporaryControl.IsOn = false;
+            code.Text = number; pairing.Text = ""; pairingArea.Visibility = Visibility.Visible;
+            notice.Information(L.Text("请向对端获取配对码并填入；重新配对仍会核验已保存的设备身份。", "Ask for the remote device’s pairing code and enter it. Airhand will check the saved device identity when pairing again.")); RenderPage(); if (!offscreenConsolePreview) pairing.Focus(FocusState.Programmatic);
         };
         body.Children.Add(deviceRepair);
         return body;
@@ -196,7 +197,7 @@ internal sealed partial class ConsoleWindow
         if (disposed) return;
         RefreshDevicePresenceNavigation(); RefreshDeviceMetadataView();
     }
-    private sealed record DeviceRowAppearance(string Name, string Platform, string State, OutgoingDeviceControlState Control, bool Pinned);
+    private sealed record DeviceRowAppearance(string Name, string Platform, string State, OutgoingDeviceControlState Control, bool Pinned, bool Chinese);
 
     private void RefreshDevicePresenceNavigation()
     {
@@ -209,7 +210,7 @@ internal sealed partial class ConsoleWindow
             var controlState = shell.DeviceControlState(code);
             var appearance = new DeviceRowAppearance(DeviceName(device), DevicePlatformIcon(String(device, "os")),
                 shell.DeviceMetadata.Status(code).State, controlState,
-                preferences.PinnedDevices.Length != 0 && preferences.PinRank(DevicePinKey(device)) != int.MaxValue);
+                preferences.PinnedDevices.Length != 0 && preferences.PinRank(DevicePinKey(device)) != int.MaxValue, L.IsChinese);
             if (item.Content is Grid previous && Equals(previous.Tag, appearance)) continue;
 
             var row = new Grid { Tag = appearance, ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -266,9 +267,9 @@ internal sealed partial class ConsoleWindow
                 Grid.SetColumn(pin, nextCol); row.Children.Add(pin);
             }
             item.Content = row;
-            string description = DeviceControlPolicy.SidebarCaption(appearance.Control, appearance.State) + (appearance.Pinned ? "，已置顶" : "");
+            string description = DeviceControlPolicy.SidebarCaption(appearance.Control, appearance.State) + (appearance.Pinned ? L.Text("，已置顶", ", pinned") : "");
             ToolTipService.SetToolTip(item, appearance.Name + " · " + description);
-            AutomationProperties.SetName(item, appearance.Name + "，" + description);
+            AutomationProperties.SetName(item, appearance.Name + L.Text("，", ", ") + description);
         }
     }
     private void RefreshDeviceMetadataView()
@@ -278,7 +279,7 @@ internal sealed partial class ConsoleWindow
         var controlState = shell.DeviceControlState(code);
         detailMenuRefresh?.Invoke();
         bool activeControl = DeviceControlPolicy.CanDisconnect(controlState);
-        devicePresence.Text = DeviceMetadata.Caption(status.State) + (status.LastSeenMs is { } time ? " · 最近在线 " + DateTimeOffset.FromUnixTimeMilliseconds(time).ToLocalTime().ToString("g") : "");
+        devicePresence.Text = DeviceMetadata.Caption(status.State) + (status.LastSeenMs is { } time ? L.Text(" · 最近在线 ", " · Last seen ") + DateTimeOffset.FromUnixTimeMilliseconds(time).ToLocalTime().ToString("g") : "");
         if (deviceControlBanner is not null && deviceControlTitle is not null && deviceDisconnect is not null && deviceFocusTerminal is not null)
         {
             deviceControlBanner.Visibility = activeControl ? Visibility.Visible : Visibility.Collapsed;
@@ -299,16 +300,16 @@ internal sealed partial class ConsoleWindow
             bool hasDesktop = shell.HasDesktopWindow(code);
             bool canOpen = hasDesktop || (blockReason is null && status.State == "online");
             snapshotEntry.IsEnabled = canOpen;
-            snapshotAction.Text = hasDesktop ? "切换到操控窗口 →"
-                : blockReason is not null ? (shell.OutgoingControlBlocked ? "本机正在被远程控制，暂不可连接" : "不能远程控制本机")
-                : canOpen ? "进入桌面 →" : DeviceMetadata.Caption(status.State) + "，暂不可连接";
-            AutomationProperties.SetName(snapshotEntry, canOpen ? (hasDesktop ? "切换到操控窗口：" : "进入桌面：") + DeviceName(SelectedDevice()) : snapshotAction.Text);
+            snapshotAction.Text = hasDesktop ? L.Text("切换到操控窗口 →", "Switch to desktop →")
+                : blockReason is not null ? (shell.OutgoingControlBlocked ? L.Text("本机正在被远程控制，暂不可连接", "Unavailable while this computer is being controlled") : L.Text("不能远程控制本机", "You can’t control this computer remotely"))
+                : canOpen ? L.Text("进入桌面 →", "Open desktop →") : DeviceMetadata.Caption(status.State) + L.Text("，暂不可连接", ", connection unavailable");
+            AutomationProperties.SetName(snapshotEntry, canOpen ? (hasDesktop ? L.Text("切换到操控窗口：", "Switch to desktop: ") : L.Text("进入桌面：", "Open desktop: ")) + DeviceName(SelectedDevice()) : snapshotAction.Text);
         }
         if (deviceTerminal is not null) deviceTerminal.IsEnabled = shell.OutgoingBlockReason(code) is null && status.State == "online";
         if (deviceRepair is not null) deviceRepair.Visibility = status.State == "unpaired" && blockReason is null ? Visibility.Visible : Visibility.Collapsed;
         var snapshot = shell.DeviceMetadata.Snapshot(code);
         if (snapshot is null) shell.RestoreDeviceSnapshot(code);
-        ToolTipService.SetToolTip(snapshotImage, snapshot is null ? "无可用快照" : "快照拍摄于 " + DateTimeOffset.FromUnixTimeMilliseconds(snapshot.CapturedMs).ToLocalTime().ToString("g"));
+        ToolTipService.SetToolTip(snapshotImage, snapshot is null ? L.Text("无可用快照", "No screenshot available") : L.Text("快照拍摄于 ", "Screenshot taken ") + DateTimeOffset.FromUnixTimeMilliseconds(snapshot.CapturedMs).ToLocalTime().ToString("g"));
         if (snapshot is not null && !ReferenceEquals(snapshot, displayedSnapshot) && !ReferenceEquals(snapshot, decodingSnapshot))
         {
             decodingSnapshot = snapshot; int revision = ++snapshotRevision;
@@ -369,14 +370,14 @@ internal sealed partial class ConsoleWindow
         list.Tag = (available, items);
         list.Children.Clear();
         foreach (var pairing in items) list.Children.Add(BuildAuthorizedDevice(pairing));
-        if (items.Length == 0) list.Children.Add(Ui.Text(available ? "暂无已授权设备。" : "暂时无法读取授权设备。", 13, true));
+        if (items.Length == 0) list.Children.Add(Ui.Text(available ? L.Text("暂无已授权设备。", "No authorized devices.") : L.Text("暂时无法读取授权设备。", "Could not read authorized devices."), 13, true));
     }
     private UIElement BuildAuthorizedDevice(PairedController pairing)
     {
         var body = new StackPanel { Spacing = 6 };
         body.Children.Add(Ui.Text(pairing.Name + " · " + pairing.ShortKey, 14));
-        if (pairing.Since is > 0 and <= 253402300799999) body.Children.Add(Ui.Text("配对时间：" + DateTimeOffset.FromUnixTimeMilliseconds(pairing.Since).ToLocalTime().ToString("g"), 13));
-        var revoke = Ui.Button("撤销此控制端的配对", "trash-bin"); AutomationProperties.SetAutomationId(revoke, "Pairing.Revoke"); bool busy = false;
+        if (pairing.Since is > 0 and <= 253402300799999) body.Children.Add(Ui.Text(L.Text("配对时间：", "Paired: ") + DateTimeOffset.FromUnixTimeMilliseconds(pairing.Since).ToLocalTime().ToString("g"), 13));
+        var revoke = Ui.Button(L.Text("撤销此控制端的配对", "Revoke pairing for this controller"), "trash-bin"); AutomationProperties.SetAutomationId(revoke, "Pairing.Revoke"); bool busy = false;
         revoke.Click += async (_, _) =>
         {
             if (busy || consoleDialogOpen) return;
@@ -384,15 +385,15 @@ internal sealed partial class ConsoleWindow
             ContentDialogResult result;
             try
             {
-                var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = "撤销配对？", Content = $"撤销“{pairing.Name}”（{pairing.ShortKey}）控制本机的配对权限。再次连接需要重新配对。", PrimaryButtonText = "撤销配对", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+                var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = L.Text("撤销配对？", "Revoke pairing?"), Content = L.Format("撤销“{0}”（{1}）控制本机的配对权限。再次连接需要重新配对。", "Revoke remote access for “{0}” ({1}). This controller will need to pair again to reconnect.", pairing.Name, pairing.ShortKey), PrimaryButtonText = "撤销配对", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
                 result = await dialog.ShowAsync();
             }
             finally { consoleDialogOpen = false; }
             if (result != ContentDialogResult.Primary || disposed) return;
-            if (!pairing.IsCurrent(shell.HostSnapshot)) { notice.Text = "所选配对已变化，请重新选择。"; return; }
+            if (!pairing.IsCurrent(shell.HostSnapshot)) { notice.Text = L.Text("所选配对已变化，请重新选择。", "The selected pairing has changed. Select it again."); return; }
             busy = true; revoke.IsEnabled = false;
             try { await shell.RevokePairingAsync(pairing); }
-            catch (Exception error) { if (!disposed) notice.Text = "撤销配对失败：" + error.Message; }
+            catch (Exception error) { if (!disposed) notice.Text = L.Text("撤销配对失败：", "Could not revoke pairing: ") + error.Message; }
             finally { busy = false; if (!disposed) revoke.IsEnabled = true; }
         };
         body.Children.Add(revoke); return body;

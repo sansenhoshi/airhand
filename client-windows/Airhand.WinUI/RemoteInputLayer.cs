@@ -153,7 +153,7 @@ internal sealed class DesktopCursor(InputCursor value, nint source) : IDisposabl
     internal static DesktopCursor Create(byte[] rgba, int w, int h, int hotX, int hotY, double scale)
     {
         nint cursor = NativeInput.awi_cursor_create(rgba, (nuint)rgba.Length, (uint)w, (uint)h, (uint)hotX, (uint)hotY, scale);
-        if (cursor == 0) throw new InvalidOperationException("无法创建会话光标");
+        if (cursor == 0) throw new InvalidOperationException(L.Text("无法创建会话光标", "Could not create the session cursor"));
         try
         {
             using var factory = ActivationFactory.Get("Microsoft.UI.Input.InputCursor", FactoryId);

@@ -4,11 +4,13 @@
 
 This guide uses the menu labels shown in the Windows x64 client. The same installation can control other devices and accept connections to this PC.
 
+The console follows the Windows display language by default. Choose **Settings → Appearance → Display language** (**设置 → 外观 → 界面语言**) to switch between Simplified Chinese and English. Open sessions and the tray menu use the new language immediately.
+
 ## Install or upgrade
 
 1. Run `Airhand_<version>_windows-x64-setup.exe` as an administrator on Windows 10 version 2004 or later, or Windows 11 x64. Setup registers and starts the Windows host service. [Latest release](https://github.com/sansenhoshi/airhand/releases/latest)
 2. Select the virtual display driver if this PC will be controlled with its monitor off, used as a headless host, or used with privacy mode. The remote terminal requires the WebView2 Runtime, which setup tries to install if missing.
-3. Open Airhand from Start or choose **打开控制台** (Open console) from its system tray menu. To upgrade, run the new installer over the existing directory to retain `config.toml`.
+3. Open Airhand from Start or left-click its system tray icon once to open the console. Right-click the icon for the tray menu. To upgrade, run the new installer over the existing directory to retain `config.toml`.
 
 ## Configure the relay
 
@@ -28,6 +30,8 @@ The saved relay applies to both the host and controller on this PC. To troublesh
 2. Under **远程连接 → 连接到远程电脑** (Remote connection → Connect to a remote computer), enter the control code. Expand **填写配对码（可选）** to enter the first-time pairing code, then select **连接桌面** (Connect desktop). If the host sent an invitation, paste it into the control code field and review the details before connecting.
 3. Connected devices appear under **我的设备** (My devices). Their status can be online, offline, unknown or unpaired, with the last observed online time when available. Open a device's details and select **进入桌面** (Enter desktop) in the preview. The details page also provides device status and actions to rename, pin or remove the device.
 
+For a one-time support session, turn on **Temporary control** before connecting. The desktop or terminal connection will leave **My devices** and existing pairings unchanged.
+
 A previously paired device usually needs only its control code. If Airhand reports a changed identity, verify the device with its owner before updating the old pairing.
 
 An online device that allows previews can provide a desktop thumbnail with a capture time. The thumbnail helps you choose a device and is not a live view. An offline device keeps its cached thumbnail, but new desktop or terminal connections are disabled.
@@ -36,7 +40,7 @@ An online device that allows previews can provide a desktop thumbnail with a cap
 
 Find **本机控制码** (This PC's control code) under **远程连接 → 允许连接本机**. For first-time pairing, select **显示** (Show) beside the pairing code. **复制连接码** (Copy connection code) creates an invitation containing pairing information. Share it only with people you trust.
 
-Use **停止共享** (Stop sharing) in the host card or tray to disconnect current incoming sessions. To remove a controller's trust, open its details under **设置 → 本机 → 已授权设备** (Settings → This PC → Authorized devices) and select **撤销此控制端的配对** (Revoke this controller's pairing). Its next connection will require pairing again. To change either code, open **设置 → 号码管理** (Settings → Code management). [Security details](security.md)
+Hover over the tray icon to see the host status. While a controller is connected, choose **停止共享** (Stop sharing) in the host card or under **设置 → 本机** (Settings → This device) to disconnect incoming sessions. To remove a controller's trust, open its details under **设置 → 本机 → 已授权设备** (Settings → This PC → Authorized devices) and select **撤销此控制端的配对** (Revoke this controller's pairing). Its next connection will require pairing again. To change either code, open **设置 → 号码管理** (Settings → Code management). [Security details](security.md)
 
 ## Control a remote desktop
 
@@ -49,7 +53,7 @@ During desktop control, the Windows controller and host ask Windows to keep the 
 | Fullscreen and local zoom | Use **控制中心 → 窗口** (Control Center → Window). Choose fullscreen, fit to window, actual size at 1:1, or a zoom level. Scroll when the image is larger than the window. |
 | Adjust stream quality | Use **控制中心 → 画质** (Control Center → Quality) for presets, bitrate, frame rate, stream resolution, codec and adaptive bitrate. The session menu offers 24, 30, 60, 90 and 120 fps. Codec availability depends on both devices. |
 | Change the host's desktop resolution | Use the display menu in Control Center when the host supports it. Stream resolution controls the size of the transmitted video. Local zoom controls its size in the controller window. |
-| Use the mouse and keyboard | **控制中心 → 鼠标与触控** (Control Center → Mouse and touch) offers automatic, desktop and game modes. Move into the video to operate in desktop mode. Click the video in game mode to capture the mouse and send relative motion through Raw Input. |
+| Use the mouse and keyboard | In **Control Center → Mouse and touch**, automatic mode captures the pointer while you aim and lets you move out of the window when it detects an interactive menu. In desktop mode, move into the video to control the host. In game mode, click the video to capture the mouse and send relative motion through Raw Input. |
 | Return input to this PC | Press **Ctrl+Alt+Home** or choose **控制中心 → 会话 → 释放键鼠** (Control Center → Session → Release input). With keyboard navigation, press **Tab** to focus the remote video and **Enter** to capture input. Change the release shortcut under **设置 → 外观 → 将远程键鼠释放到本机**. |
 | Play audio or forward your microphone | Use **控制中心 → 声音** (Control Center → Sound) for remote playback, local volume and microphone forwarding on supported hosts. |
 | Send a system shortcut | Use **控制中心 → 工具快捷键** (Control Center → Shortcuts) to send shortcuts such as Win or Alt+Tab to the host. |
@@ -82,7 +86,7 @@ Compatible Windows peers prefer the direct path for screenshots and file streams
 
 ## Remote terminal
 
-On the connection page, enter the control code and choose **更多操作 → 远程终端** (More actions → Remote terminal). The same action is available in a saved device's details. A Windows host must allow terminal access under **设置 → 本机 → 允许远程终端**, and the Windows controller needs the WebView2 Runtime.
+On the connection page, enter the control code and choose **更多操作 → 远程终端** (More actions → Remote terminal). The same action is available in a saved device's details. A Windows host must allow terminal access under **设置 → 本机 → 允许远程终端** (Settings → This device → Allow remote terminal), and the Windows controller needs the WebView2 Runtime.
 
 | Shortcut | Action |
 |---|---|
@@ -94,7 +98,7 @@ On the connection page, enter the control code and choose **更多操作 → 远
 
 - During reconnection, the last frame stays visible behind a darkened overlay. Choose **立即重试** (Retry now) or **停止重试** (Stop retrying) when available.
 - Closing a desktop window ends that session. If you close the console with active outgoing desktop or terminal sessions, review the prompt. The local Windows host service continues running.
-- Choose **退出 Airhand 并停止本机被控服务** (Quit Airhand and stop the local host service) from the system tray when you want to stop the host too.
+- The tray menu has three actions. **打开控制台** (Open console) opens the console. After confirmation, **断开连接** (Disconnect) ends current incoming sessions and outgoing desktop and terminal sessions. The local host service continues running. **退出** (Quit) closes the app and stops the local host service.
 
 ## Updates and troubleshooting
 
@@ -107,6 +111,6 @@ Use **设置 → 版本与更新 → 检查更新** (Settings → Version and up
 | Slow video or display switching | Open the connection details and record the direct or relay route, actual codec, frame rate and time of the issue. |
 | Desktop works but the terminal fails to open | Check terminal permissions on the host and the WebView2 Runtime on the Windows controller. |
 
-To collect diagnostics, start `Airhand.WinUI.exe --console --diagnostics` and reproduce the issue. If Airhand is already running in the tray, quit that instance when you can interrupt its sessions. Then run **收集调试日志.cmd** from the installation directory. Share the ZIP created on the desktop and the time of the issue. Test builds with logging enabled can collect diagnostics without the launch flag.
+Turn on **Debug mode** under **Settings → This device**. Confirming restarts Airhand and disconnects desktop and terminal sessions started from this PC. Reproduce the issue, select **Export debug logs**, and choose a folder for the ZIP file. For issues involving both PCs, enable logging on both before reproducing the problem, note the time, and export a ZIP on each PC. Turn off debug mode when you finish troubleshooting.
 
 For source builds, see the [Windows installer build guide in Chinese](../client-windows/Windows安装包构建指南.md).

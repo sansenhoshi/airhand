@@ -4,7 +4,8 @@ param(
     [string]$VerifiedBuild,
     [string]$BuildRoot = (Join-Path $PSScriptRoot '../../.airhand-build/winui3'),
     [string]$OutputRoot = (Join-Path $PSScriptRoot '../../releases'),
-    [string]$OutputFileName = ''
+    [string]$OutputFileName = '',
+    [switch]$Diagnostics
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -47,7 +48,7 @@ New-Item -ItemType Directory -Force -Path $payloadDir, $OutputRoot | Out-Null
 
 try {
     foreach ($file in Get-ChildItem -LiteralPath $source -Recurse -File) {
-        if ($file.Extension -in @('.pdb', '.log', '.pem', '.key') -or
+        if ($file.Extension -in @('.pdb', '.log', '.jsonl', '.pem', '.key') -or
             $file.Name -in @('config.toml', 'source-build.json', 'airhand-test-build.txt') -or
             $file.Name -like '*tests.exe') {
             continue
@@ -112,6 +113,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0collect-diagnostic
 pause
 '@ | Set-Content -LiteralPath (Join-Path $payloadDir '收集调试日志.cmd') -Encoding ascii
 
+    $stamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss')
+    $packageType = if ($Diagnostics) { 'winui_diagnostics' } else { 'winui' }
+    $setupName = if ($OutputFileName) { $OutputFileName } else { "Airhand_${version}_${packageType}_${stamp}_windows-x64-setup.exe" }
+    $setupPath = Join-Path $OutputRoot $setupName
+    $diagnosticNote = if ($Diagnostics) {
+        '- 诊断版会自动记录画面链路事件。再次冻结时记下本地时间，并在安装了诊断版的电脑上运行“收集调试日志.cmd”。' + [Environment]::NewLine
+    }
+    if ($Diagnostics) {
+        "Airhand $version diagnostics $stamp" | Set-Content -LiteralPath (Join-Path $payloadDir 'airhand-test-build.txt') -Encoding ascii
+    }
+
     @"
 Airhand $version Windows WinUI 3 安装版说明
 
@@ -121,23 +133,19 @@ Airhand $version Windows WinUI 3 安装版说明
 - 升级覆盖安装时自动平滑停止旧服务与托盘，保留原有 config.toml（本机控制码、密钥、配对关系与“我的设备”列表）。
 
 二、远程控制交互与快捷键
-- 桌面 / 自动模式：鼠标滑入远程画面即自动无抢占接管键鼠，滑出画面即释放回本机（键盘聚焦画面时也可按 Enter 接管）。
+- 桌面模式下，鼠标滑入远程画面即可操作，滑出画面就返回本机。自动模式识别到游戏正在控制视角时会锁定鼠标，打开可操作的菜单后可以直接滑出。
 - 游戏模式（Raw Input 相对鼠标）：点击远程画面锁定鼠标；默认按 Ctrl+Alt+Home 解锁释放回本机（可在设置中修改），Esc 键直接发送给远端应用。
 - 操控窗口：标准 32 DIP 标题栏、原生多屏页签（双屏后台 540p 预热本地切换）、右侧渐进指标条悬浮可查看设备/连接码/链路/性能/编码/丢包影响六项详情。
 - 控制台：左侧“我的设备”实时显示“操控中”状态并提供右键菜单（断开连接/重命名/置顶/移除）；本机被桌面远控期间禁止向外反向发起连接。
 - 远程终端：有选区 Ctrl+C 复制，无选区发送中断；Ctrl+Shift+C 仅复制；Ctrl+V / Ctrl+Shift+V 粘贴（多行先预览确认）。
 
 三、日志与卸载
-- 如需排查连接或显示问题，可运行安装目录下的“收集调试日志.cmd”（自动脱敏，不含 IP、密钥、控制码或画面）。
+${diagnosticNote}- 需要排查问题时，在“设置 → 本机”开启调试模式并确认重启。复现后点“导出调试日志”，选择文件夹保存 ZIP。涉及双机的问题建议两端分别导出。排查结束后可关闭调试模式。
 - 可通过 Windows“设置 → 应用 → 已安装的应用”或运行安装目录下的 uninstall.exe（需管理员权限）完整卸载服务、防火墙规则、协议注册与程序文件。
 "@ | Set-Content -LiteralPath (Join-Path $payloadDir '使用说明.txt') -Encoding utf8
 
     $totalBytes = (Get-ChildItem -LiteralPath $payloadDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
     $estimatedKb = [Math]::Max(1024, [int][Math]::Ceiling($totalBytes / 1024.0))
-
-    $stamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss')
-    $setupName = if ($OutputFileName) { $OutputFileName } else { "Airhand_${version}_winui_${stamp}_windows-x64-setup.exe" }
-    $setupPath = Join-Path $OutputRoot $setupName
 
     $nsiPath = Join-Path $PSScriptRoot 'installer\airhand-winui.nsi'
     $nsisArgs = @(
@@ -153,6 +161,9 @@ Airhand $version Windows WinUI 3 安装版说明
     )
     if (Test-Path -LiteralPath $additionalPlugins) {
         $nsisArgs += "/DADDITIONALPLUGINSPATH=$additionalPlugins"
+    }
+    if ($Diagnostics) {
+        $nsisArgs += '/DAIRHAND_DIAGNOSTICS'
     }
     $nsisArgs += $nsiPath
 
@@ -170,6 +181,7 @@ Airhand $version Windows WinUI 3 安装版说明
         installer = $setupPath
         sha256File = $sumsPath
         version = $version
+        diagnostics = $Diagnostics.IsPresent
         bytes = $setupItem.Length
         sha256 = $setupHash
         payloadEstimatedKb = $estimatedKb

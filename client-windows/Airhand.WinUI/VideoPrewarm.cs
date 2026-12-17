@@ -61,20 +61,20 @@ internal sealed partial class VideoWindow
         else if (warmPeerMaxStreams < 2 || !warmPlan.StillMatches(displays.Displays))
         {
             StopWarmVideo(restoreSingle: true); warmDisabledForSession = true;
-            ShowLocalNotice("显示器或多路映射已变化，暂时改为按需加载。"); return false;
+            ShowLocalNotice(L.Text("显示器或多路映射已变化，暂时改为按需加载。", "The displays or stream mappings changed. Switching displays on demand.")); return false;
         }
         int[] shown = DisplayWarmPlan.ReadShown(value);
         if (warmPlan.Confirmed && shown.Length != 2)
         {
             WarmLog("warm-map-contracted", 0); StopWarmVideo(restoreSingle: true); warmDisabledForSession = true;
-            ShowLocalNotice("对端已不再提供双路映射，已回到按需加载。"); return false;
+            ShowLocalNotice(L.Text("对端已不再提供双路映射，已回到按需加载。", "The remote device no longer provides dual-stream mapping. Switching displays on demand.")); return false;
         }
         if (shown.Length == 2)
         {
             if (!warmPlan.Confirm(shown))
             {
                 StopWarmVideo(restoreSingle: true); warmDisabledForSession = true;
-                ShowLocalNotice("对端未按请求确认双路画面，已回到按需加载。"); return false;
+                ShowLocalNotice(L.Text("对端未按请求确认双路画面，已回到按需加载。", "The remote device did not confirm dual streams. Switching displays on demand.")); return false;
             }
             bool first = warmMappingPending; warmMappingPending = false;
             warmMapConfirmed = true;
@@ -125,7 +125,7 @@ internal sealed partial class VideoWindow
         catch (Exception error)
         {
             WarmLog("warm-preparation-failed", 1, new(Stream: 1, HResult: error.HResult));
-            if (!closed && expected == warmVersion) { StopWarmVideo(restoreSingle: true); warmDisabledForSession = true; ShowLocalNotice("后台预热未完成，已保留按需切屏。"); }
+            if (!closed && expected == warmVersion) { StopWarmVideo(restoreSingle: true); warmDisabledForSession = true; ShowLocalNotice(L.Text("后台预热未完成，已保留按需切屏。", "The background stream did not finish loading. Display switching remains available on demand.")); }
         }
         finally
         {
@@ -158,8 +158,8 @@ internal sealed partial class VideoWindow
             if (closed || version != warmVersion || !warmStreamsEnabled || !warmMappingPending) return;
             int? target = warmPlan.Pending;
             WarmLog("warm-map-timeout", 1); StopWarmVideo(restoreSingle: target is null); warmDisabledForSession = true;
-            if (target is int pending) FailDisplaySwitch(pending, "未收到双路映射确认");
-            else ShowLocalNotice("双路视频尚未获对端确认，已保留按需切屏。");
+            if (target is int pending) FailDisplaySwitch(pending, () => L.Text("未收到双路映射确认", "No confirmation of dual-stream mapping"));
+            else ShowLocalNotice(L.Text("双路视频尚未获对端确认，已保留按需切屏。", "The remote device has not confirmed dual streams. Display switching remains available on demand."));
         }
         catch (OperationCanceledException) { }
     }
@@ -300,7 +300,7 @@ internal sealed partial class VideoWindow
             if (closed || !warmStreamsEnabled || warmPlan.Pending != display || !ReferenceEquals(displaySwitchMeasurement, timing)) return;
             timing.End("warm-first-frame-timeout");
             StopWarmVideo(restoreSingle: false); warmDisabledForSession = true;
-            FailDisplaySwitch(display, "未收到已确认的新画面");
+            FailDisplaySwitch(display, () => L.Text("未收到已确认的新画面", "No confirmed video for the new display"));
         }
         catch (OperationCanceledException) { }
     }
@@ -385,13 +385,13 @@ internal sealed partial class VideoWindow
         var geometry = Volatile.Read(ref surface.Geometry);
         return Math.Min(geometry.Width, geometry.Height) < wanted - 2;
     }
-    private string WarmDescription(int display) => IsDisplayWarming(display) ? "首次预热中，就绪后可快速切换"
-        : IsDisplayRestoringQuality(display) ? "预热画面已显示，正在恢复当前画质"
-        : warmStreamsEnabled ? display == warmPlan.ActiveDisplay ? "当前画质数据已到达" : "后台预热画面已就绪" : "";
+    private string WarmDescription(int display) => IsDisplayWarming(display) ? L.Text("首次预热中，就绪后可快速切换", "Loading the background stream for faster switching")
+        : IsDisplayRestoringQuality(display) ? L.Text("预热画面已显示，正在恢复当前画质", "Background stream is visible. Restoring the selected quality.")
+        : warmStreamsEnabled ? display == warmPlan.ActiveDisplay ? L.Text("当前画质数据已到达", "Selected quality is ready") : L.Text("后台预热画面已就绪", "Background stream is ready") : "";
     private string WarmModeDescription =>
-        warmDisabledForSession ? "预热不可用，已回退按需加载"
-        : warmStreamsEnabled ? warmPlan.Confirmed ? "后台低清预热，先显示目标屏，再恢复当前画质" : "等待对端确认双路视频"
-        : warmPeerMaxStreams < 2 ? "对端仅支持单路视频，使用按需加载" : "当前会话不满足双屏预热条件";
+        warmDisabledForSession ? L.Text("预热不可用，已回退按需加载", "Background loading unavailable. Switching displays on demand.")
+        : warmStreamsEnabled ? warmPlan.Confirmed ? L.Text("后台低清预热，先显示目标屏，再恢复当前画质", "Preloading the other screen at low quality, then restoring your selected quality after switching") : L.Text("等待对端确认双路视频", "Waiting for remote confirmation of dual streams")
+        : warmPeerMaxStreams < 2 ? L.Text("对端仅支持单路视频，使用按需加载", "The remote device supports one video stream. Switching displays on demand.") : L.Text("当前会话不满足双屏预热条件", "Background display loading is unavailable for this session");
     private VideoContainer[] OwnedVideoSurfaces() => videoSurfaces.Owned.Concat(warmSurfaces.Values).Distinct().ToArray();
     private void StopWarmVideo(bool restoreSingle)
     {
@@ -446,6 +446,7 @@ internal sealed partial class VideoWindow
         var geometry = Volatile.Read(ref selected.Geometry);
         return JsonSerializer.SerializeToElement(new { fps = selected.Fps, kbps = selected.Kbps, width = geometry.Width, height = geometry.Height,
             direct = value.TryGetProperty("direct", out var direct) && direct.ValueKind is JsonValueKind.True or JsonValueKind.False ? (bool?)direct.GetBoolean() : null,
+            frames = value.TryGetProperty("frames", out var frames) && frames.ValueKind == JsonValueKind.Number && frames.TryGetUInt64(out var count) ? (ulong?)count : null,
             rttMs = value.TryGetProperty("rttMs", out var rtt) && rtt.ValueKind == JsonValueKind.Number ? (double?)rtt.GetDouble() : null,
             stallPct = value.TryGetProperty("stallPct", out var stall) && stall.ValueKind == JsonValueKind.Number ? (double?)stall.GetDouble() : null });
     }

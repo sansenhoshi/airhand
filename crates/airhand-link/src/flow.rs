@@ -738,6 +738,13 @@ impl Flow {
     pub fn ack_stalled(&self) -> bool {
         self.state.lock().unwrap().ack_stalled()
     }
+
+    /// Snapshot for video diagnostics. A contended flow is reported as unavailable.
+    #[cfg(windows)]
+    pub fn diagnostic_window(&self) -> Option<(u32, usize, usize)> {
+        let state = self.state.try_lock().ok()?;
+        Some((state.inflight(), state.pending_bytes, state.window_bytes()))
+    }
     /// 见 [`FlowState::stopped`]
     pub fn stopped(&self) {
         self.state.lock().unwrap().stopped();

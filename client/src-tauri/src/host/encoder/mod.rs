@@ -143,8 +143,8 @@ pub trait VideoEncoder {
     fn info(&self) -> &EncoderInfo;
     /// 更新码率：`kbps` 是这一帧的目标（自适应时可能低于画质设置），`peak_kbps` 是允许的峰值
     ///（见 [`peak_kbps`]；固定码率时等于 `kbps`）。
-    /// 支持动态码率的后端（OpenH264、Media Foundation、VideoToolbox、Linux NVENC）
-    /// 会不重建编码器、不产生关键帧地直接生效；无法无关键帧调码率的后端（如 Linux VA-API）
+    /// 每帧的自适应变化允许热调。Windows MF 的用户码率上限变更单独通过 compatible 触发重建。
+    /// 无法无关键帧调码率的后端（如 Linux VA-API）
     /// 可能延迟到持续变化或下次关键帧时再下发，并开启新 GOP（由 [`EncodedFrame::key`] 反映实际输出）。
     /// Linux NVENC 的码率持续变化一倍以上时还会按新码率重设 VBV，同样出一个关键帧。
     fn set_bitrate(&mut self, kbps: u32, peak_kbps: u32);
@@ -309,6 +309,10 @@ pub struct Encoder {
     fps: u8,
     max_short: u16,
     codec: Codec,
+    // Some Windows MFTs accept a live peak change but retain the startup
+    // value. Track the selected limit separately from per-frame flow updates.
+    #[cfg(windows)]
+    configured_bitrate_kbps: u32,
     /// 创建时画面来自哪一路 GPU 采集（[`GpuFrame::source`]）。采集重新打开了就重建：
     /// GPU 零拷贝的编码器只能处理创建时那个设备上的画面，内存里的编码器也趁这个机会试试 GPU 零拷贝
     source: Option<u64>,
@@ -380,6 +384,8 @@ impl Encoder {
             fps: s.fps,
             max_short: s.max_short,
             codec: s.codec,
+            #[cfg(windows)]
+            configured_bitrate_kbps: s.bitrate_kbps,
             source: frame.gpu.as_ref().map(GpuFrame::source),
             gpu,
         })
@@ -387,6 +393,10 @@ impl Encoder {
 
     /// 画面的尺寸、来源或需要重建编码器的参数发生变化时返回 false。
     pub fn compatible(&self, frame: &Frame, s: &QualitySettings) -> bool {
+        #[cfg(windows)]
+        if self.info().hardware && self.configured_bitrate_kbps != s.bitrate_kbps {
+            return false;
+        }
         self.src_w == frame.width
             && self.src_h == frame.height
             && self.source == frame.gpu.as_ref().map(GpuFrame::source)

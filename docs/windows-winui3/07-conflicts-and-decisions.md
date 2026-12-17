@@ -16,7 +16,7 @@
 | 编号 | 优先级 | 冲突点 | 建议起点 | 当前状态 |
 |---|---|---|---|---|
 | C01 | P0 | 无窗口后台驻留与WinUI应用/消息循环生命周期 | 显式Lifetime协调器，保持托盘运行语义 | 待验证 |
-| C02 | P0 | 托盘入口与WinUI缺少内建通知区图标控件 | Win32托盘桥接，先用系统菜单 | 待选择 |
+| C02 | P0 | 托盘入口与WinUI缺少内建通知区图标控件 | Win32托盘桥接，先用系统菜单 | 系统菜单已接入，交互见D28 |
 | C03 | P0 | 视频/菜单/输入框/系统组合键之间的焦点归属 | 独立输入所有权状态机 | 待验证 |
 | C04 | P0 | 现ForHwnd交换链接入XAML、尺寸更新排队 | 保留MF＋D3D11核心，验证新宿主与尺寸同步 | SwapChainPanel真实本机认证视频/静态Resize原型通过；完整验收及最终宿主未定 |
 | C05 | P2 | 视频上的毛玻璃、透明和阴影边界 | 不透明原生浮层，保留圆角/层次 | 待选择 |
@@ -56,11 +56,11 @@
 
 Microsoft官方迁移说明列出NotifyIcon需Win32集成或合适库，Windows App SDK没有内建通知区图标控件[4]。这是适配工作，不是必须改变生命周期的理由。
 
-方案A：Win32图标和系统菜单，保留双击打开、右键菜单、键盘和系统主题。代价是菜单外观不完全等同XAML。
+方案A：Win32图标和系统菜单，支持左键打开控制台、右键菜单、键盘和系统主题。代价是菜单外观不完全等同XAML。
 
 方案B：Win32图标＋WinUI弹出窗做菜单，视觉可统一；需额外解决屏幕边界、任务栏位置、自动关闭、键盘导航、无控制台时创建XAML宿主、焦点与多DPI。
 
-建议先A，后续若视觉确有必要再B。用户待选择；不得为了菜单统一引入常驻高负载动画或改变左键行为。
+当前实现采用方案A。用户确认的左键行为和状态位置见 [D28](#d28-shell01-托盘单击与状态提示2026-12-15)。`NOTIFYICON_VERSION_4` 的 `NIN_SELECT`、`NIN_KEYSELECT` 和 `WM_CONTEXTMENU` 处理参考 [Microsoft NotificationIcon 示例](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/Win7Samples/winui/shell/appshellintegration/NotificationIcon/NotificationIcon.cpp)。
 
 ## C03 / C18 焦点、系统键和IME
 
@@ -308,6 +308,13 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 - **原生防竞态护栏**：`WH_KEYBOARD_LL` 与后台 50ms 守护按需校验 `GetAncestor(WindowFromPoint(pt), GA_ROOT) == root` 与前台窗口变化（静止悬停时主控端弹出新前台窗口自动暂停键盘接管，直到指针再次在画面内移动）；进程内全局唯一 `activeOwner` 保证多操控窗并排滑过时原子释放旧窗并交接新窗。
 - **游戏模式与相对锁定**：`ViewportTransform.TryClipBounds` 将 `ClipCursor` 精确裁剪在可见实际画面矩形内部（排除黑边并内收像素），相对锁定期间屏蔽 `PointerExited` 与黑边移动导致的误掉锁；激活锁定的首下点击完整吞噬（按下至全部抬起不发往对端）；`Ctrl+Alt+<ReleaseKey>` 释放后置 `HoverSuppressed` 防原地回吸，仅在进入相对锁定时展示释放快捷键提示。
 - **2026-12-10 自动鼠标回归修复**：Windows 被控端结合光标显隐、单点约束和绝对移动后回到前台窗口中心的迹象报告游戏捕获。WinUI 收到游戏捕获后立即停止绝对移动，前台画面自动接入 Raw Input。远端光标恢复后，等最后一个按住的鼠标键松开再回到绝对定位。后台悬停保留本机前台窗口，点击画面即可获得相对输入。
+- **2026-12-17 多键与自动鼠标**。WinUI 1.8 在首键按住期间通过 [PointerMoved 传递其他键的点击](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.uielement.pointerpressed?view=windows-app-sdk-1.8)。画面已捕获鼠标时，按 [GetIntermediatePoints](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.input.pointerroutedeventargs.getintermediatepoints?view=windows-app-sdk-1.8) 的历史顺序处理五键变化，最后一键松开才结束这次捕获。显式游戏模式的激活点击仍整组吞掉。绝对定位设备的 Raw Input 样本不会解除相对锁。注册或裁剪失败时保留所选模式，释放键鼠并提示点击重试。
+- Windows 被控端结合[前台窗口](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getforegroundwindow)、进程、[光标显隐](https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-cursorinfo)和[活动范围](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getclipcursor)判断当前是否在控制视角。单点裁剪或持续回中可确认游戏捕获。切走时解除原窗口的锁定，保留最近一次确认的窗口句柄和进程号 5 分钟。切回时光标仍可见就继续操作菜单，隐藏并回中或重新受窗口约束时才恢复相对输入。触控、笔导致的指针抑制不单独触发游戏捕获。
+- 同一窗口解除单点裁剪并持续显示系统光标 200 ms 后报告可见。控制端默认再等 250 ms 和所有鼠标键松开，期间再次隐藏就取消切换。转发 Esc 或 Win 后 1 秒内的首次可见信号将控制端等待缩短至 80 ms。按键本身不会解锁，背包、地图、商店等界面可用任意快捷键打开。
+- **2026-12-17 自动模式滑出修复**。游戏使用原始输入时，隐藏的系统指针也可能连续移动、停在原地。仅凭停顿不能推断打开了背包。检测自绘光标时，须先看到稳定至少 200 ms 的指针限制解除，或收到已投递的菜单提示键（Esc、Win、Tab、B、I、M）。再观察窗口内远离中心和边界的至少三个位置和 120 ms 停顿。限制解除提供 1.5 秒判断期，提示键提供 1 秒判断期。真实可见、可移动的菜单光标无需特定快捷键，允许直接滑出。系统指针始终固定的虚拟菜单仍可能无法识别。
+- 已确认相对输入时，各被控端输出保持统一的捕获状态。主控端将隐藏的系统指针限制在可见画面中心 3×3 像素内，视角仍由 Raw Input 驱动。移动、缩放、改变窗口模式后更新区域，短暂布局失效最多补查 6 次。通过 [GetClipCursor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipcursor) 检查 [ClipCursor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clipcursor) 是否生效，真实菜单、失焦或释放快捷键解除限制。释放时若其他程序已经接管不同区域，则保留该限制。
+- **2026-12-17 被控端准心浮层**。若前台变为可穿透的置顶分层窗口，且游戏仍可见、未最小化、在客户区中心命中的根窗口和进程仍属于刚才捕获鼠标的游戏，沿用游戏身份继续检测光标。可交互的面板和真实切窗按新前台处理。依据 [Windows 分层窗口的鼠标命中规则](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#layered-windows)。
+- 光标可见时，单点锁定或不同绝对移动目标持续回中至少 32 ms 可以确认捕获。已捕获时，停在中心的可见准心本身不会解除捕获。可移动的菜单指针仍可退出，即使活动范围被限制在游戏窗口里。成功送达的 Esc 或 Win 只在本次捕获期间提供最长一秒的菜单提示，允许在中心显示菜单指针。若按住鼠标期间已有切回桌面的请求，最后一键释放后至少再等 120 ms，菜单提示生效时为 80 ms。期间恢复捕获会撤销请求。
 - **验证与候选**：C# 模型测试 492 项断言通过（exit 0），原生 `input-models.exe` 策略测试通过（exit 0，无 OS 输入注入），隔离候选 `stage-20261208-062928-896Z/app-Release` 构建零错误（`presenterHash=81FEFD4C33B48C1732B521C22A529AC41136584A2AB1F2E676D8665A4234F0C2`、`assemblyHash=246215C76C3EF035FD21CBE682E5AA066C1764B52D0E6BB163718CB2CD0C2FB4`）；双机实体键鼠与 UIPI 管理员前台边界仍待实机核验。
 
 ## D23 CON06/CON08/SET01 控制台设备列表对齐、右键菜单与设置底部精简（2026-12-08）
@@ -326,6 +333,8 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 4. **验证与候选**：`ModelTests` 454 项断言通过（exit 0），隔离候选 `stage-20261208-073333-794Z/app-Release` 构建 0 警告、0 错误；`SessionHeaderPreview` / `SessionCaptionPreview` 已同步更新 32 DIP 高度、无重复详情按钮、三档渐进指标、悬浮六项信息及 `16 DIP` 中心 `WM_NCHITTEST` 断言，本轮 `test-session-chrome.ps1` 因桌面活跃保护（`desktop is in use`）暂停建窗，待空闲或手动退出旧实例后可由启动脚本加载该候选实机核验。
 
 2026-12-10 根据截图反馈简化性能行。悬浮卡片及其无障碍摘要使用标题栏的帧率、总接收码率和延迟。点击左侧设备名打开的连接详情继续显示已上报的视频码率、音频码率和统计窗口。
+
+2026-12-14 根据截图反馈精简连接详情。默认显示设备、连接方式、帧率、总接收码率、延迟、丢包影响、画面尺寸与实际编码等常用信息。媒体码率分项、统计窗口、编码能力与耗时置于默认收起的「诊断详情」。详情卡和指标悬浮卡均显示实际媒体路径与传输协议，当前原生路径的标签为 `直连 · QUIC/UDP` 和 `中转 · QUIC/UDP`。媒体路径未知时显示 `协商中`。
 
 2026-12-10 根据截图反馈落实 [SES01 的 600 × 350 DIP 窗口外框下限、设备名自适应宽度和多屏拖动区](04-session-and-control-center.md#ses01-独立操控窗口)。普通窗口的原生缩放下限随当前显示器 DPI 换算，并在返回窗口模式时应用。旧窗口尺寸在恢复时抬到新下限。[Windows App SDK 1.8 `OverlappedPresenter` 最小宽度](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.preferredminimumwidth?view=windows-app-sdk-1.8) · [最小高度](https://learn.microsoft.com/windows/windows-app-sdk/api/winrt/microsoft.ui.windowing.overlappedpresenter.preferredminimumheight?view=windows-app-sdk-1.8)
 
@@ -365,6 +374,20 @@ C24是实施期追加边界：现touch仅有id/phase/x/y，无stream或笔属性
 3. **降级保护与删除边界**：设备列表为空、条目缺失或hostKey为null/空时保留旧身份与快照并标记stale；`devices`读取失败或核心未就绪显示错误而不是空列表。仅显式移除、hostKey确实变化、服务端连续两次确认`unpaired`时删除磁盘缓存；正常offline/暂时缺席永不删图。
 4. **健壮性**：缓存串行链异常兜底不毒化；空预览按5s→10s→20s→40s→60s退避重试；watch重订阅后重发被丢弃的在途请求；解码失败不抑制网络请求，下一次刷新可重试。Rust `try_read_text`重试耗尽返回错误（不再退化为“文件不存在”），`devices::try_load`对瞬时读失败与非法TOML向上传播。
 5. **验证**：C# `ModelTests` 497项断言通过（含缓存键/读写/大小上限/旧布局迁移/降级列表保护）；WinUI `Debug x64`构建0警告0错误；Rust `cargo check --lib`通过、`devices::`5项单测通过。真实重启恢复、改名/切换设备与限流自愈仍需实机或隔离候选验证。
+
+## D28 SHELL01 托盘单击与状态提示（2026-12-15）
+
+根据用户要求，WinUI 托盘图标左键单击打开或前置控制台，右键菜单仅提供「打开控制台」「断开连接」「退出」。图标悬停显示被控状态，首次接入通知引导至「设置 → 本机 → 停止共享」。在「设置 → 本机」也可切换「允许远程终端」。确认「断开连接」会结束当前传入会话及出站桌面、终端会话，本机被控服务继续运行。设置与本机卡片的「停止共享」结束传入会话。「退出」关闭应用和本机被控服务。[托盘实现](../../client-windows/native/tray.cpp) · [A01 验收](08-acceptance-and-migration.md#验收场景)
+
+## D29 CON02/CON04 临时控制（2026-12-15）
+
+2026-12-17 补充普通连接与 CC03 的保存行为。服务模式按配置文件实际保存的字段确认设备记录，包括整秒的最近连接时间和画质中的码率、帧率、分辨率上限、自适应与编码格式。运行期间的光标绘制选项不参与比较。无法读取文件或设备身份、码率不符时仍不能确认保存。临时控制继续跳过设备保存。
+
+CC03 用户调整码率上限后，Windows 被控端对使用 Media Foundation 硬件编码的流重建编码器并发送关键帧，沿用会话、采集和视频序号。静止画面可复用最后一帧。每帧自适应调整仍走动态参数接口。控制端仍保留滑块停下后 250 ms 的等待，硬件初始化期间画面可能短暂停顿。
+
+用户确认在连接卡片的配对入口右侧加「临时控制」。启用后，从本卡片发起的桌面及终端连接遵循同一规则。首页在连接成功后恢复默认关闭，失败后可以保留选择并修正配对码。同一桌面窗口重试保留临时模式，已连接的窗口仍按原规则前置。
+
+WinUI 将 `temporary` 传给本机 Windows 核心，旧核心缺少 `supportsTemporaryControl` 时停止临时连接并提示更新。临时会话仍核验已保存的主机身份，续连信息仅在会话内使用。连接成功、重试或对方结束共享都不写入或清除「我的设备」记录。画质调整立即应用于本次连接，窗口大小和控制中心偏好也不写入该设备。不改变被控端的配对授权、网络协议及其他平台行为。
 
 ## 平台事实的官方依据
 

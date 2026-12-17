@@ -13,12 +13,13 @@ namespace Airhand.WinUI;
 
 internal sealed partial class VideoWindow : Window
 {
-    private readonly TextBlock status = new() { Text = "正在创建原生呈现器…", Margin = new Thickness(12, 4, 12, 4) };
+    private readonly TextBlock status = new() { Text = L.Text("正在创建原生呈现器…", "Starting the native video renderer…"), Margin = new Thickness(12, 4, 12, 4) };
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closed;
     private bool closeApproved, disconnectPromptPending;
     private ContentDialog? disconnectDialog;
+    private Action? refreshSessionDialogLanguage;
     private readonly Action<string>? reportPreferenceError;
     private bool LocalInputBlocked => chromeMenuOpen || disconnectPromptPending;
     private int generation;
@@ -36,8 +37,8 @@ internal sealed partial class VideoWindow : Window
     private sealed record SourceGeometry(uint Width, uint Height, ulong Epoch);
     private SourceGeometry source = new(0, 0, 1);
     private bool activeWindow, allowInput;
-    private uint mouseButtons;
-    private string? sessionStatus;
+    private uint mouseButtons => inputPolicy.MouseButtons;
+    private Func<string>? sessionStatus;
     internal event Action<string>? RemoteAction;
     internal Action<ulong, uint, nint, ulong>? BindCorePresenter;
     private ulong lastBoundRoute;
@@ -48,10 +49,11 @@ internal sealed partial class VideoWindow : Window
     private bool videoReady;
     private ulong streamEpoch = 1;
     private long presentationGeneration = 1, encodedRoute;
-    private readonly TextBlock audioStatus = new() { Text = "等待远端声音", TextWrapping = TextWrapping.Wrap };
-    private readonly ToggleSwitch micToggle = new() { Header = "麦克风转发", IsEnabled = false };
-    private readonly TextBlock micStatus = new() { Text = "远端尚未报告麦克风能力", TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock audioStatus = new() { Text = L.Text("等待远端声音", "Waiting for remote audio"), TextWrapping = TextWrapping.Wrap };
+    private readonly ToggleSwitch micToggle = new() { IsEnabled = false };
+    private readonly TextBlock micStatus = new() { Text = L.Text("远端尚未报告麦克风能力", "Remote microphone support unknown"), TextWrapping = TextWrapping.Wrap };
     private bool micKnown, suppressMic;
+    private Func<string>? describeAudio, describeMicrophone;
     private Border? localNotice;
     private int noticeEpoch;
     private WindowSizeMemory? windowSizeMemory;
@@ -76,9 +78,9 @@ internal sealed partial class VideoWindow : Window
         this.remote = remote;
         this.captureInput = captureInput;
         this.reportPreferenceError = reportPreferenceError;
-        if (remote) sessionStatus = "正在连接远程设备…";
-        sourceLabel = remote ? "远程桌面" : authenticatedProbe ? "本机真实认证测试源 · 单会话视图 · 远端输入关闭" : "文件测试 · 无认证会话/远端输入";
-        Title = remote ? "Airhand · 正在连接" : "Airhand · WinUI 3 M0/M1 实验";
+        if (remote) sessionStatus = () => L.Text("正在连接远程设备…", "Connecting to the remote device…");
+        sourceLabel = remote ? L.Text("远程桌面", "Remote desktop") : authenticatedProbe ? L.Text("本机真实认证测试源 · 单会话视图 · 远端输入关闭", "Local authenticated test source · Single session · Remote input disabled") : L.Text("文件测试 · 无认证会话/远端输入", "File test · No authenticated session or remote input");
+        Title = remote ? L.Text("Airhand · 正在连接", "Airhand · Connecting") : L.Text("Airhand · WinUI 3 M0/M1 实验", "Airhand · WinUI 3 M0/M1 test");
         Ui.ApplyWindowIcon(this);
         statsTimer = DispatcherQueue.CreateTimer();
         statsTimer.Interval = TimeSpan.FromMilliseconds(250);
@@ -95,7 +97,7 @@ internal sealed partial class VideoWindow : Window
                 {
                     videoReady = false; recoveryFrame = stats.Frames; ReleaseInput();
                     if (stats.RecoveryState == 1) { videoSurfaces.Target.BindSwapChain(0); NativePresenter.avw_device_detached(currentPresenter); }
-                    status.Text = "视频设备已中断，正在恢复…"; RefreshStreamOverlay(); return;
+                    status.Text = L.Text("视频设备已中断，正在恢复…", "Video device interrupted. Recovering…"); RefreshStreamOverlay(); return;
                 }
                 if (stats.DeviceGeneration != boundDeviceGeneration)
                 {
@@ -118,7 +120,7 @@ internal sealed partial class VideoWindow : Window
                 }
                 if (remote && SessionId != 0 && NativePresenter.avw_keyframe_requested(currentPresenter)) { Volatile.Read(ref displaySwitchMeasurement)?.RecoveryRequested(); RemoteAction?.Invoke("keyframe"); }
                 if (remote) RefreshStreamOverlay();
-                if (!remote) status.Text = sessionStatus ?? $"解码 {stats.Frames} 帧 · Present {stats.Presents} · {stats.Width}×{stats.Height} · {sourceLabel}";
+                if (!remote) status.Text = sessionStatus?.Invoke() ?? L.Format("解码 {0} 帧 · Present {1} · {2}×{3} · {4}", "Decoded frames: {0} · Presents: {1} · {2}×{3} · {4}", stats.Frames, stats.Presents, stats.Width, stats.Height, sourceLabel);
             }
             catch (Exception error)
             {
@@ -147,6 +149,11 @@ internal sealed partial class VideoWindow : Window
                 if (args.DidPresenterChange) ConfigureSessionWindowFrame();
                 if (args.DidPresenterChange || args.DidPositionChange) UpdateSessionMinimumSize();
                 if (args.DidPresenterChange || args.DidSizeChange) RefreshSessionCaptionButtons();
+                if (args.DidPositionChange || args.DidSizeChange || args.DidPresenterChange)
+                {
+                    UpdateNativeRelative();
+                    UpdateNativeViewport();
+                }
             };
             Ui.Resize(this, 900, 700);
         }
@@ -156,23 +163,24 @@ internal sealed partial class VideoWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Padding = new Thickness(12, 6, 12, 6), Background = new SolidColorBrush(Colors.WhiteSmoke) };
-        var add = new Button { Content = "新建测试窗" }; add.Click += (_, _) => newWindow();
+        var add = new Button { Content = L.Text("新建测试窗", "New test window") }; add.Click += (_, _) => newWindow();
         add.IsEnabled = !authenticatedProbe;
-        var path = new TextBox { PlaceholderText = "Annex B .h264/.hevc 文件（AUD，2560×1440）", Width = 350 };
-        var replay = new Button { Content = "解码文件" };
+        var path = new TextBox { PlaceholderText = L.Text("Annex B .h264/.hevc 文件（AUD，2560×1440）", "Annex B .h264/.hevc file (AUD, 2560×1440)"), Width = 350 };
+        var replay = new Button { Content = L.Text("解码文件", "Decode file") };
         replay.IsEnabled = !authenticatedProbe;
         replay.Click += async (_, _) =>
         {
             try { await Ready; Replay(path.Text, 2560, 1440, path.Text.EndsWith(".hevc", StringComparison.OrdinalIgnoreCase) ? 1u : 0u); }
             catch (Exception error) { status.Text = error.Message; }
         };
-        var menu = new Button { Content = "覆盖层" };
+        var menu = new Button { Content = L.Text("覆盖层", "Overlay") };
         var flyout = new MenuFlyout();
-        flyout.Items.Add(new MenuFlyoutItem { Text = "本地 XAML 菜单（不发送远端输入）" });
+        flyout.Items.Add(new MenuFlyoutItem { Text = L.Text("本地 XAML 菜单（不发送远端输入）", "Local XAML menu (remote input off)") });
         menu.Flyout = flyout;
         toolbar.Children.Add(add); toolbar.Children.Add(path); toolbar.Children.Add(replay); toolbar.Children.Add(menu);
         if (remote)
         {
+            RefreshAudioLanguage();
             micToggle.Toggled += (_, _) => { if (!suppressMic) RemoteAction?.Invoke(micToggle.IsOn ? "mic:on" : "mic:off"); };
             root.Children.Add(BuildRemoteChrome());
         }
@@ -184,7 +192,8 @@ internal sealed partial class VideoWindow : Window
         if (remote) { InitializePointerVisual(); ConfigureInput(); ConfigureFileDrop(); }
         var notice = new TextBlock
         {
-            Text = remote ? "" : $"M1 宿主实验 · {sourceLabel}",
+            Text = remote ? "" : L.Format("M1 宿主实验 · {0}", "M1 host test · {0}", sourceLabel),
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(12),
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
             IsHitTestVisible = false
@@ -193,11 +202,12 @@ internal sealed partial class VideoWindow : Window
         else
         {
             notice.Margin = new Thickness(0);
-            localNotice = new Border { Child = notice, Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(12), Style = (Style)Application.Current.Resources["AirhandStreamNoticeStyle"], CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed };
+            localNotice = new Border { Child = notice, MaxWidth = 560, Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(12), Style = (Style)Application.Current.Resources["AirhandStreamNoticeStyle"], CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed };
             localNotice.PointerPressed += (_, args) => { args.Handled = true; ReleaseInput(); localNotice.Visibility = Visibility.Collapsed; };
             Grid.SetRow(localNotice, 2); root.Children.Add(localNotice);
         }
         if (remote) { BuildStreamOverlay(); Grid.SetRow(streamOverlay, 2); root.Children.Add(streamOverlay); Grid.SetRow(sessionOverlay, 2); root.Children.Add(sessionOverlay); }
+        root.Language = L.LanguageTag;
         Ui.Register(root); Content = root;
         bool xamlRootObserved = false;
         root.Loaded += (_, _) =>
@@ -222,6 +232,7 @@ internal sealed partial class VideoWindow : Window
             RequestDisconnect();
         };
         Closed += OnClosed;
+        if (remote) L.Changed += RefreshSessionLanguage;
         Activated += (_, args) => { activeWindow = args.WindowActivationState != WindowActivationState.Deactivated; SyncNativeWindowState(); if (!activeWindow) ReleaseInput(); else UpdateNativeRelative(); UpdateNativeViewport(); };
         _ = InitializeAsync();
     }
@@ -356,31 +367,39 @@ internal sealed partial class VideoWindow : Window
             try
             {
                 if (closed || closeApproved || Content is not FrameworkElement root || root.XamlRoot is null) return;
-                var remember = new CheckBox { Content = "不再提示", IsChecked = false };
+                var remember = new CheckBox { IsChecked = false };
                 var body = new StackPanel { Spacing = 12 };
-                body.Children.Add(Ui.Text("只关闭当前远程桌面，其他连接不受影响。"));
+                var description = Ui.Text("");
+                body.Children.Add(description);
                 body.Children.Add(remember);
-                disconnectDialog = new ContentDialog
+                var dialog = disconnectDialog = new ContentDialog
                 {
                     XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme,
-                    Title = SessionId != 0 ? $"断开与「{remoteName.Text}」的连接？" : "关闭远程桌面？",
-                    Content = body, PrimaryButtonText = "断开连接", CloseButtonText = "取消",
-                    DefaultButton = ContentDialogButton.Close
+                    Content = body, DefaultButton = ContentDialogButton.Close
                 };
-                var result = await disconnectDialog.ShowAsync();
+                refreshSessionDialogLanguage = () =>
+                {
+                    dialog.Title = SessionId != 0 ? L.Format("断开与「{0}」的连接？", "Disconnect from “{0}”?", remoteName.Text) : L.Text("关闭远程桌面？", "Close remote desktop?");
+                    dialog.PrimaryButtonText = L.Text("断开连接", "Disconnect");
+                    dialog.CloseButtonText = L.Text("取消", "Cancel");
+                    description.Text = L.Text("只关闭当前远程桌面，其他连接不受影响。", "This closes the current remote desktop. Other connections stay open.");
+                    remember.Content = L.Text("不再提示", "Don't ask again");
+                };
+                refreshSessionDialogLanguage();
+                var result = await dialog.ShowAsync();
                 disconnectDialog = null;
                 if (closed || closeApproved || result != ContentDialogResult.Primary) return;
                 if (remember.IsChecked == true)
                 {
                     try { await UserPreferences.SaveAsync(p => p with { SkipDisconnectConfirmation = true }); }
-                    catch (Exception error) { reportPreferenceError?.Invoke("「不再提示」未保存：" + error.Message); }
+                    catch (Exception error) { reportPreferenceError?.Invoke(L.Text("「不再提示」未保存：", "Could not save “Don't ask again”: ") + error.Message); }
                 }
                 CloseWithoutConfirmation();
             }
-            finally { disconnectDialog = null; sessionDialogs.Release(); }
+            finally { refreshSessionDialogLanguage = null; disconnectDialog = null; sessionDialogs.Release(); }
         }
         catch (OperationCanceledException) when (closed || inputStop.IsCancellationRequested) { }
-        catch (Exception error) { if (!closed) ShowLocalNotice("断开确认未完成：" + error.Message); }
+        catch (Exception error) { if (!closed) ShowLocalNotice(L.Text("断开确认未完成：", "Could not confirm disconnection: ") + error.Message); }
         finally { disconnectPromptPending = false; }
     }
 
@@ -390,6 +409,7 @@ internal sealed partial class VideoWindow : Window
         Task sizeSaved = windowSizeMemory?.StopAndSaveAsync() ?? Task.CompletedTask;
         Volatile.Read(ref displaySwitchMeasurement)?.End("window-closed");
         closed = true; ++generation;
+        if (remote) L.Changed -= RefreshSessionLanguage;
         SyncCorePresenters();
         HideNativeViewport();
         if (inputHandle is { IsClosed: false, IsInvalid: false } viewportInput)
@@ -397,7 +417,7 @@ internal sealed partial class VideoWindow : Window
         inputLayer.DisposeCursors();
         displayCommands.Reset();
         DetachSessionCaptionInput();
-        statsTimer.Stop(); qualityChangeTimer?.Stop();
+        statsTimer.Stop(); qualityChangeTimer?.Stop(); desktopTimer?.Stop();
         StopVideoProgress();
         StopCursorPolicyTrace();
         allowInput = false; ReleaseInput(); inputStop.Cancel();
@@ -429,6 +449,11 @@ internal sealed partial class VideoWindow : Window
         if (AutomationLease.Active || string.IsNullOrWhiteSpace(hostKey)) return;
         windowSizeHostKey = hostKey; windowSizeMemory?.BindDevice(hostKey);
     }
+    internal void StopRememberingDeviceWindowSize()
+    {
+        windowSizeHostKey = null;
+        windowSizeMemory?.UnbindDevice();
+    }
     internal void PrepareWindowedConnection()
     {
         if (closed || AutomationLease.Active) return;
@@ -448,6 +473,7 @@ internal sealed partial class VideoWindow : Window
         bool changed = remoteName.Text != name || Title != $"{name} · Airhand" || reportedDeviceName != normalizedReported;
         if (closed || !changed) return false;
         reportedDeviceName = normalizedReported;
+        hasReportedDeviceName = true;
         remoteName.Text = name;
         Title = $"{name} · Airhand";
         if (sessionIdentity is not null) ToolTipService.SetToolTip(sessionIdentity, SessionTelemetry.FormatDeviceSummary(name, reportedDeviceName));
@@ -464,12 +490,48 @@ internal sealed partial class VideoWindow : Window
         SyncInputCoreBinding(true);
         allowInput = captureInput && displays.Current.HasValue;
         connectedAt = VideoMilliseconds; firstVisibleMs = null; lastVisibleDisplay = null;
-        sessionStatus = null; SetDeviceDisplayName(name, reportedName); sessionOverlay.Visibility = Visibility.Collapsed;
+        retryCountdown = null; sessionStatus = null; SetDeviceDisplayName(name, reportedName); sessionOverlay.Visibility = Visibility.Collapsed;
         RefreshDisplayChrome(); RefreshStreamOverlay();
         micToggle.IsEnabled = captureInput && micKnown;
         FlushQuality();
     }
-    internal void SetSessionStatus(string text) { if (closed) return; allowInput = false; micToggle.IsEnabled = false; HideNativeViewport(); ReleaseInput(); sessionStatus = text; status.Text = text; if (remote) { streamOverlay.Visibility = Visibility.Collapsed; RefreshDisplayChrome(); overlayText.Text = text; sessionOverlay.Visibility = Visibility.Visible; } }
+    internal void SetSessionStatus(string text) => SetSessionStatus(() => text);
+
+    internal void SetSessionStatus(Func<string> text)
+    {
+        if (closed) return;
+        allowInput = false;
+        micToggle.IsEnabled = false;
+        HideNativeViewport();
+        ReleaseInput();
+        sessionStatus = text;
+        retryCountdown = null;
+        RefreshSessionStatusText();
+        if (remote)
+        {
+            streamOverlay.Visibility = Visibility.Collapsed;
+            RefreshDisplayChrome();
+            sessionOverlay.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void RefreshSessionLanguage()
+    {
+        if (closed) return;
+        if (Content is FrameworkElement root) root.Language = L.LanguageTag;
+        if (!hasReportedDeviceName) Title = L.Text("Airhand · 正在连接", "Airhand · Connecting");
+        RefreshSessionCaptionLanguage();
+        RefreshRetryLanguage();
+        RefreshSessionChromeLanguage();
+        RenderPeerFeedback();
+        if (displayTabs is not null) Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(displayTabs, L.Text("远端显示器页签", "Remote display tabs"));
+        if (retryDisplay is not null) Ui.SetButtonLabel(retryDisplay, L.Text("重试切换", "Retry switch"), null);
+        RefreshStreamOverlay();
+        RefreshInputLanguage();
+        RefreshViewportLanguage();
+        RefreshAudioLanguage();
+        refreshSessionDialogLanguage?.Invoke();
+    }
     internal async Task PrepareConnectionVideoAsync(ulong route)
     {
         // Stop the outgoing route from publishing while the window is reset.
@@ -560,13 +622,13 @@ internal sealed partial class VideoWindow : Window
         try {
             inputPolicy.OnInputReleased(WantsRelative, reset);
             CancelContacts();
-            mouseButtons = 0;
-            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
-            if (inputHandle is not null) NativeInput.awi_relative(inputHandle, false, 0, 0, 0, 0);
+            if (inputPolicy.TryReturnToDesktop(VideoMilliseconds)) RecordReadiness("mouse-auto-desktop", 0);
+            ClearRelativeClip();
             if (inputHandle is not null) NativeInput.awi_owner(inputHandle, false, false, reset);
             if (nativeViewportVisible && inputHandle is { IsClosed: false, IsInvalid: false } keys)
                 NativeInput.awi_viewport_release(keys);
             inputLayer.ReleasePointerCaptures();
+            ScheduleDesktopReturn();
             UpdateCursorVisual();
         } finally { releasingInput = false; }
     }
@@ -608,7 +670,7 @@ internal sealed partial class VideoWindow : Window
         if (RelativeLocked && lastCaptureHint != shortcut.ReleaseChord)
         {
             lastCaptureHint = shortcut.ReleaseChord;
-            ShowLocalNotice($"已锁定鼠标，按 {lastCaptureHint} 释放回主控端。");
+            ShowLocalNotice(L.Format("已锁定鼠标，按 {0} 释放回主控端。", "Mouse captured. Press {0} to release it to this device.", lastCaptureHint));
         }
         UpdateCursorVisual();
         if (reset) sessionStatus = null;
@@ -644,17 +706,20 @@ internal sealed partial class VideoWindow : Window
     }
     private void OnNativeLocalInput(uint eventCode)
     {
+        const uint possibleRemoteMenu = 4;
+        const uint relativeClipAcquired = 5;
+        const uint relativeClipRestored = 6;
         if (closed) return;
         int epochSnapshot = Volatile.Read(ref inputEpoch);
         if (eventCode == 2)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (closed) return;
-                ReleaseInput(true);
-                mouseMode = "desktop";
-                ResetPointerMode();
-                ShowLocalNotice("相对鼠标捕获失败，已回到桌面模式。");
+                if (closed || epochSnapshot != Volatile.Read(ref inputEpoch) || !WantsRelative) return;
+                ReleaseInput();
+                inputPolicy.OnRelativeLockFailed();
+                RecordReadiness("mouse-relative-capture-failed", 0);
+                ShowLocalNotice(L.Text("鼠标捕获失败，已暂停控制。点击画面重试。", "Mouse capture failed. Control paused. Click the video to retry."));
             });
         }
         else if (eventCode == 1)
@@ -666,12 +731,38 @@ internal sealed partial class VideoWindow : Window
                 inputPolicy.OnLocalEscapeRelease(wasRelative);
                 ReleaseInput(false);
                 if (IsWindowForeground) controlCenterTrigger?.Focus(FocusState.Keyboard);
-                ShowLocalNotice(wasRelative ? "已释放鼠标，可移出窗口操作主控端；点击画面重新锁定。" : "键鼠已返回本机；移出再滑入画面或点击画面可重新接管。");
+                ShowLocalNotice(wasRelative ? L.Text("已释放鼠标，可移出窗口操作主控端；点击画面重新锁定。", "Mouse released. Move outside the window to control this device. Click the video to capture the mouse again.") : L.Text("键鼠已返回本机；移出再滑入画面或点击画面可重新接管。", "Keyboard and mouse returned to this device. Move out of and back into the video, or click it, to resume remote control."));
             });
         }
         else if (eventCode == 3)
         {
-            DispatcherQueue.TryEnqueue(() => { if (!closed) UpdateCursorVisual(); });
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (closed || epochSnapshot != Volatile.Read(ref inputEpoch)) return;
+                if (relativeClip is not null && !IsNativeInputActive)
+                {
+                    RecordReadiness("mouse-relative-ownership-lost", 0);
+                    ClearRelativeClip();
+                }
+                UpdateCursorVisual();
+            });
+        }
+        else if (eventCode == possibleRemoteMenu)
+        {
+            long sentMs = VideoMilliseconds;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (closed || epochSnapshot != Volatile.Read(ref inputEpoch) || mouseMode != "auto" || !RelativeLocked) return;
+                inputPolicy.OnPossibleRemoteMenu(sentMs);
+            });
+        }
+        else if (eventCode is relativeClipAcquired or relativeClipRestored)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (closed || epochSnapshot != Volatile.Read(ref inputEpoch) || relativeClip is null) return;
+                RecordReadiness(eventCode == relativeClipAcquired ? "mouse-relative-clip-acquired" : "mouse-relative-clip-restored", 0);
+            });
         }
     }
     private void SendMouseMove(double x, double y, uint stream)
@@ -694,9 +785,12 @@ internal sealed partial class VideoWindow : Window
         if (LocalInputBlocked || inputHandle is null || !allowInput || !StreamOperable) return;
         NativeInput.awi_input(inputHandle, 7, point.Id, TouchPhaseCode(point.Phase), (float)point.X, (float)point.Y, 0, 0);
     }
+    private void RefreshInputLanguage() =>
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(inputLayer, L.Text("远程画面，滑入即可操作，按 Enter 接管键鼠", "Remote video. Move the mouse inside or press Enter to take control."));
+
     private void ConfigureInput()
     {
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(inputLayer, "远程画面，滑入即可操作，按 Enter 接管键鼠");
+        RefreshInputLanguage();
         inputLayer.UseSystemFocusVisuals = true;
         inputLayer.KeyDown += (_, args) => { if (args.Key == Windows.System.VirtualKey.Enter) args.Handled = true; };
         // Acquire on key-up: the local activation key and its repeats never enter the remote queue.
@@ -718,11 +812,34 @@ internal sealed partial class VideoWindow : Window
                 FocusManager.GetFocusedElement(xamlRoot) is not null and not RemoteInputLayer)
                 ReleaseInput();
         };
-        inputLayer.PointerCaptureLost += (_, args) => { if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) { if (mouseButtons != 0 || inputPolicy.SwallowingClick) ReleaseInput(); } else ContactPointer(args, "cancel"); };
+        inputLayer.PointerCaptureLost += (_, args) => { if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) { if (inputPolicy.TrackingClick) ReleaseInput(); } else ContactPointer(args, "cancel"); };
         inputLayer.PointerCanceled += (_, args) => { if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) ReleaseInput(); else ContactPointer(args, "cancel"); };
+        static uint ButtonsAt(Microsoft.UI.Input.PointerPoint point)
+        {
+            var p = point.Properties;
+            return (p.IsLeftButtonPressed ? 1u : 0) | (p.IsRightButtonPressed ? 2u : 0) | (p.IsMiddleButtonPressed ? 4u : 0) |
+                (p.IsXButton1Pressed ? 8u : 0) | (p.IsXButton2Pressed ? 16u : 0);
+        }
         inputLayer.PointerMoved += (_, args) =>
         {
             if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) { ContactPointer(args, "move"); return; }
+            // WinUI routes additional button presses and releases through PointerMoved.
+            // Keep coalesced edges in order, without replaying all the positions.
+            if (inputPolicy.TrackingClick)
+            {
+                foreach (var sample in args.GetIntermediatePoints(inputLayer))
+                {
+                    uint current = ButtonsAt(sample);
+                    if (!inputPolicy.HasButtonChangeOnMove(current)) continue;
+                    args.Handled = UpdatePictureButtons(sample.Position.X, sample.Position.Y, current,
+                        (current & ~mouseButtons) != 0);
+                    if (!inputPolicy.TrackingClick)
+                    {
+                        inputLayer.ReleasePointerCapture(args.Pointer);
+                        return;
+                    }
+                }
+            }
             var point = args.GetCurrentPoint(inputLayer).Position;
             MovePicturePointer(point.X, point.Y);
         };
@@ -730,10 +847,7 @@ internal sealed partial class VideoWindow : Window
         {
             if (args.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse) { ContactPointer(args, pressed ? "down" : "up"); return; }
             var point = args.GetCurrentPoint(inputLayer);
-            var p = point.Properties;
-            uint current = (p.IsLeftButtonPressed ? 1u : 0) | (p.IsRightButtonPressed ? 2u : 0) | (p.IsMiddleButtonPressed ? 4u : 0) |
-                (p.IsXButton1Pressed ? 8u : 0) | (p.IsXButton2Pressed ? 16u : 0);
-            args.Handled = UpdatePictureButtons(point.Position.X, point.Position.Y, current, pressed, captured =>
+            args.Handled = UpdatePictureButtons(point.Position.X, point.Position.Y, ButtonsAt(point), pressed, captured =>
             {
                 if (captured) inputLayer.CapturePointer(args.Pointer);
                 else inputLayer.ReleasePointerCapture(args.Pointer);
@@ -790,29 +904,19 @@ internal sealed partial class VideoWindow : Window
         if (!RelativeLocked && IsNativeInputActive) SendMouseMove(x, y, ActiveVideoStream);
         UpdateCursorVisual();
     }
-    private void SendButtonDiff(uint current)
-    {
-        for (int i = 0; i < 5; ++i)
-            if (((mouseButtons ^ current) & (1u << i)) != 0)
-                SendMouseButton(i, (current & (1u << i)) != 0);
-        mouseButtons = current;
-    }
     private bool UpdatePictureButtons(double xPosition, double yPosition, uint current, bool pressed, Action<bool>? capture = null)
     {
+        if (!pressed && !inputPolicy.TrackingClick) return false;
         cursorX = xPosition; cursorY = yPosition;
-        if (pressed && !pointerInside) { pointerInside = true; SyncNativeWindowState(); }
+        bool firstPress = pressed && !inputPolicy.TrackingClick;
+        if (firstPress && !pointerInside) { pointerInside = true; SyncNativeWindowState(); }
         bool validEpoch = Volatile.Read(ref source).Epoch == streamEpoch;
         bool overPicture = pointerInside && validEpoch && PointerTransform().TryMap(cursorX, cursorY, false, out _, out _);
         bool locked = RelativeLocked;
-        if (pressed)
+        if (firstPress)
         {
-            var decision = inputPolicy.OnMousePress(mouseMode == "game" && WantsRelative, locked, overPicture || mouseButtons != 0 && validEpoch, current);
+            var decision = inputPolicy.OnMousePress(mouseMode == "game" && WantsRelative, locked, overPicture, current);
             if (decision == PointerPressAction.Ignore) return false;
-            if (decision == PointerPressAction.Swallow)
-            {
-                capture?.Invoke(current != 0);
-                return true;
-            }
             if (decision == PointerPressAction.AcquireAndSwallow)
             {
                 AcquireInput(true, hover: false);
@@ -822,20 +926,21 @@ internal sealed partial class VideoWindow : Window
             }
             if (!locked)
             {
-                if (!validEpoch || !PointerTransform().TryMap(cursorX, cursorY, mouseButtons != 0, out double mappedX, out double mappedY)) return false;
+                if (!validEpoch || !PointerTransform().TryMap(cursorX, cursorY, false, out double mappedX, out double mappedY)) return false;
                 AcquireInput(true, hover: false);
                 if (!IsNativeInputActive) return false;
                 SendMouseMove(mappedX, mappedY, ActiveVideoStream);
             }
             else if (!IsNativeInputActive) return false;
-            SendButtonDiff(current);
+            inputPolicy.ForwardButtons(current, VideoMilliseconds, SendMouseButton);
             capture?.Invoke(current != 0);
             UpdateCursorVisual();
             return true;
         }
-        bool physicallyOver = overPicture && (inputHandle is null || NativeInput.awi_pointer_over(inputHandle));
-        bool forwardUp = inputPolicy.OnMouseRelease(current, physicallyOver, locked, out bool releaseAfterUp);
-        if (!forwardUp)
+        // Once the first button has captured the pointer, changes to other
+        // buttons share its ownership until the last release.
+        bool physicallyOver = current != 0 || overPicture && (inputHandle is null || NativeInput.awi_pointer_over(inputHandle));
+        if (!inputPolicy.OnCapturedButtons(current, physicallyOver, locked, out bool releaseAfterUp))
         {
             if (current == 0) capture?.Invoke(false);
             UpdateCursorVisual();
@@ -845,21 +950,18 @@ internal sealed partial class VideoWindow : Window
         {
             if (!RelativeLocked && validEpoch && PointerTransform().TryMap(cursorX, cursorY, true, out double releaseX, out double releaseY))
                 SendMouseMove(releaseX, releaseY, ActiveVideoStream);
-            SendButtonDiff(current);
+            inputPolicy.ForwardButtons(current, VideoMilliseconds, SendMouseButton);
         }
-        else mouseButtons = current;
-        if (current != 0) capture?.Invoke(true);
-        else
+        else { ReleaseInput(); return true; }
+        if (current == 0)
         {
             capture?.Invoke(false);
-            bool wasRelative = WantsRelative;
-            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
             if (releaseAfterUp) ReleaseInput(true);
-            else if (!RelativeLocked && IsNativeInputActive) NativeInput.awi_owner(inputHandle!, true, true, false);
-            if (wasRelative != WantsRelative)
+            else
             {
-                UpdateNativeRelative();
-                UpdateNativeViewport();
+                ScheduleDesktopReturn();
+                if (!RelativeLocked && IsNativeInputActive)
+                    NativeInput.awi_owner(inputHandle!, true, true, false);
             }
         }
         UpdateCursorVisual();
@@ -893,8 +995,12 @@ internal sealed partial class VideoWindow : Window
     internal void AudioState(JsonElement value)
     {
         if (closed) return;
-        audioStatus.Text = value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? "播放设备错误：" + error.GetString()
-            : value.TryGetProperty("ready", out var ready) && ready.GetBoolean() ? "原生 Opus / WASAPI · 缓冲 " + value.GetProperty("bufferedMs").GetDouble().ToString("F0") + " ms" : "等待远端声音或播放设备";
+        string? errorText = value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? error.GetString() : null;
+        double? buffer = errorText is null && value.TryGetProperty("ready", out var ready) && ready.GetBoolean() ? value.GetProperty("bufferedMs").GetDouble() : null;
+        describeAudio = () => errorText is not null ? L.Text("播放设备错误：", "Playback device error: ") + errorText
+            : buffer is double ms ? L.Format("原生 Opus / WASAPI · 缓冲 {0:F0} ms", "Native Opus / WASAPI · Buffer {0:F0} ms", ms)
+            : L.Text("等待远端声音或播放设备", "Waiting for remote audio or a playback device");
+        audioStatus.Text = describeAudio();
     }
     internal void MicrophoneState(JsonElement value, bool local)
     {
@@ -902,12 +1008,40 @@ internal sealed partial class VideoWindow : Window
         if (local)
         {
             bool failed = value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String;
-            micStatus.Text = failed ? "本机麦克风错误：" + error.GetString() : value.GetProperty("enabled").GetBoolean() ? "本机 WASAPI / Opus 正在转发" : "本机麦克风未采集";
+            string? errorText = failed ? error.GetString() : null;
+            bool enabled = !failed && value.GetProperty("enabled").GetBoolean();
+            describeMicrophone = () => errorText is not null ? L.Text("本机麦克风错误：", "Local microphone error: ") + errorText
+                : enabled ? L.Text("本机 WASAPI / Opus 正在转发", "Forwarding local microphone through WASAPI / Opus") : L.Text("本机麦克风未采集", "Local microphone is off");
+            micStatus.Text = describeMicrophone();
             if (failed) { suppressMic = true; micToggle.IsOn = false; suppressMic = false; }
             return;
         }
         string? remoteState = value.GetProperty("state").GetString(); micKnown = remoteState != "unsupported";
         micToggle.IsEnabled = captureInput && SessionId != 0 && micKnown && remoteState != "preparing";
-        micStatus.Text = "远端麦克风：" + remoteState + (value.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String ? " · " + detail.GetString() : "");
+        string? details = value.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String ? detail.GetString() : null;
+        describeMicrophone = () => L.Text("远端麦克风：", "Remote microphone: ") + RemoteMicrophoneLabel(remoteState) + (details is null ? "" : " · " + details);
+        micStatus.Text = describeMicrophone();
     }
+
+    private void RefreshAudioLanguage()
+    {
+        audioStatus.Text = describeAudio?.Invoke() ?? L.Text("等待远端声音", "Waiting for remote audio");
+        micToggle.Header = L.Text("麦克风转发", "Microphone forwarding");
+        micToggle.OnContent = L.Text("开", "On");
+        micToggle.OffContent = L.Text("关", "Off");
+        micStatus.Text = describeMicrophone?.Invoke() ?? L.Text("远端尚未报告麦克风能力", "Remote microphone support unknown");
+    }
+
+    private static string RemoteMicrophoneLabel(string? state) => state switch
+    {
+        "unsupported" => L.Text("不支持", "Unsupported"),
+        "preparing" => L.Text("准备中", "Preparing"),
+        "ready" => L.Text("就绪", "Ready"),
+        "noDevice" => L.Text("无可用设备", "No device available"),
+        "busy" => L.Text("正在使用", "In use"),
+        "steamMissing" => L.Text("未找到 Steam", "Steam not found"),
+        "setupFailed" => L.Text("安装失败", "Setup failed"),
+        "failed" => L.Text("失败", "Failed"),
+        _ => state ?? L.Text("未知", "Unknown")
+    };
 }

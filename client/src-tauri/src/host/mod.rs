@@ -19,6 +19,11 @@ mod pace;
 mod pipeline;
 #[cfg(windows)]
 mod pipeline_output;
+
+#[cfg(windows)]
+pub(crate) fn set_diagnostics(on: bool) -> anyhow::Result<()> {
+    pipeline::set_diagnostics(on).map_err(Into::into)
+}
 pub(crate) mod power;
 mod preview;
 #[cfg(target_os = "macos")]
@@ -200,18 +205,26 @@ impl HostService {
     /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
     /// `code`：取回哪个控制码；同一个进程里停下再启动的被控端要用同一个 [`HostCode`]
     pub fn start(hub: StatusHub, code: HostCode) -> Self {
+        #[cfg(windows)]
+        pipeline::start_diagnostics();
         clock::init();
         let lock_on_end = Some(ending::lock_on_end());
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         let remote_terminal = Some(terminal::allowed());
+        #[cfg(windows)]
+        let diagnostics_enabled = Some(pipeline::diagnostics_enabled());
+        #[cfg(not(windows))]
+        let diagnostics_enabled = None;
         hub.send_if_modified(|s| {
             let changed = s.host.lock_on_end != lock_on_end
                 || s.host.prevent_sleep != prevent_sleep
-                || s.host.remote_terminal != remote_terminal;
+                || s.host.remote_terminal != remote_terminal
+                || s.host.diagnostics_enabled != diagnostics_enabled;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
             s.host.remote_terminal = remote_terminal;
+            s.host.diagnostics_enabled = diagnostics_enabled;
             changed
         });
         let gate = DesktopGate::load(hub.clone());
@@ -239,6 +252,18 @@ impl HostService {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn commands(&self) -> mpsc::UnboundedSender<HostCmd> {
         self.cmd.clone()
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    #[test]
+    fn diagnostics_status_is_unknown_outside_windows() {
+        #[cfg(not(windows))]
+        {
+            let status = crate::status::HostStatus::default();
+            assert_eq!(status.diagnostics_enabled, None);
+        }
     }
 }
 

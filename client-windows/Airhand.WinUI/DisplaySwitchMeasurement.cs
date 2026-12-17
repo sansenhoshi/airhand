@@ -66,9 +66,9 @@ internal sealed class DisplaySwitchMeasurement
     }
     internal string Describe()
     {
-        static string Time(long ms) => ms < 0 ? "待到达" : ms + " ms";
+        static string Time(long ms) => ms < 0 ? L.Text("待到达", "Pending") : ms + " ms";
         if (Volatile.Read(ref warmSelection) != 0)
-            return $"本地选择→画面就绪观察：{Time(FirstPresentObservedMs)}\n沿用已确认的视频流映射，不等待重新换源。\n后续关键帧入队：{Time(FirstKeyframeMs)}\n恢复当前画质的关键帧入队：{Time(QualityKeyframeMs)}\n画面切换和画质恢复分别计时；入队不代表物理屏幕显示完成。";
-        return $"请求→收到切屏通知：{Time(MetadataMs)}\n请求→界面确认：{Time(UiConfirmedMs)}\n请求→首个关键帧：{Time(FirstKeyframeMs)}\n请求→观察到首帧显示：{Time(FirstPresentObservedMs)}\n确认前丢弃关键帧：{DroppedKeys}（收到通知后：{DroppedKeysAfterMetadata}）";
+            return L.Format("本地选择→画面就绪观察：{0}\n沿用已确认的视频流映射，不等待重新换源。\n后续关键帧入队：{1}\n恢复当前画质的关键帧入队：{2}\n画面切换和画质恢复分别计时；入队不代表物理屏幕显示完成。", "Local selection → video ready observed: {0}\nUsing the confirmed video stream mapping.\nNext keyframe queued: {1}\nKeyframe at the selected quality queued: {2}\nDisplay switching and quality recovery are timed separately. Queuing is measured before physical presentation.", Time(FirstPresentObservedMs), Time(FirstKeyframeMs), Time(QualityKeyframeMs));
+        return L.Format("请求→收到切屏通知：{0}\n请求→界面确认：{1}\n请求→首个关键帧：{2}\n请求→观察到首帧显示：{3}\n确认前丢弃关键帧：{4}（收到通知后：{5}）", "Request → switch notification: {0}\nRequest → UI confirmation: {1}\nRequest → first keyframe: {2}\nRequest → first frame observed: {3}\nKeyframes dropped before confirmation: {4} ({5} after notification)", Time(MetadataMs), Time(UiConfirmedMs), Time(FirstKeyframeMs), Time(FirstPresentObservedMs), DroppedKeys, DroppedKeysAfterMetadata);
     }
 }

@@ -92,7 +92,7 @@ internal sealed class DeviceMetadata
         if (!identities.TryGetValue(code, out var identity) || identity.Length == 0) return new("unpaired", null, false);
         return statuses.GetValueOrDefault(code) ?? new("unknown", null, false);
     }
-    internal static string Caption(string state) => state switch { "online" => "在线", "offline" => "离线", "unpaired" => "需要重新配对", _ => "状态未知" };
+    internal static string Caption(string state) => state switch { "online" => L.Text("在线", "Online"), "offline" => L.Text("离线", "Offline"), "unpaired" => L.Text("需要重新配对", "Pairing required"), _ => L.Text("状态未知", "Status unknown") };
     internal bool ApplyStatus(JsonElement value)
     {
         string code = value.GetProperty("code").ToString(); if (!Connected || !identities.ContainsKey(code)) return false;
@@ -119,8 +119,8 @@ internal sealed class DeviceMetadata
         snapshots[code] = snapshot;
         return true;
     }
-    internal string PreviewCaption(string code) => Status(code) is not { State: "online" } state ? "设备快照不可用"
-        : !state.Preview || unavailable.Contains(code) ? "对端暂不能提供快照" : requested.Contains(code) ? "正在获取设备快照…" : "尚无设备快照";
+    internal string PreviewCaption(string code) => Status(code) is not { State: "online" } state ? L.Text("设备快照不可用", "Device screenshot unavailable")
+        : !state.Preview || unavailable.Contains(code) ? L.Text("对端暂不能提供快照", "The remote device cannot provide a screenshot") : requested.Contains(code) ? L.Text("正在获取设备快照…", "Getting device screenshot…") : L.Text("尚无设备快照", "No device screenshot yet");
     internal bool ApplyPreview(string code, JsonElement value)
     {
         requested.Remove(code);
@@ -152,7 +152,7 @@ internal sealed record PairedController(string Key, long Since, string Name)
         {
             string? key = value.TryGetProperty("key", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
             if (key is not { Length: 64 } || !key.All(Uri.IsHexDigit) || !value.TryGetProperty("since", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetInt64(out long since)) return null;
-            string name = value.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : "未命名控制端";
+            string name = value.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : L.Text("未命名控制端", "Unnamed controller");
             return new PairedController(key.ToLowerInvariant(), since, name);
         }).Where(value => value is not null).Cast<PairedController>().Reverse().ToArray();
     }

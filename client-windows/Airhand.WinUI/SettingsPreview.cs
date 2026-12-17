@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Airhand.WinUI;
@@ -13,10 +14,22 @@ internal sealed partial class ConsoleWindow
         Check(settingsSourceChoices.Count == 2 && settingsSourceChoices.All(r => r.IsChecked != true), "source mode has two explicit choices and no selected default");
         Check(settingsSourceChoices.All(r => !r.IsEnabled), "read-only fixture cannot select a runtime identity");
         Check(lockOnEndSetting is { IsOn: true, IsEnabled: false } && terminalSetting is { IsOn: false, IsEnabled: false }, "host values are distinct and unavailable fixture controls cannot write");
+        Check(debugModeSetting is { IsOn: false, IsEnabled: false } && AutomationProperties.GetAutomationId(debugModeSetting) == "Settings.DebugMode",
+            "debug logging is exposed as an automation-addressable setting and read-only preview cannot toggle it");
+        Check(exportDiagnosticsButton is { IsEnabled: false } && AutomationProperties.GetAutomationId(exportDiagnosticsButton) == "Settings.ExportDiagnostics" &&
+            diagnosticsHostState?.Text == L.Text("被控端日志已关闭", "Host diagnostics are disabled"),
+            "diagnostic export and separate service logging status reflect the fixture");
+        Check(Equals(lockOnEndSetting?.OnContent, L.Text("开", "On")) && Equals(terminalSetting?.OffContent, L.Text("关", "Off")),
+            "toggle switches use labels in the selected display language");
         Check(settingsDefaultFps is { Minimum: 1, Maximum: 120, Value: 60 }, "default custom FPS retains 1 to 120 bounds");
         Check(settingsDefaultBitrate is { Minimum: .1, Maximum: 100, Value: 8 }, "new draft custom bitrate is 0.1 to 100 Mbps");
         Check(settingsQualityChoice is { SelectedIndex: 5 }, "settings exposes a real custom default quality editor");
-        Check(settingsServerAddress?.Text == "服务器地址：••••••", "server address starts masked");
+        Check(settingsLanguageChoice is { IsEnabled: false } language &&
+            Equals(language.Header, L.Text("界面语言", "Display language")) &&
+            language.ItemsSource is string[] labels &&
+            labels.SequenceEqual(new[] { L.Text("跟随系统", "System default"), "简体中文", "English" }),
+            "display language offers the system default and both languages in their own script");
+        Check(settingsServerAddress?.Text == L.Format("服务器地址：{0}", "Server address: {0}", "••••••"), "server address starts masked");
         Check(settingsPairing?.Text == "••• •••", "pairing starts hidden");
         Check(!page.Children.OfType<Button>().Any(), "settings omits redundant bottom lifecycle buttons");
         Check(home is not null && home.ScrollableHeight > 0, "settings uses native scrolling instead of a fixed panel");

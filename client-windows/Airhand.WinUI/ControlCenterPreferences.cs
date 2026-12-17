@@ -25,7 +25,7 @@ internal sealed class ControlCenterPreferences
         timer.Tick += async (_, _) =>
         {
             try { await FlushAsync(); }
-            catch (Exception error) { report("控制中心设置未保存：" + error.Message); }
+            catch (Exception error) { report(L.Text("控制中心设置未保存：", "Could not save Control Center settings: ") + error.Message); }
         };
     }
 

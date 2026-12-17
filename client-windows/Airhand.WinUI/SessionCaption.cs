@@ -21,7 +21,7 @@ internal sealed partial class VideoWindow
     private RectInt32[] captionPassthrough = [];
     private bool updatingCaptionRegions;
     private Grid? sessionCaptionButtons;
-    private Button? sessionMaximizeButton;
+    private Button? sessionMinimizeButton, sessionMaximizeButton, sessionCloseButton;
     private BitmapIcon? sessionMaximizeIcon, sessionRestoreIcon;
     private double SessionCaptionWidth => sessionToolbar is null
         ? 0 : sessionToolbar.ColumnSpacing + (isFullScreen ? 0 : 3 * SessionChromeLayout.CaptionButtonWidth);
@@ -51,20 +51,20 @@ internal sealed partial class VideoWindow
         }
 
         const double iconSize = 14;
-        var minimize = Create("Session.Minimize", "最小化", Ui.Icon("minus", iconSize), () =>
+        var minimize = sessionMinimizeButton = Create("Session.Minimize", L.Text("最小化", "Minimize"), Ui.Icon("minus", iconSize), () =>
         {
             if (AppWindow.Presenter is OverlappedPresenter presenter) presenter.Minimize();
         });
         sessionMaximizeIcon = Ui.Icon("square", iconSize);
         sessionRestoreIcon = Ui.Icon("copy", iconSize);
-        var maximize = sessionMaximizeButton = Create("Session.Maximize", "最大化", sessionMaximizeIcon, () =>
+        var maximize = sessionMaximizeButton = Create("Session.Maximize", L.Text("最大化", "Maximize"), sessionMaximizeIcon, () =>
         {
             if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
             if (presenter.State == OverlappedPresenterState.Maximized) presenter.Restore();
             else presenter.Maximize();
             RefreshSessionCaptionButtons();
         });
-        var close = Create("Session.Close", "关闭", Ui.Icon("xmark", iconSize), RequestDisconnect);
+        var close = sessionCloseButton = Create("Session.Close", L.Text("关闭", "Close"), Ui.Icon("xmark", iconSize), RequestDisconnect);
         close.Style = (Style)Application.Current.Resources["SessionCloseButtonStyle"];
         // Give the last button the remainder after DPI rounding so its fill reaches the right edge.
         var buttons = new Grid
@@ -94,6 +94,20 @@ internal sealed partial class VideoWindow
             DwmSetWindowAttribute(WinRT.Interop.WindowNative.GetWindowHandle(this), DwmWindowBorderColor, DwmColorNone, sizeof(uint));
     }
 
+    private void RefreshSessionCaptionLanguage()
+    {
+        if (sessionMinimizeButton is not null) SetCaptionLabel(sessionMinimizeButton, L.Text("最小化", "Minimize"));
+        if (sessionCloseButton is not null) SetCaptionLabel(sessionCloseButton, L.Text("关闭", "Close"));
+        RefreshSessionCaptionButtons();
+    }
+
+    private static void SetCaptionLabel(Button button, string label)
+    {
+        if (AutomationProperties.GetName(button) == label) return;
+        AutomationProperties.SetName(button, label);
+        ToolTipService.SetToolTip(button, label);
+    }
+
     private void RefreshSessionCaptionButtons()
     {
         if (sessionCaptionButtons is null || sessionMaximizeButton is null) return;
@@ -101,11 +115,9 @@ internal sealed partial class VideoWindow
         sessionCaptionButtons.Visibility = presenter is null ? Visibility.Collapsed : Visibility.Visible;
         bool maximized = presenter?.State == OverlappedPresenterState.Maximized;
         var icon = maximized ? sessionRestoreIcon : sessionMaximizeIcon;
-        if (ReferenceEquals(sessionMaximizeButton.Content, icon)) return;
-        sessionMaximizeButton.Content = icon;
-        string name = maximized ? "还原" : "最大化";
-        AutomationProperties.SetName(sessionMaximizeButton, name);
-        ToolTipService.SetToolTip(sessionMaximizeButton, name);
+        if (!ReferenceEquals(sessionMaximizeButton.Content, icon)) sessionMaximizeButton.Content = icon;
+        string name = maximized ? L.Text("还原", "Restore") : L.Text("最大化", "Maximize");
+        SetCaptionLabel(sessionMaximizeButton, name);
     }
 
     private void InitializeSessionCaptionInput()

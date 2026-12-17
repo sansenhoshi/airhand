@@ -1,5 +1,41 @@
 # 09 Windows WinUI 3 实施与新会话交接
 
+2026-12-17，IN03 / D22 / A20。修正隐藏指针移动后停顿造成的自绘菜单误判。主控端增加中心裁剪、窗口移动后重算，以及 `mouse-relative-clip-acquired`、`mouse-relative-clip-restored` 和 `mouse-relative-ownership-lost` 等事件。当前用户已开启调试模式时，安装版启动后会依据服务首次确认的状态尝试恢复一次日志。
+
+v0.4.8 Windows Release 以 `-Core -Public -InputModelsOnly -UpdateRepo sansenhoshi/airhand` 构建，原生输入模型及 568 项模型断言通过。Windows 核心定向测试通过 53 项，另行通过隔离桌面浮层测试和静态画面硬件编码器码率切换测试。直连与流控测试通过 52 项。未运行用户桌面的 `live_pointer`。新增用例模拟连续 11 次转向和停顿，用户已反馈修复版在原场景下正常。
+
+2026-12-17，IN03 / D22 / A20。被控端用窗口命中、单点裁剪及持续回中判断准心浮层下的游戏捕获。控制端保留最后一键松开后的短暂确认期。调试包中的 `host-video.jsonl` 增加 `video.mouse`，记录状态、当前判断依据、是否穿透浮层、切换次数与最近切换原因。控制端的 `mouse-auto-relative` 和 `mouse-auto-desktop` 可用于比对时间。修正调试模式的服务状态推送和重启后控制台、配置路径的传递。
+
+验证使用 `cargo test --locked --manifest-path client/src-tauri/Cargo.toml --features winui-host --lib -- --test-threads=1 host::capture::dxgi::tests host::input::windows::tests host::cursor::tests host::pipeline::diagnostics::tests diagnostics_status`，另以 `--ignored layered_reticle_hit_test_on_private_desktop` 验证真实 Win32 窗口穿透。测试构造了前台切换序列，未切换用户的输入桌面。实机游戏和特定准心工具仍待双机复核。规格检查保留原有 27 项源码摘要差异。
+
+2026-12-17，CC03 和 CON04。设备保存确认已按 TOML 回读语义比较。Windows 硬件编码器在用户调整码率上限后重建。运行 `cargo test --locked --manifest-path client/src-tauri/Cargo.toml --features winui-host --lib -- --include-ignored --nocapture --test-threads=1 bitrate_limit_readback changing_bitrate_restarts device_save_confirmation`，三项通过。
+
+在本机 NVIDIA RTX 4070 Ti SUPER 上用同一组合成画面测试 8 → 2 Mbps。直接修改参数后，AV1、HEVC、H.264 的平均设置均回读 2 Mbps，峰值设置仍为 8 Mbps。按 30 fps 排除首秒后，后两秒的视频载荷折算分别为 7.995、7.902、8.000 Mbps。新建编码器后两项参数均回读 2 Mbps，载荷折算分别为 1.646、1.834、1.707 Mbps。另用静态帧在同一条编码管线中测试 8 → 2 → 6 Mbps，三种格式都输出了序号连续的关键帧。上述测试不含真实网络传输和双机 UI 操作。
+
+2026-12-17，IN01/IN03（D22）修复右键按住时的左键点击和自动模式误退。WinUI 处理组合按键的中间变化，Windows 被控端记住同一前台窗口的游戏捕获状态。诊断启用时，可从 `mouse-auto-relative`、`mouse-auto-desktop` 和 `mouse-relative-capture-failed` 区分状态变化与本机捕获失败。模型覆盖右键瞄准时连续开火、交叉松键、跨界拖动、激活点击、菜单短暂显示和恢复视角。双机实测还需分别覆盖 WinUI 画面和原生子窗口，检查游戏菜单、截图选区与多屏切换。
+
+2026-12-17，SET08/LIFE02/SHELL01/A39 补充用户控制的调试日志规格。设置开关确认后立即重启控制端，当前出站桌面和终端会话断开。被控 Windows 服务保持运行并动态切换视频日志。控制端 ZIP 导出按白名单收录显示切换、网络路径和主机视频记录，按调试开始时间过滤。文件夹选择器依据 [Microsoft FolderPicker 文档](https://learn.microsoft.com/en-us/windows/apps/develop/files/using-file-folder-pickers) 使用 `Microsoft.Windows.Storage.Pickers.FolderPicker(AppWindow.Id)` 初始化。已将服务状态、取消/重启失败、日志路径及导出失败写入设置、生命周期和验收规格。代码测试覆盖 ZIP 白名单、起始时间筛选、既有文件保护和空结果处理，真实服务权限及安装目录导出仍须现场验收。
+
+同日补充游戏菜单和背包检测。验证包括 Win / Alt+Tab 切走再返回、同窗口显示菜单、无固定快捷键的自绘背包光标、物品经过中心和停在中心，以及快速转身和触控抑制。按键仅可缩短等待，能否切换由被控端的光标和窗口状态决定。详见 D22。上述为模拟状态序列，真实游戏的菜单和操作延迟尚未验证。
+
+本轮从仓库根目录运行以下验证。规格检查前后均有相同的 26 项历史源码摘要差异，未改动基线。
+
+- `dotnet run --project client-windows/tests/ModelTests/ModelTests.csproj -c Release` 通过 557 项断言。
+- `cargo test --locked --manifest-path client/src-tauri/Cargo.toml --features winui-host --lib -- host::capture::dxgi::tests host::input::windows::tests host::cursor::tests` 通过 27 项，跳过现场鼠标测试 `live_pointer`。
+- `pwsh -NoProfile -File client-windows/build.ps1 -InputModelsOnly -Public -Core -BuildRoot ..\.airhand-build\mouse-menus-20261217` 完成 Debug 构建，原生输入测试通过，未向系统注入鼠标事件。
+
+2026-12-17，调试日志与服务诊断本轮验证。Windows Debug 构建通过，0 warnings；ModelTests 563 项通过；针对诊断的 Rust 测试 7 项通过。规格检查报告 27 项源码摘要差异，其中 26 项为原有漂移，另有 `client/src-tauri/src/status.rs`；未改基线。
+
+2026-12-15，CON02/CON04 新增「临时控制」（D29）。连接卡片使用 WinUI 原生 ToggleSwitch，轨道尺寸依据 Microsoft.WindowsAppSDK.WinUI 1.8.260803003 的 `Themes/generic.xaml` 中的 `DefaultToggleSwitchStyle`。中英文切换、656 DIP 宽度下的排列与开关复位由 `--verify-console-startup` 验证。离屏导航测试先展开画质选项再选择预设，99 项断言通过，覆盖 720、900、950、1200 DIP 和浅深主题。Rust 单测用模拟会话检查新设备和已有设备的保存分支。双机断线重连尚待实测。
+
+2026-12-14 更新 SES01。WinUI 连接详情默认展示会话摘要，媒体码率分项、编码能力和耗时可展开查看。详情卡与指标悬浮卡按当前媒体路径显示 `直连 · QUIC/UDP` 或 `中转 · QUIC/UDP`。详见 [SES01](04-session-and-control-center.md#ses01-独立操控窗口) 与 [D24](07-conflicts-and-decisions.md#d24-ses01-远控窗口标准-32-dip-标题栏渐进指标与悬浮摘要2026-12-08)。
+
+Release 构建通过，529 项模型断言通过。浅色和深色会话各通过 264 项离屏断言，覆盖详情默认折叠、展开后查看采样分项，以及卡片打开期间从直连切到中转。这里的路径切换使用模拟媒体统计。规格检查仍报告已有的 26 项历史源码摘要差异。
+
+2026-12-14，SET02 的界面语言已接入 WinUI 3。在控制台「设置 → 外观 → 界面语言」可选跟随系统、简体中文或 English，选择保存在当前 Windows 用户的 WinUI 偏好中。跟随系统时，中文 Windows 显示中文，其他显示语言使用英文。切换会更新控制台、已打开的会话、终端和托盘。远端设备名、终端输出和底层诊断详情保留原文。
+
+本次改动前后运行 `check-spec.mjs`，均报告同一组 26 项历史源码摘要差异。控制台从中文切到英文再切回中文的验证使用自包含 Release 程序，并检查控制码、配对码和自定义 90 fps 草稿。
+
 2026-12-10 CON07 快照回归修复。设备详情重建时直接使用本次创建的布局元素挂载已解码快照，并按页面代际丢弃过期绘制结果。Release 和 504 项模型断言通过，升级包归档与 SHA-256 已校验。双设备切换的离屏用例因桌面活动保护尚未运行。
 
 2026-12-10 六期（C14、UPD01）已实施。Windows Release 自包含发布 .NET 10 x64，NSIS 保留 WebView2 首装检测。设置页通过按钮手动查询 GitHub Releases，构建时可覆盖更新仓库。Release 构建、原生输入模型、504 项 C# 模型断言、安装包服务入口自检、归档及 SHA-256 检查通过。干净系统安装、覆盖升级与界面点击待验证。规范检查仍报告既有旧源码基线漂移。构建入口见[安装包构建指南](../../client-windows/Windows安装包构建指南.md)。
@@ -212,12 +248,15 @@ node docs/windows-winui3/scripts/check-spec.mjs
 | 阶段 | 当前状态 | 已有证据 | 下一步 |
 |---|---|---|---|
 | 规格与交接 | 原始规格与交接完成；实施证据已另记10，旧版实机基线待采集 | 历史源摘要；新增原型GUI截图/验证，不含性能对照 | 依据10继续，保持历史基线 |
+| M3、M4 / CON04、CC03 | 设备保存确认与会话中修改码率 | 配置往返、三种 NVIDIA 硬件编码格式和同一管线连续切换通过 | 双机检查码率变化、画面恢复和重连后偏好 |
+| M3 / CON02、CON04 | D29 临时控制接入桌面、终端和重连 | Release 构建、535 项模型断言、7 项 Windows 核心单测、中英文启动检查通过 | A05 双机复核并核对临时会话前后的设备列表 |
 | M0 | 独立工程/锁定构建与工具链已落实；旧版截图/性能基线未补齐 | .NET10/WinUI/MSVC编译、原生/现有回归；详见10 | 补旧/新同机基线，保持独立构建边界 |
-| M1 | 输入/真实连接/设备恢复已接入。2026-12-10 修复自动鼠标在游戏捕获与桌面定位之间的转换 | 自带核心真实视频、输入到隔离注入器、设备恢复、取消与代际，见11。自动鼠标回归见D22 | 补双机游戏视角、实体输入、DPI/多屏、长期性能 |
+| M1 | 输入/真实连接/设备恢复已接入。2026-12-17 补全鼠标组合按键，稳定自动模式的游戏捕获 | 自带核心真实视频、输入到隔离注入器、设备恢复、取消与代际，见11。组合按键和自动鼠标回归见D22 | 补双机游戏视角、实体输入、DPI/多屏、长期性能 |
 | M2 | 同进程C ABI/配置身份服务门面已接；仍有旧Tauri编译依赖 | core整数句柄/缓冲区；原数据复用，见11 | 渐进拆分和完整异步/服务边界 |
-| M3–M5 | D17/D18/D19保持；补本地显示/滚动、剪贴板/文件、工具、防窥、原生状态；全量未齐 | 14记录291模型、85码流/界面、42导航、浅深窄菜单及127项顶栏检查。2026-12-10 简化 D24 悬浮性能行，Release 构建和 510 项模型断言通过，离屏界面检查因桌面活动暂停 | 按14差异矩阵补设备/输入/同步等；C23双机性能、完整DPI/物理输入/关闭矩阵仍缺 |
+| M3 / SET02 | 中英文可即时切换并保存，控制台连接草稿随切换保留 | x64 Release 构建、522 项模型断言、控制台双向切换检查、260 项会话顶栏离屏断言、终端普通和高对比度浏览器测试通过 | 双机远控中的语言切换待实测 |
+| M3–M5 | D17/D18/D19保持；补本地显示/滚动、剪贴板/文件、工具、防窥、原生状态；全量未齐。D24 连接详情已精简，详情卡和悬浮卡标注媒体协议 | 14记录291模型、85码流/界面、42导航、浅深窄菜单及127项顶栏检查。2026-12-10 简化 D24 悬浮性能行，Release 构建和 510 项模型断言通过，离屏界面检查因桌面活动暂停 | 按14差异矩阵补设备/输入/同步等；C23双机性能、完整DPI/物理输入/关闭矩阵仍缺 |
 | M6 | 用户已选D06阶段终端WebView2/xterm；真PTY/Unicode/流控/多终端子集通过 | 25,000行约1.75MB消费ACK、同设备两终端加桌面独立关闭 | IME/选择/剪贴板/恢复全GUI矩阵；后续原生替换 |
-| M7 | 正式发布切换未开始 | 旧安装器/服务/驱动路径保留 | C14及完整升级/注销/失败验收 |
+| M7 | 正式发布切换未开始。WinUI 托盘支持单击打开控制台与悬停查看被控状态。右键菜单提供「打开控制台」「断开连接」「退出」，设置的「本机」卡片提供「停止共享」及「允许远程终端」 | 托盘实现见 [D28](07-conflicts-and-decisions.md#d28-shell01-托盘单击与状态提示2026-12-15)。旧安装器/服务/驱动路径保留 | C14及完整升级/注销/失败验收 |
 
 后续agent按实际结果更新本表；不要将读完文档或创建模板视为阶段全部完成。
 

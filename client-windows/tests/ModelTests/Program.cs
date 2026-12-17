@@ -3,6 +3,64 @@ using System.Text.Json;
 int checks = 0;
 void Check(bool condition, string message) { ++checks; if (!condition) throw new Exception(message); }
 {
+    var chineseWindows = new System.Globalization.CultureInfo("zh-TW");
+    var otherWindows = new System.Globalization.CultureInfo("de-DE");
+    Check(L.Resolve(null, chineseWindows) == L.Chinese && L.Resolve("unknown", otherWindows) == L.English,
+        "missing and unrecognized preferences follow the Windows UI language");
+    Check(L.Resolve(L.English, chineseWindows) == L.English && L.Resolve(L.Chinese, otherWindows) == L.Chinese,
+        "explicit language takes precedence over the Windows UI language");
+    L.Apply(L.Chinese);
+    var server = new ServerConnectionStatus("disconnected", "certMismatch");
+    var savedQuality = ConnectionQuality.Presets[1];
+    string settingsJson = JsonSerializer.Serialize(savedQuality);
+    int changes = 0;
+    void CountChange() => changes++;
+    L.Changed += CountChange;
+    L.Apply(L.English);
+    L.Apply(L.English);
+    Check(changes == 1 && server.Caption == "Server certificate mismatch" && savedQuality.DisplayName == "Balanced",
+        "switching to English updates existing models exactly once");
+    Check(JsonSerializer.Serialize(savedQuality) == settingsJson, "language changes leave persisted quality settings intact");
+    Check(L.Format("{1} · {0}", "{0} · {1}", "A", "B") == "A · B", "English placeholders retain their order");
+    L.Apply(L.Chinese);
+    Check(changes == 2 && server.Caption == "服务器证书不匹配" && savedQuality.DisplayName == "均衡",
+        "switching back to Chinese updates the same models");
+    L.Changed -= CountChange;
+}
+{
+    const string target = "123456";
+    var temporary = new TemporaryControl(target);
+    var initialStream = ConnectionQuality.Presets[0].StreamSettings(false);
+    JsonElement Desktop(TemporaryControl? current, bool fresh = false, bool retry = false) =>
+        JsonSerializer.SerializeToElement(TemporaryControl.Request(3, target, current, "654321", fresh, retry, initialStream, true));
+    var first = Desktop(temporary);
+    var options = first.GetProperty("options");
+    Check(first.GetProperty("temporary").GetBoolean() && options.GetProperty("pairing").GetString() == "654321" &&
+        options.GetProperty("resume").ValueKind == JsonValueKind.Null && options.GetProperty("privacy").GetBoolean() &&
+        options.GetProperty("settings").GetProperty("fps").GetInt32() == ConnectionQuality.Presets[0].Fps,
+        "temporary desktop starts with the supplied pairing and stream settings");
+    using (var document = JsonDocument.Parse("""{"hostKey":"test-host","resume":[1,2,3]}"""))
+        temporary.Connected(document.RootElement);
+    var retry = Desktop(temporary, retry: true);
+    var retryOptions = retry.GetProperty("options");
+    Check(retry.GetProperty("temporary").GetBoolean() && retry.GetProperty("autoRetry").GetBoolean() &&
+        retryOptions.GetProperty("pairing").ValueKind == JsonValueKind.Null && retryOptions.GetProperty("hostKey").GetString() == "test-host" &&
+        retryOptions.GetProperty("resume").GetArrayLength() == 3, "temporary retry keeps only its own in-memory resume and identity");
+    var fresh = Desktop(temporary, fresh: true).GetProperty("options");
+    Check(fresh.GetProperty("pairing").GetString() == "654321" && fresh.GetProperty("resume").ValueKind == JsonValueKind.Null &&
+        fresh.GetProperty("hostKey").GetString() == "test-host", "fresh pairing replaces resume without dropping the identity");
+    var terminal = JsonSerializer.SerializeToElement(TemporaryControl.Request(4, target, new TemporaryControl(target), null, false));
+    Check(terminal.GetProperty("temporary").GetBoolean() && terminal.GetProperty("options").GetProperty("terminal").GetBoolean() &&
+        terminal.GetProperty("options").GetProperty("resume").ValueKind == JsonValueKind.Null,
+        "a terminal for the same code does not inherit the desktop's temporary session");
+    var normal = Desktop(null);
+    Check(!normal.GetProperty("temporary").GetBoolean() && normal.GetProperty("options").GetProperty("hostKey").ValueKind == JsonValueKind.Null &&
+        normal.GetProperty("options").GetProperty("resume").ValueKind == JsonValueKind.Null, "next normal connection has no temporary credentials");
+    temporary.Reset();
+    Check(Desktop(temporary).GetProperty("options").GetProperty("resume").ValueKind == JsonValueKind.Null,
+        "ending or repairing a temporary session forgets its resume token");
+}
+{
     const int width = 96, height = 101;
     var stripes = new byte[width * height * 4];
     for (int i = 0; i < width * height; i++)
@@ -116,10 +174,12 @@ monitors.Request(0); monitors.Read(System.Text.Json.JsonSerializer.SerializeToEl
 Check(monitors.Pending is null && monitors.Current == 1 && monitors.Caption == "显示器 1/1", "unplugged pending display was not cancelled");
 monitors.Reset(); Check(monitors.Displays.Length == 0 && monitors.Current is null, "reconnect reused stale monitor metadata");
 var media = new SessionTelemetry(); Check(media.Direct is null && media.Link == "协商中" && media.LossImpactPercent is null && media.LossSummary == "—", "relay/loss state was invented before telemetry");
+media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames = 0, fps = 0, kbps = 0, width = 0, height = 0, direct = false }));
+Check(media.Direct is null && media.Link == "协商中", "the initial route stays unknown before the first video frame");
 media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { fps = 10, kbps = 530, rttMs = 15, stallPct = 2.4, width = 1920, height = 1080, direct = false }));
-Check(media.Link == "中转" && media.Statistics.Contains("530 kbps") && media.Resolution == "1920 × 1080" && media.LossSummary == "2.4%", "actual relayed media statistics or packet-loss impact were hidden or mis-scaled");
-media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { fps = 60, kbps = 8000, videoKbps = 6000, rttMs = (double?)null, stallPct = 0d, width = 2560, height = 1440, direct = true }));
-Check(media.Link == "直连" && media.Statistics.Contains("接收总 8.0 Mbps") && media.Statistics.Contains("视频 6.0 Mbps") && media.Statistics.EndsWith("—") && media.LossSummary == "0%", "direct path transition/unknown RTT/zero packet-loss impact was misrepresented, or video/total bitrate were not distinguished");
+Check(media.Link == "中转 · QUIC/UDP" && media.Statistics.Contains("530 kbps") && media.Resolution == "1920 × 1080" && media.LossSummary == "2.4%", "legacy relayed samples still identify the transport and expose statistics and packet-loss impact");
+media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames = 3, fps = 60, kbps = 8000, videoKbps = 6000, rttMs = (double?)null, stallPct = 0d, width = 2560, height = 1440, direct = true }));
+Check(media.Link == "直连 · QUIC/UDP" && media.Statistics.Contains("接收总 8.0 Mbps") && media.Statistics.Contains("视频 6.0 Mbps") && media.Statistics.EndsWith("—") && media.LossSummary == "0%", "direct path transition/unknown RTT/zero packet-loss impact was misrepresented, or video/total bitrate were not distinguished");
 media.ReadEncoder(System.Text.Json.JsonSerializer.SerializeToElement(new { codec = "h265", hardware = true, name = "actual-encoder" }));
 Check(media.Encoder == "H.265 · 硬件编码" && media.EncoderName == "actual-encoder", "requested codec replaced the actual encoder metadata");
 Check(SessionTelemetry.FormatDeviceSummary("办公室电脑", "DESKTOP-WORK") == "办公室电脑（DESKTOP-WORK）" &&
@@ -128,11 +188,14 @@ Check(SessionTelemetry.FormatDeviceSummary("办公室电脑", "DESKTOP-WORK") ==
 string hoverSummary = media.FormatHoverSummary("办公室电脑", "DESKTOP-WORK", "123 456");
 Check(hoverSummary.Contains("设备：办公室电脑（DESKTOP-WORK）") &&
       hoverSummary.Contains("连接码：123 456") &&
-      hoverSummary.Contains("连接方式：直连") &&
+      hoverSummary.Contains("连接方式：直连 · QUIC/UDP") &&
       hoverSummary.Split('\n').Contains("性能：60 FPS · 8Mbps · —ms") &&
       hoverSummary.Contains("编码方式：H.265 · 硬件编码") &&
       hoverSummary.Contains("丢包影响：0%"),
       "metrics hover summary omitted one of the six required session fields");
+media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames = 4, fps = 60, kbps = 8000, width = 2560, height = 1440 }));
+Check(media.Direct is null && media.Link == "协商中", "a sample without a route does not retain the last reported transport");
+media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames = 5, fps = 60, kbps = 8000, width = 2560, height = 1440, direct = true, stallPct = 1d }));
 media.Reset(); Check(media.Direct is null && media.Link == "协商中" && media.LossImpactPercent is null && media.LossSummary == "—", "reconnect retained a stale direct/relay or packet-loss state");
 Check(SessionChromeLayout.TitleHeight == 40 && SessionChromeLayout.TabViewHeight == 35 &&
     SessionChromeLayout.CaptionButtonWidth == 46, "the 40 DIP session titlebar fits the 35 DIP tab strip and 46 DIP window buttons");
@@ -266,6 +329,24 @@ progressTrace.Note(12, 0, 0, false, true);
 progressTrace.Note(12, 1, 7, false, false);
 Check(progressTrace.Stream0 == new VideoPacketProgress(2, 1, 1, 0, uint.MaxValue) &&
     progressTrace.Stream1 == new VideoPacketProgress(1, 0, 0, 7, null), "video evidence distinguishes received, queued and fenced packets across routes, sequence wrap and warm streams");
+progressTrace.NoteBatch(12, 1, 10, 3, 2, 9, 0);
+Check(progressTrace.Stream1 == new VideoPacketProgress(4, 2, 0, 10, 9) && progressTrace.Stream1.Rejected == 2,
+    "a batch ending with a rejected packet preserves its earlier presenter admissions and their sequence");
+Check(progressTrace.RejectionsDue(46_500, 2) && !progressTrace.RejectionsDue(47_000, 3) &&
+    progressTrace.RejectionsDue(48_500, 3) && !progressTrace.RejectionsDue(50_500, 3), "rejection samples are bounded and report new activity only");
+Check(progressTrace.ObservePipeline(50_000, 0, 1, 2, 1, 1, 1, 1) is null &&
+    progressTrace.ObservePipeline(90_000, 0, 1, 2, 1, 1, 1, 1) is null,
+    "a static desktop without new frames does not count as stalled");
+Check(progressTrace.ObservePipeline(90_250, 0, 1, 2, 1, 2, 1, 1) is null &&
+    progressTrace.ObservePipeline(91_750, 0, 1, 2, 1, 2, 1, 1) is null &&
+    progressTrace.ObservePipeline(92_000, 0, 1, 2, 1, 3, 1, 1) == "video-decode-stalled" &&
+    progressTrace.ObservePipeline(92_000, 0, 1, 2, 1, 4, 1, 1) is null,
+    "continued admission without decode output reports one stall after the grace period and ignores a delayed metadata tail");
+Check(progressTrace.ObservePipeline(92_250, 0, 1, 2, 1, 4, 4, 1) is null &&
+    progressTrace.ObservePipeline(93_750, 0, 1, 2, 1, 4, 4, 1) == "video-present-stalled" &&
+    progressTrace.ObservePipeline(94_000, 0, 1, 3, 1, 4, 0, 0) is null &&
+    progressTrace.ObservePipeline(96_000, 0, 1, 3, 1, 4, 0, 0) is null,
+    "decode output without a presentation is distinguished and a new epoch clears prior evidence");
 await diskLog.Ready.WaitAsync(TimeSpan.FromSeconds(5));
 Check(diskLog.Failure is null && File.Exists(diskLog.FilePath), "asynchronous switch log did not create its file");
 var sampleSurface = new VideoSurfaceProgress(17, 3, true, 2, 2, true, true, true, 1, 640, 360, 3, 3, 40, 43, 0, 0,
@@ -293,6 +374,7 @@ using (var progressRecord = JsonDocument.Parse(logLines[1]))
     Check(row.GetProperty("phase").GetString() == "video-progress" && row.GetProperty("target").ValueKind == JsonValueKind.Null &&
         row.GetProperty("displayed").GetProperty("swapChainAttached").GetBoolean() &&
         row.GetProperty("displayed").GetProperty("freshFramePresents").GetUInt64() == 40 &&
+        row.GetProperty("displayed").GetProperty("decodedFrames").GetUInt64() == 40 &&
         row.GetProperty("displayed").GetProperty("presentsIncludingRedraw").GetUInt64() == 43 &&
         row.GetProperty("displayed").GetProperty("geometrySubmitted").GetUInt64() == 12 &&
         row.GetProperty("displayed").GetProperty("geometryApplied").GetUInt64() == 11 &&
@@ -311,6 +393,60 @@ await using (var badLog = new DisplaySwitchLog(Path.Combine(logBlocker, "child")
     badLog.Record(switchRecords[0]);
 }
 File.Delete(diskLog.FilePath); File.Delete(logBlocker); Directory.Delete(logTestDirectory);
+{
+    string archiveTestRoot = Path.Combine(Path.GetTempPath(), "airhand-diagnostic-archive-test-" + Guid.NewGuid().ToString("N"));
+    string controllerLogs = Path.Combine(archiveTestRoot, "controller");
+    string hostLogs = Path.Combine(archiveTestRoot, "host");
+    Directory.CreateDirectory(controllerLogs); Directory.CreateDirectory(hostLogs);
+    DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+    string displayName = $"display-switch-{nowUtc:yyyyMMdd-HHmmss-fff}-p7-{Guid.NewGuid():N}.jsonl";
+    string displayPath = Path.Combine(controllerLogs, displayName);
+    string networkPath = Path.Combine(controllerLogs, "network-path-12345-p7.jsonl");
+    string hostPath = Path.Combine(hostLogs, "host-video.jsonl");
+    string currentUtc = JsonSerializer.Serialize(new { schema = 1, timestampUtc = nowUtc, phase = "current-controller-record" });
+    string oldUtc = JsonSerializer.Serialize(new { schema = 1, timestampUtc = nowUtc.AddDays(-1), phase = "old-controller-record" });
+    string currentMs = JsonSerializer.Serialize(new { schema = 1, timestampMs = nowUtc.ToUnixTimeMilliseconds(), phase = "current-network-record" });
+    string oldMs = JsonSerializer.Serialize(new { schema = 1, timestampMs = nowUtc.AddDays(-1).ToUnixTimeMilliseconds(), phase = "old-network-record" });
+    string hostRecord = JsonSerializer.Serialize(new { schema = 1, timestampMs = nowUtc.ToUnixTimeMilliseconds(), phase = "current-host-record" });
+    await File.WriteAllLinesAsync(displayPath, [oldUtc, currentUtc]);
+    await File.WriteAllLinesAsync(networkPath, [oldMs, currentMs]);
+    await File.WriteAllTextAsync(hostPath, hostRecord);
+    await File.WriteAllTextAsync(Path.Combine(controllerLogs, "config.toml"), "private-config-marker");
+    await File.WriteAllTextAsync(Path.Combine(controllerLogs, "unrecognized.jsonl"), "unrecognized-marker");
+    string archivePath = Path.Combine(archiveTestRoot, "selected", "selected.zip");
+    DateTimeOffset cutoff = nowUtc.AddHours(-1);
+    string exportedPath = await DiagnosticArchive.ExportAsync(archivePath, controllerLogs, hostLogs, cutoff);
+    Check(exportedPath == Path.GetFullPath(archivePath) && File.Exists(exportedPath), "diagnostic export did not return its created ZIP path");
+    using (var archive = System.IO.Compression.ZipFile.OpenRead(exportedPath))
+    {
+        string[] entries = archive.Entries.Select(entry => entry.FullName).Order().ToArray();
+        Check(entries.SequenceEqual(new[] { $"controller/{displayName}", "controller/network-path-12345-p7.jsonl", "host/host-video.jsonl", "manifest.json" }.Order()),
+            "diagnostic export included an unknown file or omitted an allowlisted source");
+        using var displayReader = new StreamReader(archive.GetEntry("controller/" + displayName)!.Open());
+        using var networkReader = new StreamReader(archive.GetEntry("controller/network-path-12345-p7.jsonl")!.Open());
+        using var hostReader = new StreamReader(archive.GetEntry("host/host-video.jsonl")!.Open());
+        using var manifestReader = new StreamReader(archive.GetEntry("manifest.json")!.Open());
+        string displayText = await displayReader.ReadToEndAsync();
+        string networkText = await networkReader.ReadToEndAsync();
+        string hostText = await hostReader.ReadToEndAsync();
+        string manifestText = await manifestReader.ReadToEndAsync();
+        Check(displayText.Contains("current-controller-record") && !displayText.Contains("old-controller-record") &&
+            networkText.Contains("current-network-record") && !networkText.Contains("old-network-record") && hostText.Contains("current-host-record"),
+            "diagnostic export did not filter both supported timestamp formats");
+        Check(!manifestText.Contains("private-config-marker") && !manifestText.Contains("unrecognized-marker") && manifestText.Contains("sinceUtc"),
+            "diagnostic manifest included private file contents or omitted the selected time range");
+    }
+    bool noOverwrite = false;
+    try { await DiagnosticArchive.ExportAsync(archivePath, controllerLogs, hostLogs, cutoff); }
+    catch (IOException) { noOverwrite = true; }
+    Check(noOverwrite && File.Exists(archivePath), "diagnostic export overwrote or removed an existing ZIP");
+    string emptyPath = Path.Combine(archiveTestRoot, "empty.zip");
+    bool emptyRangeReported = false;
+    try { await DiagnosticArchive.ExportAsync(emptyPath, controllerLogs, hostLogs, nowUtc.AddDays(1)); }
+    catch (InvalidOperationException error) { emptyRangeReported = error.Message.Contains("时间范围") || error.Message.Contains("time range"); }
+    Check(emptyRangeReported && !File.Exists(emptyPath), "an empty selected time range left an unusable archive");
+    Directory.Delete(archiveTestRoot, recursive: true);
+}
 var visibleSurface = new object(); var candidateSurface = new object(); var replacementSurface = new object();
 var handoff = new VideoHandoffState<object>(visibleSurface);
 Check(ReferenceEquals(handoff.Target, visibleSurface) && !handoff.HasCandidate && handoff.Owned.Length == 1, "initial video container ownership is not singular");
@@ -557,20 +693,119 @@ Check(cursorState.Read(cachedCursor) && ReferenceEquals(firstShape, cursorState.
 cachedCursor[1] = 0; Check(cursorState.Read(cachedCursor) && !cursorState.Visible, "hidden remote cursor did not update automatic mode authority");
 {
     var policy = new SessionInputPolicy();
-    policy.UpdateAutomaticRelative(false, buttonsHeld: true);
+    var edges = new List<(int Button, bool Down)>();
+    void Send(int button, bool down) => edges.Add((button, down));
+    void Move(uint mask, long nowMs)
+    {
+        if (policy.HasButtonChangeOnMove(mask)) policy.ForwardButtons(mask, nowMs, Send);
+    }
+    Move(2, 0);
+    Check(!policy.TrackingClick && edges.Count == 0, "dragging into the picture must not manufacture a button press");
+    policy.ForwardButtons(2, 0, Send);
+    policy.ObserveCursor(false, 0);
     Check(policy.CanSendAbsolute(policy.AutomaticRelative), "a software cursor must allow absolute drag");
-    policy.UpdateAutomaticRelative(true, buttonsHeld: true);
+    policy.ObserveCursor(true, 10);
     policy.OnRemoteCursorChanged(false, policy.AutomaticRelative, foregroundAndActive: true);
     Check(policy.AutomaticRelative && !policy.RelativeClickRequired, "a held game camera button must switch to relative immediately");
     Check(!policy.CanSendAbsolute(policy.AutomaticRelative), "game capture must suppress absolute moves during the handoff");
-    policy.UpdateAutomaticRelative(false, buttonsHeld: true);
-    Check(policy.AutomaticRelative, "a visible cursor must not interrupt a held relative drag");
-    policy.UpdateAutomaticRelative(false, buttonsHeld: false);
-    Check(policy.CanSendAbsolute(policy.AutomaticRelative), "releasing the last button must restore desktop pointing");
+    policy.ObserveCursor(false, 20);
+    Move(3, 100); Move(3, 200); Move(2, 300); Move(3, 500); Move(2, 700);
+    Check(!policy.TryReturnToDesktop(900) && policy.AutomaticRelative && policy.MouseButtons == 2,
+        "two shots with the right button held must keep the camera locked past the deadline");
+    policy.ForwardButtons(0, 901, Send);
+    Check(edges.SequenceEqual([(1, true), (0, true), (0, false), (0, true), (0, false), (1, false)]),
+        "right-held shots must reach the peer independently, including both left releases");
+    Check(!policy.TryReturnToDesktop(1020) && !policy.CanSendAbsolute(policy.AutomaticRelative),
+        "the final release must retain relative input briefly when the visibility deadline already elapsed");
+    Check(policy.TryReturnToDesktop(1021) && policy.CanSendAbsolute(policy.AutomaticRelative),
+        "the deferred desktop transition must finish without a new cursor packet");
+    edges.Clear();
+    policy.ForwardButtons(1, 1030, Send);
+    Move(3, 1031); Move(2, 1032); Move(6, 1033); Move(30, 1034); Move(14, 1035); Move(10, 1036); Move(2, 1037); Move(0, 1038);
+    Check(edges.SequenceEqual([(0, true), (1, true), (0, false), (2, true), (3, true), (4, true),
+        (4, false), (2, false), (3, false), (1, false)]), "reverse release and five-button chords must preserve all changes");
+    policy.ForwardButtons(2, 1040, Send);
+    policy.OnInputReleased(false, false);
+    Move(3, 1041);
+    Check(!policy.TrackingClick && edges.Count == 11, "capture loss must cancel a chord without re-pressing on stale motion");
+
+    policy.ObserveCursor(true, 1100);
+    policy.ObserveCursor(false, 1110);
+    policy.ObserveCursor(true, 1270);
+    Check(!policy.TryReturnToDesktop(1300) && policy.AutomaticRelative, "a brief visible cursor must cancel its pending desktop return");
+    policy.ObserveCursor(false, 1400);
+    policy.ObserveCursor(false, 1600);
+    Check(!policy.TryReturnToDesktop(1649) && policy.TryReturnToDesktop(1650),
+        "a sustained visible cursor must exit on time even when the shape changes");
+    policy.ObserveCursor(true, 1700);
+    policy.ObserveCursor(false, 1710);
+    policy.ForwardButtons(1, 1711, Send);
+    policy.ForwardButtons(0, 1720, Send);
+    Check(policy.DesktopDueMs == 1960 && !policy.TryReturnToDesktop(1720), "an early release must keep the longer visible deadline");
+    policy.OnModeChanged();
+    policy.ObserveCursor(true, 1850);
+    Check(!policy.TryReturnToDesktop(2000) && policy.AutomaticRelative, "a previous mode's timer must not unlock the next capture");
     policy.OnLocalEscapeRelease(true);
-    policy.UpdateAutomaticRelative(true, buttonsHeld: false);
+    policy.ObserveCursor(true, 2010);
     policy.OnRemoteCursorChanged(false, true, foregroundAndActive: true);
     Check(policy.RelativeClickRequired && policy.HoverSuppressed, "visibility changes must not undo an explicit release");
+    policy.OnRelativeLockFailed();
+    Check(!policy.CanHoverAcquire(false, true, true, false, true, 0) && !policy.CanSendAbsolute(policy.AutomaticRelative),
+        "capture failure must keep automatic game input off the absolute path and wait for deliberate reacquisition");
+    Check(policy.OnMousePress(true, false, true, 2) == PointerPressAction.AcquireAndSwallow, "game activation must swallow its first click");
+    policy.OnKeyboardEnterAcquire();
+    Check(policy.SwallowingClick && !policy.HasButtonChangeOnMove(3) && !policy.HasButtonChangeOnMove(1),
+        "acquiring the native owner must not forward part of an activation chord");
+    Check(!policy.OnCapturedButtons(3, true, true, out _) && !policy.OnCapturedButtons(1, true, true, out _) && policy.SwallowingClick &&
+        !policy.OnCapturedButtons(0, true, true, out _) && !policy.TrackingClick, "activation ends when every button is up");
+    Check(policy.OnCapturedButtons(2, false, false, out bool leave) && !leave &&
+        policy.OnCapturedButtons(0, false, false, out leave) && leave, "outside a desktop drag only the final up should release ownership");
+    Check(policy.OnMousePress(true, true, true, 2) == PointerPressAction.AcquireAndForward, "the next game click must pass through");
+}
+{
+    var policy = new SessionInputPolicy();
+    policy.ObserveCursor(true, 0);
+    policy.OnPossibleRemoteMenu(100);
+    Check(!policy.TryReturnToDesktop(500), "a forwarded menu key by itself must not unlock the game");
+    policy.ObserveCursor(true, 550);
+    policy.ObserveCursor(false, 600);
+    Check(policy.DesktopDueMs == 680 && !policy.TryReturnToDesktop(679), "a confirmed menu must use the shorter visible interval");
+    policy.ForwardButtons(2, 690, (_, _) => { });
+    Check(!policy.TryReturnToDesktop(700), "menu opening during a camera drag must wait for the last button up");
+    policy.ForwardButtons(0, 701, (_, _) => { });
+    Check(!policy.TryReturnToDesktop(780) && policy.TryReturnToDesktop(781), "the final release must complete a visible menu transition after the shorter grace");
+
+    policy.ObserveCursor(true, 800);
+    policy.OnPossibleRemoteMenu(900);
+    policy.ObserveCursor(false, 1100);
+    policy.ObserveCursor(true, 1150);
+    Check(!policy.TryReturnToDesktop(1180), "hidden confirmation must still cancel a shorter desktop deadline");
+    policy.ObserveCursor(false, 1200);
+    policy.OnPossibleRemoteMenu(1210);
+    Check(policy.DesktopDueMs == 1450 && !policy.TryReturnToDesktop(1449), "an existing cursor deadline must not be shortened");
+    policy.ObserveCursor(true, 1450);
+    policy.OnPossibleRemoteMenu(1500);
+    policy.ObserveCursor(false, 2500);
+    Check(policy.DesktopDueMs == 2750, "an expired menu hint must use the ordinary visible interval");
+
+    policy.ObserveCursor(true, 2600);
+    policy.OnPossibleRemoteMenu(2650);
+    policy.OnInputReleased(true, true);
+    policy.ObserveCursor(false, 2700);
+    Check(policy.DesktopDueMs == 2950, "releasing input must discard a possible menu from the old capture");
+
+    policy.ObserveCursor(true, 3000);
+    policy.ForwardButtons(2, 3010, (_, _) => { });
+    policy.ObserveCursor(false, 3020);
+    policy.ForwardButtons(0, 3250, (_, _) => { });
+    Check(policy.DesktopDueMs == 3370, "the final release must also postpone a nearly expired transition");
+    policy.ForwardButtons(1, 3330, (_, _) => { });
+    Check(!policy.TryReturnToDesktop(3370), "pressing again before the deadline must retain relative input");
+    policy.ForwardButtons(0, 3390, (_, _) => { });
+    Check(policy.DesktopDueMs == 3510, "releasing the new press must allow another capture confirmation");
+    policy.ObserveCursor(true, 3470);
+    Check(policy.DesktopDueMs is null && !policy.TryReturnToDesktop(3510) && policy.AutomaticRelative,
+        "a resumed game capture during the release grace must discard the old visible sample");
 }
 cachedCursor[1] = 9; Check(cursorState.Read(cachedCursor) && cursorState.InFrame, "in-frame cursor was not distinguished from a local overlay");
 Check(cursorState.ShowLocalPointer(false, true) && !cursorState.ShowLocalPointer(false, false), "embedded cursor must respect the local cursor preference");

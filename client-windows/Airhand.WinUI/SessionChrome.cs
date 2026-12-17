@@ -10,8 +10,9 @@ namespace Airhand.WinUI;
 internal sealed partial class VideoWindow
 {
     private static TextBlock ChromeText(string text, bool secondary = false) => new() { Text = text, Style = (Style)Application.Current.Resources[secondary ? "SessionSecondaryTextStyle" : "SessionTextStyle"] };
-    private readonly TextBlock remoteName = new() { Text = "正在连接…", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap };
+    private readonly TextBlock remoteName = new() { Text = L.Text("正在连接…", "Connecting…"), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap };
     private string? reportedDeviceName;
+    private bool hasReportedDeviceName;
     private readonly TextBlock remoteCode = ChromeText("", true);
     private readonly StackPanel metricFields = new() { Orientation = Orientation.Horizontal, Spacing = SessionChromeLayout.MetricGap, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly TextBlock fpsField = MetricField(SessionChromeLayout.FpsWidth, "— FPS"), rateField = MetricField(SessionChromeLayout.RateWidth, "—Mbps"), rttField = MetricField(SessionChromeLayout.RttWidth, "—ms");
@@ -24,7 +25,7 @@ internal sealed partial class VideoWindow
         return field;
     }
     private readonly TextBlock encoderTag = ChromeText("", true);
-    private readonly TextBlock linkText = ChromeText("协商中");
+    private readonly TextBlock linkText = ChromeText(L.Text("协商中", "Negotiating"));
     private readonly SessionTelemetry telemetry = new();
     private string? connectionSafety;
     private Border? sessionMetrics;
@@ -40,7 +41,7 @@ internal sealed partial class VideoWindow
         Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
         return value;
     }
-    private readonly TextBlock overlayText = new() { Text = "正在连接远程设备…", FontSize = 15, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 320 };
+    private readonly TextBlock overlayText = new() { Text = L.Text("正在连接远程设备…", "Connecting to the remote device…"), FontSize = 15, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 320 };
     private readonly Grid sessionOverlay = new();
     private Grid? sessionToolbar;
     private Grid? sessionCaptionBackground;
@@ -52,8 +53,10 @@ internal sealed partial class VideoWindow
     private readonly Style controlMenuPresenterStyle = (Style)Application.Current.Resources["SessionControlMenuPresenterStyle"];
     private Button? controlCenterTrigger;
     private readonly BitmapIcon controlCenterIcon = Ui.Icon("wrench", 15);
-    private readonly TextBlock controlCenterLabel = ChromeText("控制中心");
+    private readonly TextBlock controlCenterLabel = ChromeText(L.Text("控制中心", "Control Center"));
     private MenuFlyout? controlCenterFlyout;
+    private Action? refreshOpenDetails;
+    private static double FullControlCenterWidth => L.IsChinese ? SessionChromeLayout.FullControlsWidth : SessionChromeLayout.FullControlsWidthEnglish;
     internal void PreviewControlCenter()
     {
         if (!Environment.GetCommandLineArgs().Contains("--ui-preview")) throw new InvalidOperationException("UI fixture only");
@@ -65,24 +68,52 @@ internal sealed partial class VideoWindow
         var grid = new Grid { RowSpacing = 4, ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
-        var rows = new (string Label, TextBlock Value)[]
-        {
-            ("设备", tipDeviceValue),
-            ("连接码", tipCodeValue),
-            ("连接方式", tipLinkValue),
-            ("性能", tipPerfValue),
-            ("编码方式", tipEncoderValue),
-            ("丢包影响", tipLossValue)
-        };
-        for (int i = 0; i < rows.Length; ++i)
+        var values = new[] { tipDeviceValue, tipCodeValue, tipLinkValue, tipPerfValue, tipEncoderValue, tipLossValue };
+        var labels = MetricLabels();
+        for (int i = 0; i < values.Length; ++i)
         {
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var label = Ui.Text(rows[i].Label, 12, muted: true);
+            var label = Ui.Text(labels[i], 12, muted: true);
             label.TextWrapping = TextWrapping.NoWrap;
             Grid.SetRow(label, i); grid.Children.Add(label);
-            Grid.SetRow(rows[i].Value, i); Grid.SetColumn(rows[i].Value, 1); grid.Children.Add(rows[i].Value);
+            Grid.SetRow(values[i], i); Grid.SetColumn(values[i], 1); grid.Children.Add(values[i]);
         }
         return grid;
+    }
+
+    private static string[] MetricLabels() =>
+    [
+        L.Text("设备", "Device"),
+        L.Text("连接码", "Access code"),
+        L.Text("连接方式", "Connection"),
+        L.Text("性能", "Performance"),
+        L.Text("编码方式", "Encoding"),
+        L.Text("丢包影响", "Packet loss")
+    ];
+
+    private void RefreshSessionChromeLanguage()
+    {
+        if (!hasReportedDeviceName) remoteName.Text = L.Text("正在连接…", "Connecting…");
+        controlCenterLabel.Text = L.Text("控制中心", "Control Center");
+        if (controlCenterTrigger is not null)
+        {
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(controlCenterTrigger, controlCenterLabel.Text);
+            ToolTipService.SetToolTip(controlCenterTrigger, controlCenterLabel.Text);
+        }
+        if (sessionIdentity is not null && hasReportedDeviceName)
+            ToolTipService.SetToolTip(sessionIdentity, SessionTelemetry.FormatDeviceSummary(remoteName.Text, reportedDeviceName));
+        if (metricsToolTip.Content is Grid card)
+        {
+            var labels = MetricLabels();
+            foreach (var label in card.Children.OfType<TextBlock>().Where(label => Grid.GetColumn(label) == 0))
+                label.Text = labels[Grid.GetRow(label)];
+        }
+        RefreshIdentityTooltip();
+        RefreshTransportTooltip();
+        encoderTag.Text = telemetry.Encoder;
+        if (chromeMenuOpen && controlCenterFlyout is { IsOpen: true } menu) menu.Hide();
+        RefreshDisplayChrome();
+        UpdateStatisticsDescription();
     }
 
     private Grid BuildRemoteChrome()
@@ -95,7 +126,7 @@ internal sealed partial class VideoWindow
         var chrome = new Grid { Padding = new Thickness(10, 0, 0, 0), ColumnSpacing = 6 };
         caption.Children.Add(chrome);
         chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        foreach (double width in new[] { -1, SessionChromeLayout.FullMetricsWidth, SessionChromeLayout.FullControlsWidth })
+        foreach (double width in new[] { -1, SessionChromeLayout.FullMetricsWidth, FullControlCenterWidth })
             chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = width < 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(width) });
         chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3 * SessionChromeLayout.CaptionButtonWidth) });
         var identityButton = new Button { Style = (Style)Application.Current.Resources["SubtleButtonStyle"], Height = SessionChromeLayout.ControlHeight, MinHeight = SessionChromeLayout.ControlHeight, MinWidth = 0,
@@ -126,17 +157,17 @@ internal sealed partial class VideoWindow
         metricsToolTip.Opened += (_, _) => metricsToolTip.RequestedTheme = chrome.ActualTheme;
         ToolTipService.SetToolTip(metrics, metricsToolTip);
         Grid.SetColumn(metrics, 2); chrome.Children.Add(metrics);
-        var trigger = controlCenterTrigger = Ui.Button("控制中心");
+        var trigger = controlCenterTrigger = Ui.Button(L.Text("控制中心", "Control Center"));
         var triggerContent = Ui.Row(controlCenterIcon, controlCenterLabel); triggerContent.Spacing = 6;
         trigger.Content = triggerContent;
         trigger.Height = trigger.MinHeight = SessionChromeLayout.ControlHeight; trigger.CornerRadius = new CornerRadius(5);
-        trigger.Width = SessionChromeLayout.FullControlsWidth; trigger.MinWidth = SessionChromeLayout.IconButtonWidth;
+        trigger.Width = FullControlCenterWidth; trigger.MinWidth = SessionChromeLayout.IconButtonWidth;
         trigger.HorizontalContentAlignment = HorizontalAlignment.Center; trigger.VerticalContentAlignment = VerticalAlignment.Center;
         trigger.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(trigger, 3); chrome.Children.Add(trigger);
         var flyout = controlCenterFlyout = new MenuFlyout { MenuFlyoutPresenterStyle = controlMenuPresenterStyle };
         flyout.Opening += (_, _) => { chromeMenuOpen = true; HideNativeViewport(); ReleaseInput(); BuildControlCenter(flyout); };
-        flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed) trigger.Focus(FocusState.Programmatic); UpdateNativeViewport(); };
+        flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed && activeWindow) trigger.Focus(FocusState.Programmatic); UpdateNativeViewport(); };
         trigger.Flyout = flyout;
         // Anchor the window buttons directly to the outer edge, independent of the tab and metric columns.
         caption.Children.Add(BuildSessionCaptionButtons());
@@ -203,22 +234,22 @@ internal sealed partial class VideoWindow
         }
         var display = Branch("displays", displays.MenuTitle, "display", SessionId != 0 && displays.Displays.Length > 0); PopulateDisplayMenu(display.Items);
         menu.Items.Add(display);
-        if (displays.Displays.Length > 1) menu.Items.Add(Action("切换下一个屏幕", "arrow-right", SelectNextDisplay));
+        if (displays.Displays.Length > 1) menu.Items.Add(Action(L.Text("切换下一个屏幕", "Switch to next screen"), "arrow-right", SelectNextDisplay));
         menu.Items.Add(new MenuFlyoutSeparator());
         var quality = BuildQualityMenu((key, label, iconName, enabled) => Branch(key, label, iconName, enabled));
-        var window = Branch("window", "窗口", "layout-header");
+        var window = Branch("window", L.Text("窗口", "Window"), "layout-header");
         BuildViewportMenu(window);
-        window.Items.Add(Action(isFullScreen ? "退出全屏" : "全屏", isFullScreen ? "chevrons-collapse-from-lines" : "square-dashed", ToggleSessionFullscreen));
-        var audio = Branch("audio", "声音", "volume", SessionId != 0);
-        var audioOn = new ToggleMenuFlyoutItem { Text = "播放远端声音", IsChecked = audioEnabled };
+        window.Items.Add(Action(isFullScreen ? L.Text("退出全屏", "Exit full screen") : L.Text("全屏", "Full screen"), isFullScreen ? "chevrons-collapse-from-lines" : "square-dashed", ToggleSessionFullscreen));
+        var audio = Branch("audio", L.Text("声音", "Audio"), "volume", SessionId != 0);
+        var audioOn = new ToggleMenuFlyoutItem { Text = L.Text("播放远端声音", "Play remote audio"), IsChecked = audioEnabled };
         var audioTip = new ToolTip(); audioTip.SetBinding(ContentControl.ContentProperty, new Microsoft.UI.Xaml.Data.Binding { Source = audioStatus, Path = new PropertyPath("Text") }); ToolTipService.SetToolTip(audioOn, audioTip);
         PrepareMenuRow(audioOn); audio.Items.Add(audioOn);
-        var volume = Branch("volume", "音量", "volume", audioEnabled);
+        var volume = Branch("volume", L.Text("音量", "Volume"), "volume", audioEnabled);
         menuVolume = new Slider { Minimum = 0, Maximum = 100, Value = playbackVolume, StepFrequency = 1, MinWidth = 160, IsEnabled = audioEnabled };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(menuVolume, "本机播放音量");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(menuVolume, L.Text("本机播放音量", "Local playback volume"));
         var percent = Ui.Text(playbackVolume.ToString("0") + "%", 11, true); percent.MinWidth = 30; percent.VerticalAlignment = VerticalAlignment.Center; percent.TextAlignment = TextAlignment.Right;
         var volumeRow = new Grid { ColumnSpacing = 8 }; volumeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); volumeRow.ColumnDefinitions.Add(new ColumnDefinition()); volumeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var volumeLabel = Ui.Text("音量", 12); volumeLabel.VerticalAlignment = VerticalAlignment.Center; volumeRow.Children.Add(volumeLabel); Grid.SetColumn(menuVolume, 1); volumeRow.Children.Add(menuVolume); Grid.SetColumn(percent, 2); volumeRow.Children.Add(percent);
+        var volumeLabel = Ui.Text(L.Text("音量", "Volume"), 12); volumeLabel.VerticalAlignment = VerticalAlignment.Center; volumeRow.Children.Add(volumeLabel); Grid.SetColumn(menuVolume, 1); volumeRow.Children.Add(menuVolume); Grid.SetColumn(percent, 2); volumeRow.Children.Add(percent);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(menuVolume, "Menu.Volume.Slider");
         menuVolume.ValueChanged += (_, e) =>
         {
@@ -227,7 +258,7 @@ internal sealed partial class VideoWindow
             RemoteAction?.Invoke("volume:" + (e.NewValue / 100).ToString(System.Globalization.CultureInfo.InvariantCulture));
             ControlSettingsChanged?.Invoke();
         };
-        var volumeItem = new MenuFlyoutControlItem(volumeRow, menuVolume, "本机播放音量"); PrepareMenuRow(volumeItem); volume.Items.Add(volumeItem); audio.Items.Add(volume);
+        var volumeItem = new MenuFlyoutControlItem(volumeRow, menuVolume, L.Text("本机播放音量", "Local playback volume")); PrepareMenuRow(volumeItem); volume.Items.Add(volumeItem); audio.Items.Add(volume);
         audioOn.Click += (_, _) =>
         {
             audioEnabled = audioOn.IsChecked;
@@ -236,22 +267,22 @@ internal sealed partial class VideoWindow
             ControlSettingsChanged?.Invoke();
         };
         audio.Items.Add(new MenuFlyoutSeparator());
-        var microphone = new ToggleMenuFlyoutItem { Text = "发送本机麦克风" };
+        var microphone = new ToggleMenuFlyoutItem { Text = L.Text("发送本机麦克风", "Forward local microphone") };
         microphone.SetBinding(ToggleMenuFlyoutItem.IsCheckedProperty, new Microsoft.UI.Xaml.Data.Binding { Source = micToggle, Path = new PropertyPath("IsOn"), Mode = Microsoft.UI.Xaml.Data.BindingMode.TwoWay });
         microphone.SetBinding(Control.IsEnabledProperty, new Microsoft.UI.Xaml.Data.Binding { Source = micToggle, Path = new PropertyPath("IsEnabled"), Mode = Microsoft.UI.Xaml.Data.BindingMode.OneWay });
         var micTip = new ToolTip(); micTip.SetBinding(ContentControl.ContentProperty, new Microsoft.UI.Xaml.Data.Binding { Source = micStatus, Path = new PropertyPath("Text") }); ToolTipService.SetToolTip(microphone, micTip);
         microphone.SetBinding(Microsoft.UI.Xaml.Automation.AutomationProperties.HelpTextProperty, new Microsoft.UI.Xaml.Data.Binding { Source = micStatus, Path = new PropertyPath("Text") });
         PrepareMenuRow(microphone); audio.Items.Add(microphone);
-        var session = Branch("session", "会话", "plug-connection");
-        session.Items.Add(Action("返回控制台", "house", () => RemoteAction?.Invoke("console")));
-        session.Items.Add(Action("释放键鼠", "keyboard", () => ReleaseInput()));
-        session.Items.Add(Action("重新连接", "arrows-rotate-right", () => RemoteAction?.Invoke("reconnect")));
+        var session = Branch("session", L.Text("会话", "Session"), "plug-connection");
+        session.Items.Add(Action(L.Text("返回控制台", "Back to console"), "house", () => RemoteAction?.Invoke("console")));
+        session.Items.Add(Action(L.Text("释放键鼠", "Release keyboard and mouse"), "keyboard", () => ReleaseInput()));
+        session.Items.Add(Action(L.Text("重新连接", "Reconnect"), "arrows-rotate-right", () => RemoteAction?.Invoke("reconnect")));
         foreach (var branch in new[] { quality, window, audio, session }) menu.Items.Add(branch);
         BuildSessionUtilityMenus(menu);
         BuildPrivacyMenu(menu);
         BuildPointerMenu(menu);
         menu.Items.Add(new MenuFlyoutSeparator());
-        var disconnect = Action("断开连接", "link-slash", RequestDisconnect); disconnect.Foreground = Ui.Brush("C84040"); menu.Items.Add(disconnect);
+        var disconnect = Action(L.Text("断开连接", "Disconnect"), "link-slash", RequestDisconnect); disconnect.Foreground = Ui.Brush("C84040"); menu.Items.Add(disconnect);
         AlignSubmenuMarkers(menu.Items);
     }
 
@@ -302,8 +333,12 @@ internal sealed partial class VideoWindow
     {
         connectionSafety = safety;
         remoteCode.Text = code.Length == 6 ? code[..3] + " " + code[3..] : code;
-        ToolTipService.SetToolTip(remoteCode, safety is null ? "控制码" : "安全码 " + safety + " · 请与被控端核对，此码不是控制码或配对码。");
+        RefreshIdentityTooltip();
         UpdateStatisticsDescription();
+    }
+    private void RefreshIdentityTooltip()
+    {
+        ToolTipService.SetToolTip(remoteCode, connectionSafety is null ? L.Text("控制码", "Access code") : L.Text("安全码 ", "Safety code ") + connectionSafety + L.Text(" · 请与被控端核对，此码不是控制码或配对码。", " · Verify with the remote user. The safety code is separate from access and pairing codes."));
     }
     internal void MediaStatus(JsonElement value)
     {
@@ -314,14 +349,21 @@ internal sealed partial class VideoWindow
         if (type == "notice" && value.TryGetProperty("notice", out var notice)) ReadPeerFeedback(notice);
         if (type == "offeredFileActivity") ReadFileActivity(value);
         if (type == "closed") FileSessionClosed();
-        if (type == "fileError") { fileStatus = "文件传输失败：" + (value.TryGetProperty("name", out var name) ? name.GetString() : "所选文件") + "（" + (value.TryGetProperty("error", out var error) ? error.ToString() : "未知错误") + "）"; ShowLocalNotice(fileStatus); }
+        if (type == "fileError")
+        {
+            string? name = value.TryGetProperty("name", out var offered) ? offered.GetString() : null;
+            string? error = value.TryGetProperty("error", out var reason) ? reason.ToString() : null;
+            fileStatus = () => L.Format("文件传输失败：{0}（{1}）", "File transfer failed: {0} ({1})",
+                name ?? L.Text("所选文件", "Selected file"), error ?? L.Text("未知错误", "Unknown error"));
+            ShowLocalNotice(fileStatus());
+        }
         if (type == "hello" && value.TryGetProperty("codecs", out var codecs)) { peerCodecs.Clear(); foreach (var codec in codecs.EnumerateArray()) peerCodecs.Add(CodecPolicy.Canonical(codec.GetString())); FitRequestedCodec(); }
         if (type is "hello" or "displays") ReceiveDisplays(value);
         if (type == "stats")
         {
-            telemetry.ReadStats(WarmStats(value)); linkText.Text = telemetry.Link; UpdateStatisticsDescription();
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(linkText, "媒体连接方式：" + telemetry.Link);
-            ToolTipService.SetToolTip(linkText, telemetry.Direct == true ? "媒体通过设备间直连传输" : telemetry.Direct == false ? "媒体通过中继服务器传输" : "等待实际媒体链路状态");
+            telemetry.ReadStats(WarmStats(value));
+            RefreshTransportTooltip();
+            UpdateStatisticsDescription();
         }
         else if (type == "encoder" && !ReadWarmEncoder(value) && (!value.TryGetProperty("stream", out var stream) || stream.GetUInt32() == 0))
         {
@@ -329,13 +371,24 @@ internal sealed partial class VideoWindow
             UpdateStatisticsDescription();
         }
     }
+    private void RefreshTransportTooltip()
+    {
+        linkText.Text = telemetry.Link;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(linkText, L.Text("媒体连接方式：", "Media transport: ") + telemetry.Link);
+        ToolTipService.SetToolTip(linkText, telemetry.Direct switch
+        {
+            true => L.Text("媒体通过设备间直连传输", "Media travels directly between devices"),
+            false => L.Text("媒体通过中继服务器传输", "Media travels through a relay server"),
+            _ => L.Text("等待实际媒体链路状态", "Waiting for media transport status")
+        });
+    }
     private void LayoutSessionChrome() => RefreshDisplayChrome();
     private void SizeSessionChromeColumns()
     {
         if (sessionToolbar is null) return;
         double width = sessionToolbar.ActualWidth;
         var layout = SessionChromeLayout.Measure(width, sessionToolbar.Padding.Left + sessionToolbar.Padding.Right + SessionCaptionWidth,
-            sessionToolbar.ColumnSpacing, displays.Displays.Length);
+            sessionToolbar.ColumnSpacing, displays.Displays.Length, FullControlCenterWidth);
         encoderTag.Visibility = remoteCode.Visibility = linkText.Visibility = Visibility.Collapsed;
         fpsField.Visibility = layout.MetricTier == SessionMetricTier.Full ? Visibility.Visible : Visibility.Collapsed;
         rateField.Visibility = layout.MetricTier >= SessionMetricTier.RateAndRtt ? Visibility.Visible : Visibility.Collapsed;
@@ -368,6 +421,7 @@ internal sealed partial class VideoWindow
         tipPerfValue.Text = telemetry.HoverStatistics;
         tipEncoderValue.Text = telemetry.Encoder;
         tipLossValue.Text = telemetry.LossSummary;
+        refreshOpenDetails?.Invoke();
         if (sessionMetrics is null) return;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sessionMetrics, telemetry.FormatHoverSummary(remoteName.Text, reportedDeviceName, remoteCode.Text));
     }
@@ -409,7 +463,7 @@ internal sealed partial class VideoWindow
             ZoomMode = ZoomMode.Disabled, HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Content = BuildConnectionDetailsContent()
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(scroll, "连接详情");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(scroll, L.Text("连接详情", "Connection details"));
         return new Border
         {
             Style = (Style)Application.Current.Resources["AirhandStreamNoticeStyle"],
@@ -424,33 +478,57 @@ internal sealed partial class VideoWindow
     private StackPanel BuildConnectionDetailsContent()
     {
         var body = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var readiness = Ui.Text(StreamReadinessDescription(), 14);
-        var timer = DispatcherQueue.CreateTimer(); timer.Interval = TimeSpan.FromSeconds(1);
-        timer.Tick += (_, _) => readiness.Text = StreamReadinessDescription();
-        readiness.Loaded += (_, _) => timer.Start(); readiness.Unloaded += (_, _) => timer.Stop();
-        body.Children.Add(readiness);
-        body.Children.Add(Ui.Text(remoteName.Text, 14));
-        if (!string.IsNullOrWhiteSpace(reportedDeviceName) && !string.Equals(remoteName.Text.Trim(), reportedDeviceName.Trim(), StringComparison.Ordinal))
-            body.Children.Add(Ui.Text("原设备名：" + reportedDeviceName.Trim(), 12, true));
-        body.Children.Add(Ui.Text("控制码：" + remoteCode.Text, 13));
-        body.Children.Add(Ui.Text("连接与画面", 16)); body.Children.Add(Ui.Text("连接方式：" + telemetry.Link, 14));
-        body.Children.Add(Ui.Text("性能：" + telemetry.Statistics, 13));
-        body.Children.Add(Ui.Text("丢包影响：" + telemetry.LossSummary, 13));
-        body.Children.Add(Ui.Text("画面尺寸：" + telemetry.Resolution, 13));
-        body.Children.Add(Ui.Text("实际编码：" + telemetry.Encoder, 13));
-        body.Children.Add(Ui.Text("请求编码：" + CodecPolicy.Label(requestedQuality.Codec), 13));
-        body.Children.Add(Ui.Text("本机可解码：" + string.Join("、", CodecPolicy.Priority.Where(localCodecs.Contains).Select(CodecPolicy.Label)), 12, true));
-        body.Children.Add(Ui.Text("对端可编码：" + (peerCodecs.Count == 0 ? "待报告" : string.Join("、", CodecPolicy.Priority.Where(peerCodecs.Contains).Select(CodecPolicy.Label))), 12, true));
-        if (telemetry.EncoderName.Length > 0) body.Children.Add(Ui.Text(telemetry.EncoderName, 12, true));
-        body.Children.Add(Ui.Text("显示器：" + displays.Caption, 13));
-        body.Children.Add(Ui.Text("触控：" + TouchCapabilityCaption + "；暂不支持笔压、倾角和橡皮擦。", 12, true));
-        body.Children.Add(Ui.Text("多屏切换：" + WarmModeDescription, 12, true));
-        if (privacyStatus is { } privacy) { body.Children.Add(Ui.Text("防窥模式：" + privacy.Caption, 14)); body.Children.Add(Ui.Text(privacy.Describe(peerPlatform == "mac"), 13)); }
-        if (connectionSafety is not null) body.Children.Add(Ui.Text("连接安全码：" + connectionSafety + "。可与被控端核对，此码不是配对码。", 12, true));
-        if (Volatile.Read(ref displaySwitchMeasurement) is { } timing)
+        var diagnostics = new StackPanel { Spacing = 6 };
+        var expander = new Expander { Content = diagnostics, HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var rows = new List<(TextBlock Row, Func<string?> Value)>();
+        void AddRow(StackPanel section, Func<string?> value, double size = 13)
         {
-            body.Children.Add(Ui.Text("最近一次切屏耗时", 14)); body.Children.Add(Ui.Text(timing.Describe(), 12, true));
+            var row = Ui.Text("", size);
+            section.Children.Add(row);
+            rows.Add((row, value));
         }
+
+        AddRow(body, () => SessionTelemetry.FormatDeviceSummary(remoteName.Text, reportedDeviceName), 16);
+        AddRow(body, () => string.IsNullOrWhiteSpace(remoteCode.Text) ? null : L.Text("控制码：", "Access code: ") + remoteCode.Text);
+        AddRow(body, ConnectionDetailsStatus);
+        AddRow(body, () => L.Text("连接方式：", "Connection: ") + telemetry.Link);
+        AddRow(body, () => L.Format("性能：{0} · 丢包影响 {1}", "Performance: {0} · Packet loss {1}", telemetry.HoverStatistics, telemetry.LossSummary));
+        AddRow(body, () => L.Format("画面：{0} · {1}", "Video: {0} · {1}", telemetry.Resolution, telemetry.Encoder));
+        AddRow(body, () => privacyStatus is { } privacy ? L.Text("防窥模式：", "Privacy mode: ") + privacy.Caption : null);
+        AddRow(body, () => string.IsNullOrWhiteSpace(connectionSafety) ? null : L.Text("连接安全码：", "Connection safety code: ") + connectionSafety);
+        body.Children.Add(expander);
+
+        string CodecList(IEnumerable<string> codecs) => string.Join(L.Text("、", ", "), CodecPolicy.Priority.Where(codecs.Contains).Select(CodecPolicy.Label));
+        AddRow(diagnostics, () => telemetry.Statistics);
+        AddRow(diagnostics, StreamTimingDescription);
+        AddRow(diagnostics, () => L.Text("请求编码：", "Requested codec: ") + CodecPolicy.Label(requestedQuality.Codec));
+        AddRow(diagnostics, () => L.Text("本机可解码：", "Local decoders: ") + CodecList(localCodecs));
+        AddRow(diagnostics, () => L.Text("对端可编码：", "Remote encoders: ") + (peerCodecs.Count == 0 ? L.Text("待报告", "Awaiting report") : CodecList(peerCodecs)));
+        AddRow(diagnostics, () => telemetry.EncoderName);
+        AddRow(diagnostics, () => displays.Caption);
+        AddRow(diagnostics, () => L.Text("触控：", "Touch: ") + TouchCapabilityCaption + L.Text("。暂不支持笔压、倾角和橡皮擦。", ". Pen pressure, tilt, and eraser are currently unsupported."));
+        AddRow(diagnostics, () => displays.Displays.Length > 1 ? L.Text("多屏切换：", "Display switching: ") + WarmModeDescription : null);
+        AddRow(diagnostics, () => privacyStatus?.Describe(peerPlatform == "mac"));
+        AddRow(diagnostics, () => Volatile.Read(ref displaySwitchMeasurement) is { } timing
+            ? L.Text("最近一次切屏耗时\n", "Most recent display switch\n") + timing.Describe() : null);
+
+        void Refresh()
+        {
+            expander.Header = L.Text("诊断详情", "Diagnostics");
+            foreach (var (row, value) in rows)
+            {
+                string current = value() ?? "";
+                if (row.Text != current) row.Text = current;
+                row.Visibility = current.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            }
+        }
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(1);
+        timer.Tick += (_, _) => Refresh();
+        body.Loaded += (_, _) => { refreshOpenDetails = Refresh; timer.Start(); };
+        body.Unloaded += (_, _) => { timer.Stop(); if (refreshOpenDetails == Refresh) refreshOpenDetails = null; };
+        Refresh();
         return body;
     }
 }

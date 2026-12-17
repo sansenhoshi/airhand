@@ -8,7 +8,7 @@ internal static class LocalFileStore
     internal static void EnsureRegularPath(string path)
     {
         for (string? p = Path.GetFullPath(path); p is not null; p = Path.GetDirectoryName(p))
-            if ((File.Exists(p) || Directory.Exists(p)) && File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("设置路径不能包含符号链接或重解析点");
+            if ((File.Exists(p) || Directory.Exists(p)) && File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) throw new IOException(L.Text("设置路径不能包含符号链接或重解析点", "The settings path cannot contain symbolic links or reparse points."));
     }
     internal static async Task WriteAtomicAsync<T>(string path, T value)
     {

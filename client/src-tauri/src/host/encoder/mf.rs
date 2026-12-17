@@ -562,8 +562,7 @@ impl MfEncoder {
                     input,
                     gpu,
                 )
-            }
-            {
+            } {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     unsafe {
@@ -1152,6 +1151,79 @@ mod tests {
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
     };
 
+    // Diagnostic only: MFTs vary in whether they expose their effective peak.
+    #[test]
+    #[ignore = "requires hardware Media Foundation encoders"]
+    fn bitrate_limit_readback() {
+        ensure_init().unwrap();
+        // Same moving texture at every rate. Measure payload bytes over two
+        // seconds of media after a one-second warmup, excluding the first IDR.
+        let frames: Vec<_> = (0..12u32)
+            .map(|n| {
+                let mut data = vec![0; 640 * 360 * 4];
+                for (i, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i as u32 % 640, i as u32 / 640);
+                    *pixel = [
+                        (x ^ (y + n * 3)) as u8,
+                        (x * y + n * 5) as u8,
+                        (x + y * n) as u8,
+                        255,
+                    ];
+                }
+                data
+            })
+            .collect();
+        let measure = |enc: &mut MfEncoder, first: bool| {
+            let mut bytes = 0;
+            for i in 0..90 {
+                if let Some(frame) = enc
+                    .encode(&frames[i % frames.len()], first && i == 0)
+                    .unwrap()
+                    && i >= 30
+                {
+                    bytes += frame.data.len();
+                }
+            }
+            assert!(bytes > 0);
+            bytes * 8 / 2000
+        };
+        let read = |enc: &MfEncoder| {
+            let api = enc.codec_api.as_ref()?;
+            let read_kbps = |guid: &GUID| {
+                let value = unsafe { api.GetValue(guid) }.ok()?;
+                Some(u32::try_from(&value).ok()? / 1000)
+            };
+            Some((
+                read_kbps(&CODECAPI_AVEncCommonMeanBitRate)?,
+                read_kbps(&CODECAPI_AVEncCommonMaxBitRate)?,
+            ))
+        };
+        let mut tested = 0;
+        for codec in [Codec::AV1, Codec::H265, Codec::H264] {
+            let open = |rate| MfEncoder::new(codec, 640, 360, 30, rate, rate, None);
+            let Ok(mut encoder) = open(8000) else {
+                continue;
+            };
+            let initial_output = measure(&mut encoder, true);
+            encoder.set_bitrate(2000, 2000);
+            let live_output = measure(&mut encoder, false);
+            let live = read(&encoder);
+            drop(encoder);
+            let mut fresh = open(2000).unwrap();
+            let fresh_output = measure(&mut fresh, true);
+            let reopened = read(&fresh);
+            println!(
+                "{} 8000 -> 2000 kbps (mean, peak) live {live:?}, reopened {reopened:?}",
+                fresh.info.name
+            );
+            println!(
+                "video kbps: initial {initial_output}, live {live_output}, reopened {fresh_output}"
+            );
+            tested += 1;
+        }
+        assert!(tested > 0);
+    }
+
     /// Inspect the encoded stream, not just the requested Media Foundation attributes.
     #[test]
     #[ignore = "requires a hardware encoder and ffprobe on PATH"]
@@ -1400,7 +1472,18 @@ mod tests {
             for activate in enum_hardware(codec) {
                 let name = friendly_name(&activate);
                 let mut e = match unsafe {
-                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, 2000, None, None)
+                    MfEncoder::open(
+                        activate.clone(),
+                        &name,
+                        codec,
+                        w,
+                        h,
+                        30,
+                        2000,
+                        2000,
+                        None,
+                        None,
+                    )
                 } {
                     Ok(e) => e,
                     Err(err) => {
@@ -1513,7 +1596,18 @@ mod tests {
         for (codec, activate) in encoders {
             let name = format!("{} ({codec:?})", friendly_name(&activate));
             let Ok(mut e) = (unsafe {
-                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, 3000, None, None)
+                MfEncoder::open(
+                    activate.clone(),
+                    &name,
+                    codec,
+                    w,
+                    h,
+                    30,
+                    3000,
+                    3000,
+                    None,
+                    None,
+                )
             }) else {
                 continue;
             };

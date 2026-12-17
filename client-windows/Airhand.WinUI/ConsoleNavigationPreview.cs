@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 
@@ -21,6 +22,17 @@ internal sealed partial class ConsoleWindow
             await VerifySnapshotPreviewAsync(evidence, Check);
             return checks.ToArray();
         }
+        Check(!temporaryControl.IsOn && temporaryHint.Visibility == Visibility.Collapsed, "temporary control is off by default");
+        root.UpdateLayout();
+        double previousCardHeight = connectCard!.ActualHeight;
+        temporaryControl.IsOn = true;
+        root.UpdateLayout();
+        Check(temporaryHint.Visibility == Visibility.Visible && Math.Abs(connectCard.ActualHeight - previousCardHeight) < 1,
+            "temporary control shows its hint without moving the card");
+        Check(AutomationProperties.GetName(temporaryControl) == "临时控制" && AutomationProperties.GetHelpText(temporaryControl).Contains("我的设备"),
+            "temporary control exposes its meaning to assistive technology");
+        await Task.Delay(250);
+        await CaptureSettingsPreviewAsync(Path.ChangeExtension(evidence, ".temporary.png"));
         void Devices(params (string Code, string Name)[] list)
         {
             deviceList = JsonSerializer.SerializeToElement(list.Select(d => new { code = d.Code, alias = d.Name, name = d.Name, os = "Windows", lastUsed = 0 }).ToArray()); RenderDevices();
@@ -71,6 +83,12 @@ internal sealed partial class ConsoleWindow
         Check(((NavigationViewItem)nav.SettingsItem).IsSelected && !connectNavigation!.IsSelected && !device.IsSelected, "settings has the single native selected state");
         Check(HasSectionIcon((Panel)((Panel)((Border)page.Children[1]).Child).Children[0], "palette"),
             "settings cards use the same colored section heading as the connection cards");
+        Check(Equals(terminalSetting?.Header, L.Text("允许远程终端", "Allow remote terminal")),
+            "local settings expose the remote-terminal toggle");
+        Check(settingsStopSharingButton is { Visibility: Visibility.Visible, IsEnabled: false } stopSharing &&
+            ReferenceEquals(stopSharing.Parent, terminalSetting?.Parent) &&
+            AutomationProperties.GetName(stopSharing) == L.Text("停止共享", "Stop sharing"),
+            "local settings show stop sharing next to the terminal setting, disabled with no incoming controllers");
         nav.SelectedItem = connectNavigation;
         Check(selectedPage == "connect" && homeCards is not null && ReferenceEquals(connectCard!.Parent, homeCards) && ReferenceEquals(hostCard!.Parent, homeCards), "remote connection page contains both the connection and local-machine cards");
         Check(HasSectionIcon((Panel)((Panel)connectCard!.Child).Children[0], "thunderbolt") &&
@@ -78,9 +96,15 @@ internal sealed partial class ConsoleWindow
             "connection and local-machine cards use the Tauri lightning and monitor motifs");
         Check(ReferenceEquals(code.Parent, connect.Parent) && !qualityExpander.IsExpanded && terminal is MenuFlyoutItem,
             "desktop action sits next to the draft while presets and terminal are secondary");
+        Check(temporaryControl.IsOn, "navigation preserves the temporary connection draft");
+        // RadioButtons realizes its items when the expander is first shown.
+        qualityExpander.IsExpanded = true;
+        root.UpdateLayout();
+        await Task.Delay(250);
         int previousPreset = qualityChoices.SelectedIndex;
         qualityChoices.SelectedIndex = 0;
-        Check(draftQuality == ConnectionQuality.Presets[0] && qualityExpander.Header.ToString()!.Contains(draftQuality.Name), "native radio selection updates the collapsed quality summary");
+        qualityExpander.IsExpanded = false;
+        Check(draftQuality == ConnectionQuality.Presets[0] && qualityExpander.Header.ToString()!.Contains(draftQuality.DisplayName), "native radio selection updates the collapsed quality summary");
         qualityChoices.SelectedIndex = previousPreset;
         nav.SelectedItem = device;
         Devices(("123456", "重命名后的设计工作站"), ("234567", "第二台设备"));
@@ -101,6 +125,10 @@ internal sealed partial class ConsoleWindow
                 $"{width} DIP local access stays below the connection card");
             Check(connectCard!.ActualWidth > 250 && hostCard!.ActualWidth > 250, $"{width} DIP connection cards retain readable content widths");
             var connectOrigin = connect.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point());
+            var switchOrigin = temporaryControl.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point());
+            Check(switchOrigin.Y >= connectOrigin.Y + connect.ActualHeight &&
+                Math.Abs(switchOrigin.X + temporaryControl.ActualWidth - connectOrigin.X - connect.ActualWidth) < 1.5,
+                $"{width} DIP temporary control stays right aligned under Connect");
             Check(connectOrigin.Y >= 0 && connectOrigin.Y + connect.ActualHeight <= height, $"{width} DIP desktop connection is visible without scrolling");
             await CaptureSettingsPreviewAsync(Path.ChangeExtension(evidence, $".{width}.png"));
         }

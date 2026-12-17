@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -21,9 +22,9 @@ internal sealed partial class ClientShell
     private Task? trayPump;
     private long nextRoute;
     private bool exiting, opening, lifecycleActionPending;
-    private bool? remoteTerminal;
     private bool pairingVisible;
     private string[] decoders = ["h264"];
+    private bool supportsTemporaryControl;
     private Task qualitySaves = Task.CompletedTask;
     private readonly ControlCenterPreferences controlPreferences;
     internal bool Isolated { get; private set; }
@@ -39,13 +40,13 @@ internal sealed partial class ClientShell
     internal bool ConsoleOpen => console?.AppWindow.IsVisible == true;
     internal bool CanHideConsole => tray is { IsInvalid: false };
     internal bool ExitStopsHost => core is not null && SourceChoice?.Mode != "controllerOnly";
-    internal string ExitLabel => ExitStopsHost ? "退出 Airhand 并停止本机被控服务" : "退出 Airhand";
-    internal string SharingStatus => SourceChoice?.Mode == "controllerOnly" ? "本机未启用被控服务" :
-        HostControllers > 0 ? $"本机正在被控制 · {HostControllers} 个控制端已接入" :
-        HostConnected ? "本机可接受连接 · 当前没有控制端" : "本机被控端尚未连上服务器";
+    internal string SharingStatus => SourceChoice?.Mode == "controllerOnly" ? L.Text("本机未启用被控服务", "Remote access is disabled on this computer") :
+        HostControllers > 0 ? L.Format("本机正在被控制 · {0} 个控制端已接入", "This computer is being controlled · Connected controllers: {0}", HostControllers) :
+        HostConnected ? L.Text("本机可接受连接 · 当前没有控制端", "Ready to share · No controllers connected") : L.Text("本机被控端尚未连上服务器", "The local host is disconnected from the server");
     internal PresenterStats FirstStats => sessions.Values.First().Window.Stats;
     private readonly List<JsonElement> observedInputs = [];
     internal bool IsReady => core is not null;
+    internal bool ShutdownCompleted => exiting;
     internal bool ServerConnected { get; private set; }
     internal ServerConnectionStatus ServerStatus { get; private set; } = new("notStarted");
     internal int ActiveDesktops => sessions.Values.Count(s => s.Preparing || s.Connecting || s.RetryScheduled || s.Window.SessionId != 0);
@@ -62,6 +63,7 @@ internal sealed partial class ClientShell
         internal bool NeedsSnapshot;
         internal readonly string Code = code;
         internal string? Pairing = pairing;
+        internal TemporaryControl? Temporary;
         internal readonly VideoWindow Window = window;
         internal readonly CursorCapturePolicy CursorSource = new();
         internal CursorFrameProbe? CursorProbe;
@@ -78,12 +80,15 @@ internal sealed partial class ClientShell
     {
         this.app = app; this.ui = ui;
         controlPreferences = new(ui, message => Error?.Invoke(message));
+        L.Changed += UpdateTrayStatus;
     }
     internal Task PrepareUiPreviewAsync(string scenario, string theme, int width, int height, string evidence) => console!.PreparePreviewAsync(scenario, theme, width, height, evidence);
     internal void OpenConsole(string? invitation = null)
     {
         if (console is not null)
         {
+            if (console.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+                presenter.Restore();
             console.AppWindow.Show();
             console.Activate();
             if (!string.IsNullOrWhiteSpace(invitation)) console.OpenWithInvitation(invitation);
@@ -122,10 +127,11 @@ internal sealed partial class ClientShell
             created.StartPump();
             if (console is null) await created.RequestAsync(new { op = "closeConsole" });
             tray = await Task.Run(() => NativeTray.awt_create(Path.Combine(AppContext.BaseDirectory, "Airhand.ico")));
-            if (tray.IsInvalid) throw new InvalidOperationException("无法建立托盘入口");
+            if (tray.IsInvalid) throw new InvalidOperationException(L.Text("无法建立托盘入口", "Could not create the tray icon"));
             UpdateTrayStatus();
             trayPump = Task.Run(PumpTrayAsync);
             var capabilities = await core.RequestAsync(new { op = "capabilities" });
+            supportsTemporaryControl = capabilities.TryGetProperty("supportsTemporaryControl", out var temporary) && temporary.ValueKind == JsonValueKind.True;
             decoders = capabilities.GetProperty("decoders").EnumerateArray().Select(c => c.GetString()!).ToArray();
             Changed?.Invoke(); await RefreshDevicesAsync();
             core.Send(new { op = "host", reveal = false });
@@ -183,9 +189,9 @@ internal sealed partial class ClientShell
             HostConnected = value.GetProperty("server").GetProperty("state").GetString() == "connected";
             if (pairingVisible && value.GetProperty("pairing").ValueKind == JsonValueKind.String) HostPairing = value.GetProperty("pairing").GetString();
             else if (!pairingVisible) HostPairing = null;
-            if (value.TryGetProperty("remoteTerminal", out var terminal) && terminal.ValueKind is JsonValueKind.True or JsonValueKind.False) remoteTerminal = terminal.GetBoolean();
             if (OutgoingControlBlocked) CancelPendingOutgoingByIncomingControl();
             UpdateTrayStatus();
+            RestoreStartupHostDiagnostics();
             HostChanged?.Invoke(value); return;
         }
         if (type == "deviceStatus")
@@ -207,7 +213,7 @@ internal sealed partial class ClientShell
             return;
         }
         if (type == "devicePreview") { ReceiveDevicePreview(value); return; }
-        if (type == "fatal") { Error?.Invoke(value.GetProperty("message").GetString() ?? "核心错误"); return; }
+        if (type == "fatal") { Error?.Invoke(value.GetProperty("message").GetString() ?? L.Text("核心错误", "Connection service error")); return; }
         if (type == "hostStopped") { _ = ExitAsync(false); return; }
         if (type == "hostOnline")
         {
@@ -231,7 +237,12 @@ internal sealed partial class ClientShell
         {
             if (session.ClosedRoute == route) return;
             var info = value.GetProperty("info"); session.Attempt = 0; session.Fresh = false; session.HostKey = info.GetProperty("hostKey").GetString();
-            if (!Isolated && !AutomationLease.Active && !string.IsNullOrWhiteSpace(session.HostKey))
+            if (session.Temporary is { } temporary)
+            {
+                temporary.Connected(info);
+                console?.TemporaryConnectionStarted(temporary);
+            }
+            else if (!Isolated && !AutomationLease.Active && !string.IsNullOrWhiteSpace(session.HostKey))
             {
                 session.Window.RememberDeviceWindowSize(session.HostKey);
                 var saved = controlPreferences.Read(WindowSizePreferences.KeyForDevice(session.HostKey));
@@ -241,16 +252,20 @@ internal sealed partial class ClientShell
             session.ReportedName = info.GetProperty("hostName").GetString();
             session.Window.SetConnected(route, info.GetProperty("sid").GetUInt32(),
                 DeviceMetadata.SessionName(session.Code, session.HostKey, session.ReportedName), session.ReportedName);
-            session.NeedsSnapshot = true;
-            RequestConnectedSnapshots();
+            if (session.Temporary is null)
+            {
+                session.NeedsSnapshot = true;
+                RequestConnectedSnapshots();
+                _ = RefreshDevicesAsync();
+            }
             session.Window.SetIdentity(session.Code, info.TryGetProperty("safety", out var safety) ? safety.GetString() : null);
             if (!Isolated) core?.Send(new { op = "command", command = new { cmd = "clipboardSync", sid = session.Window.SessionId, enabled = session.Window.ClipboardEnabled } });
             if (!Isolated) core?.Send(new { op = "audio", window = route, enabled = session.Audio, volume = session.Volume });
             if (!Isolated && session.Mic) core?.Send(new { op = "mic", window = route, enabled = true });
-            _ = RefreshDevicesAsync(); Changed?.Invoke();
+            Changed?.Invoke();
         }
         else if (type == "cursor") session.Window.ReceiveCursorPacket(value.GetProperty("data").GetString() ?? "");
-        else if (type == "saveError") Error?.Invoke("设备保存失败：" + value.GetProperty("error").GetString());
+        else if (type == "saveError") Error?.Invoke(L.Text("设备保存失败：", "Could not save device: ") + value.GetProperty("error").GetString());
         else if (type == "session")
         {
             var state = value.GetProperty("event"); session.Window.MediaStatus(state);
@@ -298,21 +313,40 @@ internal sealed partial class ClientShell
         long batchBytes = (long)BinaryPrimitives.ReadUInt64LittleEndian(data[24..]);
         uint batchPackets = BinaryPrimitives.ReadUInt32LittleEndian(data[32..]);
         uint batchKeys = BinaryPrimitives.ReadUInt32LittleEndian(data[36..]);
+        uint acceptedPackets = data.Length >= 52 ? BinaryPrimitives.ReadUInt32LittleEndian(data[40..]) : accepted ? batchPackets : 0;
+        uint acceptedKeys = data.Length >= 52 ? BinaryPrimitives.ReadUInt32LittleEndian(data[44..]) : accepted ? batchKeys : 0;
+        uint acceptedSequence = data.Length >= 52 ? BinaryPrimitives.ReadUInt32LittleEndian(data[48..]) : seq;
         session.Window.NoteCursorTraceBatch(route, stream, batchPackets, batchKeys, fenced ? batchPackets : 0u);
         session.Window.ReceiveDirectVideoMeta(stream, codec, width, height, key, accepted, epoch, route, lastPacketBytes, batchBytes, batchPackets);
-        session.Window.NoteVideoProgressBatch(route, stream, seq, batchPackets, accepted ? batchPackets : 0u, fenced ? batchPackets : 0u);
-        if (accepted) Volatile.Read(ref session.CursorProbe)?.Note(route, stream, key || batchKeys != 0, Environment.TickCount64);
+        session.Window.NoteVideoProgressBatch(route, stream, seq, batchPackets, acceptedPackets, acceptedSequence, fenced ? batchPackets : 0u);
+        if (acceptedPackets != 0) Volatile.Read(ref session.CursorProbe)?.Note(route, stream, acceptedKeys != 0, Environment.TickCount64);
     }
-    internal async Task ConnectAsync(string code, string? pairing, ConnectionQuality? quality = null, bool preserveCodec = false)
+    private void CheckTemporaryControl(TemporaryControl? temporary)
     {
-        if (core is null) throw new InvalidOperationException("请先加载现有配置");
+        if (temporary is not null && !supportsTemporaryControl)
+            throw new InvalidOperationException(L.Text("当前连接核心不支持临时控制，请更新客户端后重试。", "Update the client to use temporary control."));
+    }
+    internal async Task ConnectAsync(string code, string? pairing, ConnectionQuality? quality = null, bool preserveCodec = false, TemporaryControl? temporary = null)
+    {
+        if (core is null) throw new InvalidOperationException(L.Text("请先加载现有配置", "Load an existing configuration first"));
+        CheckTemporaryControl(temporary);
         if (sessions.TryGetValue(code, out var existing))
         {
             existing.Window.Activate();
             if (existing.Window.SessionId == 0 && !existing.Preparing && !existing.Connecting)
             {
                 if (OutgoingBlockReason(code) is { } blockedReconnect) throw new InvalidOperationException(blockedReconnect);
-                existing.Pairing = pairing; if (quality is not null) existing.Quality = CodecPolicy.ForConnection(quality, decoders, preserveCodec); existing.Fresh = true; await ConnectSessionAsync(existing);
+                // A retry from the console must never turn a temporary window into a saved one.
+                if (temporary is not null)
+                {
+                    existing.Window.StopRememberingDeviceWindowSize();
+                    existing.Temporary = temporary;
+                }
+                existing.Temporary?.Reset(existing.HostKey);
+                existing.Pairing = pairing;
+                if (quality is not null) existing.Quality = CodecPolicy.ForConnection(quality, decoders, preserveCodec);
+                existing.Fresh = true;
+                await ConnectSessionAsync(existing);
             }
             return;
         }
@@ -337,10 +371,10 @@ internal sealed partial class ClientShell
                 effectiveQuality = UserPreferences.Current.DefaultQuality;
             }
         }
-        var session = new Session(code, pairing, window) { Quality = CodecPolicy.ForConnection(effectiveQuality, decoders, effectivePreserveCodec) }; sessions.Add(code, session);
+        var session = new Session(code, pairing, window) { Temporary = temporary, Quality = CodecPolicy.ForConnection(effectiveQuality, decoders, effectivePreserveCodec) }; sessions.Add(code, session);
         window.ControlSettingsChanged += () =>
         {
-            if (!session.Closed && !Isolated && !AutomationLease.Active && !string.IsNullOrWhiteSpace(session.HostKey))
+            if (!session.Closed && session.Temporary is null && !Isolated && !AutomationLease.Active && !string.IsNullOrWhiteSpace(session.HostKey))
                 controlPreferences.Remember(WindowSizePreferences.KeyForDevice(session.HostKey), window.ControlSettings);
         };
         window.BindCorePresenter = (route, stream, presenterPtr, epoch) =>
@@ -386,12 +420,12 @@ internal sealed partial class ClientShell
             if (action == "stopRetry" && session.RetryScheduled)
             {
                 session.RetryScheduled = false; ++session.RetryGeneration;
-                window.ShowRetryStatus("已停止自动重试。窗口将保持打开。", retry: true);
+                window.ShowRetryStatus(() => L.Text("已停止自动重试。窗口将保持打开。", "Automatic retries stopped. This window will stay open."), retry: true);
                 Changed?.Invoke();
             }
             if (action == "editPairing")
             {
-                OpenConsole(); console?.EditConnection(session.Code);
+                OpenConsole(); console?.EditConnection(session.Code, session.Temporary is not null);
             }
             if (action == "keyframe" && window.SessionId != 0) core?.Send(new { op = "command", command = new { cmd = "keyframe", sid = window.SessionId, stream = window.ActiveVideoStream } });
             if (action.StartsWith("keyframe:", StringComparison.Ordinal) && uint.TryParse(action[9..], out uint requestedStream) && requestedStream < 8 && window.SessionId != 0)
@@ -432,7 +466,7 @@ internal sealed partial class ClientShell
     }
     private void QueueQualitySave(Session session)
     {
-        if (Isolated || core is null || session.HostKey is null) return;
+        if (session.Temporary is not null || Isolated || core is null || session.HostKey is null) return;
         var client = core; string code = session.Code, hostKey = session.HostKey; var q = session.Quality;
         qualitySaves = SaveAfterAsync(qualitySaves);
         _ = qualitySaves.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
@@ -444,7 +478,7 @@ internal sealed partial class ClientShell
                 await client.RequestAsync(new { op = "saveQuality", code, hostKey, quality = new { fps = q.Fps, bitrateKbps = q.BitrateKbps, maxShort = q.MaxShort, adaptive = q.Adaptive, codec = q.Codec } });
                 await RefreshDevicesAsync();
             }
-            catch (Exception error) { Error?.Invoke("画质已发送，但保存失败：" + error.Message); throw; }
+            catch (Exception error) { Error?.Invoke(L.Text("画质已发送，但保存失败：", "Quality settings sent but could not be saved: ") + error.Message); throw; }
         }
     }
     private async Task FlushQualitySavesAsync()
@@ -508,7 +542,7 @@ internal sealed partial class ClientShell
                 session.ClosedRoute = session.Route;
             }
             session.Connecting = false;
-            session.Window.ShowRetryStatus(DeviceControlPolicy.IncomingControlBlockedMessage, retry: false);
+            session.Window.ShowRetryStatus(() => DeviceControlPolicy.IncomingControlBlockedMessage, retry: false);
             changed = true;
         }
         foreach (var terminal in terminals.ToArray()) terminal.StopPendingByIncomingControl();
@@ -517,16 +551,18 @@ internal sealed partial class ClientShell
     private async Task ConnectSessionAsync(Session session, bool autoRetry = false)
     {
         if (session.Closed || session.Preparing || session.Connecting || core is null) return;
-        if (OutgoingBlockReason(session.Code) is { } blocked)
+        if (OutgoingBlockReason(session.Code) is not null)
         {
             session.RetryScheduled = false; ++session.RetryGeneration;
-            session.Window.ShowRetryStatus(blocked, retry: false);
+            session.Window.ShowRetryStatus(OutgoingControlBlocked
+                ? () => DeviceControlPolicy.IncomingControlBlockedMessage
+                : () => DeviceControlPolicy.SelfControlBlockedMessage, retry: false);
             Changed?.Invoke();
             return;
         }
         session.Connecting = true; session.RetryScheduled = false; ++session.RetryGeneration;
         if (session.Route != 0) { routes.TryRemove(session.Route, out _); core.Send(new { op = "closeWindow", window = session.Route }); }
-        session.Window.SessionId = 0; session.Window.ShowRetryStatus("正在连接…");
+        session.Window.SessionId = 0; session.Window.ShowRetryStatus(() => L.Text("正在连接…", "Connecting…"));
         ulong route = (ulong)Interlocked.Increment(ref nextRoute); session.Route = route; routes[route] = session;
         session.CursorSource.Reset();
         Volatile.Write(ref session.CursorProbe, null);
@@ -535,12 +571,8 @@ internal sealed partial class ClientShell
             session.Window.SetRequestedQuality(session.Quality);
             await session.Window.PrepareConnectionVideoAsync(route);
             if (session.Closed || session.Route != route || session.ClosedRoute == route) return;
-            await core.RequestAsync(new { op = "connect", window = route, code = session.Code, fresh = session.Fresh, autoRetry, options = new
-            {
-                pairing = string.IsNullOrWhiteSpace(session.Pairing) ? null : session.Pairing,
-                settings = session.Quality.StreamSettings(session.CursorSource.Draw), audio = false,
-                privacy = !Isolated && session.Window.PrivacyWanted
-            }});
+            await core.RequestAsync(TemporaryControl.Request(route, session.Code, session.Temporary, session.Pairing,
+                session.Fresh, autoRetry, session.Quality.StreamSettings(session.CursorSource.Draw), !Isolated && session.Window.PrivacyWanted));
         }
         catch (Exception error)
         {
@@ -557,13 +589,15 @@ internal sealed partial class ClientShell
         var problem = DesktopRetryPolicy.Describe(reason);
         if (!automatic || !problem.CanRetry || session.Attempt >= 30)
         {
-            string text = problem.Message + (session.Attempt >= 30 ? "\n已达到自动重试次数上限。" : "");
-            session.Window.ShowRetryStatus(text, retry: !problem.EditConnection, edit: problem.EditConnection); return;
+            bool exhausted = session.Attempt >= 30;
+            session.Window.ShowRetryStatus(() => problem.Message + (exhausted ? L.Text("\n已达到自动重试次数上限。", "\nThe automatic retry limit has been reached.") : ""),
+                retry: !problem.EditConnection, edit: problem.EditConnection);
+            return;
         }
         int generation = ++session.RetryGeneration;
         int delay = problem.DelaySeconds(++session.Attempt);
         session.RetryScheduled = true;
-        session.Window.ShowRetryStatus(problem.Message, retry: true, stop: true);
+        session.Window.ShowRetryStatus(() => problem.Message, retry: true, stop: true);
         _ = CountDownAsync();
         async Task CountDownAsync()
         {
@@ -574,7 +608,7 @@ internal sealed partial class ClientShell
                 {
                     long remaining = deadline - Environment.TickCount64;
                     if (remaining <= 0) { await ConnectSessionAsync(session, autoRetry: true); return; }
-                    session.Window.SetRetryCountdown(problem.Message, (int)((remaining + 999) / 1000));
+                    session.Window.SetRetryCountdown(() => problem.Message, (int)((remaining + 999) / 1000));
                     await Task.Delay((int)Math.Min(remaining, 1000), session.Stop.Token);
                 }
             }
@@ -585,6 +619,7 @@ internal sealed partial class ClientShell
     {
         if (session.Closed) return;
         session.Window.FlushQuality();
+        session.Temporary?.Reset();
         session.Closed = true; session.Stop.Cancel(); sessions.Remove(session.Code); routes.TryRemove(session.Route, out _);
         core?.Send(new { op = "closeWindow", window = session.Route }); Changed?.Invoke();
     }
@@ -615,12 +650,13 @@ internal sealed partial class ClientShell
         Changed?.Invoke();
         DeviceMetadataChanged?.Invoke();
     }
-    internal async Task<TerminalPane> ConnectTerminalAsync(string code, string? pairing)
+    internal async Task<TerminalPane> ConnectTerminalAsync(string code, string? pairing, TemporaryControl? temporary = null)
     {
-        if (core is null) throw new InvalidOperationException("请先加载现有配置");
+        if (core is null) throw new InvalidOperationException(L.Text("请先加载现有配置", "Load an existing configuration first"));
+        CheckTemporaryControl(temporary);
         if (OutgoingBlockReason(code) is { } blocked) throw new InvalidOperationException(blocked);
         OpenConsole();
-        var terminal = new TerminalPane(core, () => (ulong)Interlocked.Increment(ref nextRoute), code, pairing, () => console is not null && console.IsForeground);
+        var terminal = new TerminalPane(core, () => (ulong)Interlocked.Increment(ref nextRoute), code, pairing, temporary, () => console is not null && console.IsForeground);
         terminals.Add(terminal); terminal.Connected += TerminalConnected; terminal.Changed += TerminalChanged;
         terminal.CloseRequested += () => _ = CloseTerminalAsync(terminal);
         terminal.FullscreenRequested += () => console?.ToggleTerminalFullscreen();
@@ -629,7 +665,11 @@ internal sealed partial class ClientShell
         catch (Exception error) { Error?.Invoke(DesktopRetryPolicy.Describe(error.Message).Message); }
         return terminal;
     }
-    private void TerminalConnected() => _ = RefreshDevicesAsync();
+    private void TerminalConnected(TemporaryControl? temporary)
+    {
+        if (temporary is null) _ = RefreshDevicesAsync();
+        else console?.TemporaryConnectionStarted(temporary);
+    }
     private void TerminalChanged() => Changed?.Invoke();
     private async Task CloseTerminalAsync(TerminalPane terminal)
     {
@@ -649,7 +689,7 @@ internal sealed partial class ClientShell
         return CloseTerminalAsync(terminal);
     }
     internal async Task<JsonElement> DevicesAsync() => core is null
-        ? throw new InvalidOperationException("核心尚未就绪，无法读取设备列表")
+        ? throw new InvalidOperationException(L.Text("核心尚未就绪，无法读取设备列表", "The connection service is still starting. The device list is unavailable."))
         : await core.RequestAsync(new { op = "devices" });
     internal async Task RefreshDevicesAsync(string? forgottenCode = null) { if (console is not null) await console.RefreshDevicesAsync(forgottenCode); }
     internal async Task VerifyDeviceEditForTestAsync(string code, bool forget = false)
@@ -674,7 +714,7 @@ internal sealed partial class ClientShell
     }
     internal async Task EditDeviceAsync(string code, string? hostKey, string? alias, bool forget)
     {
-        if (core is null) throw new InvalidOperationException("设备服务尚未就绪");
+        if (core is null) throw new InvalidOperationException(L.Text("设备服务尚未就绪", "The device service is still starting"));
         await core.RequestAsync(new { op = "editDevice", code, hostKey, alias, forget });
         if (forget) ForgetDeviceSnapshot(code);
         if (forget && !Isolated && !AutomationLease.Active)
@@ -683,14 +723,14 @@ internal sealed partial class ClientShell
             if (UserPreferences.Current.PinRank(pinKey) != int.MaxValue)
             {
                 try { await UserPreferences.SaveAsync(p => p.WithPin(pinKey, false)); }
-                catch (Exception error) { Error?.Invoke("设备已移除，但置顶记录清理失败：" + error.Message); }
+                catch (Exception error) { Error?.Invoke(L.Text("设备已移除，但置顶记录清理失败：", "Device removed but its pin could not be cleared: ") + error.Message); }
             }
         }
         await RefreshDevicesAsync(forget ? code : null);
     }
     internal async Task<(string Code, string Pairing)> ReadPairingAsync(bool keepVisible)
     {
-        if (core is null) throw new InvalidOperationException("本机服务尚未就绪");
+        if (core is null) throw new InvalidOperationException(L.Text("本机服务尚未就绪", "The local service is still starting"));
         bool wasVisible = pairingVisible;
         if (keepVisible) pairingVisible = true;
         var completion = new TaskCompletionSource<(string, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -788,8 +828,6 @@ internal sealed partial class ClientShell
             if (command != 0) ui.TryEnqueue(() =>
             {
                 if (command == 1) OpenConsole();
-                else if (command == 2) _ = StopSharingAsync();
-                else if (command == 3) _ = SetTerminalAsync();
                 else if (command == 4) _ = RequestLifecycleAsync(exit: true);
                 else if (command == 5) _ = ExitAsync(false);
                 else if (command == 6) _ = RequestLifecycleAsync(exit: false);
@@ -797,21 +835,16 @@ internal sealed partial class ClientShell
             await Task.Delay(100);
         }
     }
-    private async Task SetTerminalAsync()
-    {
-        try { if (remoteTerminal.HasValue && core is not null) await core.RequestAsync(new { op = "remoteTerminal", on = !remoteTerminal.Value }); }
-        catch (Exception error) { OpenConsole(); Error?.Invoke(error.Message); }
-    }
     private void UpdateTrayStatus()
     {
         if (tray is { IsInvalid: false })
-            NativeTray.awt_status(tray, SharingStatus, !ExitStopsHost ? -2 : remoteTerminal.HasValue ? (remoteTerminal.Value ? 1 : 0) : -1, HostControllers);
+            NativeTray.awt_status(tray, SharingStatus, HostControllers);
     }
     internal async Task StopSharingAsync()
     {
         if (core is null || HostControllers == 0) return;
         try { await core.RequestAsync(new { op = "kick" }); }
-        catch (Exception error) { ReportError("停止共享失败：" + error.Message); }
+        catch (Exception error) { ReportError(L.Text("停止共享失败：", "Could not stop sharing: ") + error.Message); }
     }
     internal async Task RequestLifecycleAsync(bool exit)
     {
@@ -821,19 +854,20 @@ internal sealed partial class ClientShell
         {
             while (true)
             {
-                var impact = (Desktop: ActiveDesktops, Terminal: ActiveTerminals, Incoming: exit && ExitStopsHost ? HostControllers : 0u);
+                var impact = (Desktop: ActiveDesktops, Terminal: ActiveTerminals, Incoming: HostControllers);
                 if (impact == (0, 0, 0u)) break;
                 OpenConsole();
-                string effect = exit && ExitStopsHost ? $"本机被控服务也将停止，当前接入本机的 {impact.Incoming} 个控制端将断开。" :
-                    exit ? "本程序未启用本机被控服务。" : "本机被控服务及传入连接不受影响。";
-                string action = exit ? "退出 Airhand" : "断开我的远程会话";
-                if (console is null || !await console.ConfirmLifecycleAsync(action, $"将断开你的 {impact.Desktop} 个桌面会话、{impact.Terminal} 个终端会话。\n{effect}")) return;
-                if (ActiveDesktops <= impact.Desktop && ActiveTerminals <= impact.Terminal && (!exit || !ExitStopsHost || HostControllers <= impact.Incoming)) break;
+                string message = L.Format("将断开你发起的 {0} 个桌面会话、{1} 个终端会话，以及接入本机的 {2} 个控制端。", "This disconnects your outgoing sessions ({0} desktop, {1} terminal) and all controllers connected to this device ({2}).", impact.Desktop, impact.Terminal, impact.Incoming);
+                if (ExitStopsHost)
+                    message += "\n" + (exit ? L.Text("本机被控服务也将停止。", "The local remote access service will also stop.") : L.Text("本机被控服务将继续运行，可以重新连接。", "The local remote access service will keep running and accept new connections."));
+                string action = exit ? L.Text("退出", "Quit") : L.Text("断开连接", "Disconnect");
+                if (console is null || !await console.ConfirmLifecycleAsync(action, message)) return;
+                if (ActiveDesktops <= impact.Desktop && ActiveTerminals <= impact.Terminal && HostControllers <= impact.Incoming) break;
             }
             if (exit) await ExitAsync(ExitStopsHost);
-            else await DisconnectOutgoingAsync();
+            else await Task.WhenAll(StopSharingAsync(), DisconnectOutgoingAsync());
         }
-        catch (Exception error) { ReportError("操作未完成：" + error.Message); }
+        catch (Exception error) { ReportError(L.Text("操作未完成：", "Could not complete the operation: ") + error.Message); }
         finally { lifecycleActionPending = false; }
     }
     private async Task SetMicrophoneAsync(Session session)
@@ -859,8 +893,10 @@ internal sealed partial class ClientShell
             if (snapshotCache is not null) await snapshotCache.Pending;
             await TerminalPane.ShutdownAsync();
             await DisplaySwitchLog.StopAsync();
+            L.Changed -= UpdateTrayStatus;
             app.ReleaseDevelopmentInstance(); app.Exit();
         }
-        catch (Exception error) { exiting = false; OpenConsole(); Error?.Invoke("退出未完成：" + error.Message); }
+        catch (Exception error) { exiting = false; OpenConsole(); Error?.Invoke(L.Text("退出未完成：", "Could not exit: ") + error.Message); }
     }
+    internal Task RestartAsync() => app.RestartClientAsync();
 }

@@ -23,7 +23,9 @@ use airhand_proto::session::{DisplayInfo, InputEvent};
 pub(crate) use macos::{INJECTED, modifier_mask};
 pub use thread::InjectorThread;
 #[cfg(windows)]
-pub(crate) use windows::{INJECTED, recent_absolute_target, uipi_blocked as windows_uipi_blocked};
+pub(crate) use windows::{
+    INJECTED, recent_absolute_target, recent_menu_hint, uipi_blocked as windows_uipi_blocked,
+};
 
 pub struct Injector {
     #[cfg(windows)]
@@ -50,7 +52,9 @@ impl Injector {
     #[allow(unused_variables)]
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         #[cfg(all(windows, feature = "winui-host"))]
-        if crate::windows_client::observe_isolated_input(events) { return; }
+        if crate::windows_client::observe_isolated_input(events) {
+            return;
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.inner.handle(events, display);
     }

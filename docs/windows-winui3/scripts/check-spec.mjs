@@ -56,7 +56,7 @@ for (let number = 1; number <= 22; number++) {
   if (!new RegExp(`^\\| ${id} \\|`, 'm').test(conflicts)) errors.push(`Conflict missing: ${id}`);
 }
 const cases = [...coverage.matchAll(/^\| (A\d+) \|/gm)].map(match => match[1]);
-if (new Set(cases).size !== cases.length || cases.length !== 38) errors.push('Acceptance case count/id mismatch');
+if (new Set(cases).size !== cases.length || cases.length !== 39) errors.push('Acceptance case count/id mismatch');
 const localeKeys = baseline.localeIndex.map(item => new Set(item.entries.map(entry => entry.key)));
 for (const key of localeKeys[0]) if (!localeKeys[1].has(key)) errors.push(`English locale key missing: ${key}`);
 for (const key of localeKeys[1]) if (!localeKeys[0].has(key)) errors.push(`Chinese locale key missing: ${key}`);

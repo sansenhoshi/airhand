@@ -24,12 +24,20 @@ internal sealed partial class VideoWindow
         if (remote) viewportLayer.Children.Add(inputLayer);
         viewportExtent.Children.Add(viewportLayer); viewportScroll.Content = viewportExtent;
         viewportScroll.SizeChanged += (_, _) => { ApplyVideoViewport(); UpdateNativeRelative(); UpdateNativeViewport(); };
-        viewportScroll.ViewChanged += (_, _) => { if (!applyingViewport) ReleaseInput(); if (viewportFit) ApplyVideoViewport(); UpdateNativeRelative(); };
+        viewportScroll.ViewChanged += (_, _) =>
+        {
+            if (viewportFit) ApplyVideoViewport();
+            else if (!applyingViewport) ReleaseInput();
+            UpdateNativeRelative();
+        };
         viewportScroll.Loaded += (_, _) => ApplyVideoViewport();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(viewportScroll, "Session.VideoViewport");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(viewportScroll, "远程画面滚动区域");
+        RefreshViewportLanguage();
         return viewportScroll;
     }
+    private void RefreshViewportLanguage() =>
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(viewportScroll, L.Text("远程画面滚动区域", "Remote video scrolling area"));
+
     private void QueueViewportRefresh()
     {
         if (Interlocked.Exchange(ref viewportQueued, 1) != 0) return;
@@ -74,8 +82,8 @@ internal sealed partial class VideoWindow
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, "Menu.View." + (fit ? "Fit" : ((int)(zoom * 100)).ToString()));
             item.Click += (_, _) => SetVideoView(fit, zoom); PrepareMenuRow(item); window.Items.Add(item);
         }
-        Item("适应窗口", true, 1); Item("实际大小 1:1", false, 1);
-        var zooms = new MenuFlyoutSubItem { Text = "本地放大" }; PrepareMenuRow(zooms);
+        Item(L.Text("适应窗口", "Fit to window"), true, 1); Item(L.Text("实际大小 1:1", "Actual size 1:1"), false, 1);
+        var zooms = new MenuFlyoutSubItem { Text = L.Text("本地放大", "Local zoom") }; PrepareMenuRow(zooms);
         foreach (double zoom in new[] { 1.5, 2, 2.5, 3, 3.5, 4 })
         {
             var item = new RadioMenuFlyoutItem { Text = (zoom * 100).ToString("0") + "%", GroupName = menuScope + "viewport", IsChecked = !viewportFit && viewportZoom == zoom };

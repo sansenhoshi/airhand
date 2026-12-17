@@ -4,9 +4,9 @@
 //!（UAC 确认框、锁屏所在的安全桌面也一样，见 [`crate::host::desktop`]）。所有会话共用这个线程，事件按顺序注入。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
@@ -20,8 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use super::keymap::{self, Key};
@@ -32,6 +32,39 @@ pub(crate) const INJECTED: usize = 0x4169_7248; // "AirH"
 
 static NEXT_INJECTOR_ID: AtomicU64 = AtomicU64::new(1);
 static LAST_ABSOLUTE_MOVE: Mutex<Option<AbsoluteMove>> = Mutex::new(None);
+// A hint can corroborate pointer motion, but cannot unlock a game by itself.
+// Retain no key identity or text, just the window and time of a successful press.
+static MENU_HINT: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+
+fn possible_menu_key(code: &str) -> bool {
+    matches!(
+        code,
+        "Escape"
+            | "MetaLeft"
+            | "MetaRight"
+            | "OSLeft"
+            | "OSRight"
+            | "Tab"
+            | "KeyB"
+            | "KeyI"
+            | "KeyM"
+    )
+}
+
+pub(crate) fn recent_menu_hint(
+    foreground: usize,
+    game: usize,
+    locked_at: Instant,
+    now: Instant,
+) -> bool {
+    MENU_HINT.lock().is_ok_and(|hint| {
+        hint.is_some_and(|(window, at)| {
+            (window == foreground || window == game)
+                && at >= locked_at
+                && now.saturating_duration_since(at) < Duration::from_secs(1)
+        })
+    })
+}
 
 #[derive(Clone, Copy)]
 struct AbsoluteMove {
@@ -160,6 +193,7 @@ impl WinInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.batch.clear();
         let mut absolute_target = None;
+        let mut menu_hint = None;
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -205,7 +239,9 @@ impl WinInjector {
                         continue;
                     };
                     if *down {
-                        self.keys.insert(k);
+                        if self.keys.insert(k) && possible_menu_key(code) {
+                            menu_hint = Some(self.batch.len());
+                        }
                     } else if !self.keys.remove(&k) {
                         // 没按下过的键不发送抬起，避免干扰本地用户
                         continue;
@@ -227,7 +263,7 @@ impl WinInjector {
                 | InputEvent::GamepadRemoved { .. } => {}
             }
         }
-        self.flush(absolute_target);
+        self.flush(absolute_target, menu_hint);
     }
 
     fn push_release_all(&mut self) {
@@ -243,10 +279,10 @@ impl WinInjector {
     pub fn release_all(&mut self) {
         self.batch.clear();
         self.push_release_all();
-        self.flush(None);
+        self.flush(None, None);
     }
 
-    fn flush(&mut self, absolute_target: Option<(usize, (i32, i32))>) {
+    fn flush(&mut self, absolute_target: Option<(usize, (i32, i32))>, menu_hint: Option<usize>) {
         if self.batch.is_empty() {
             return;
         }
@@ -254,6 +290,7 @@ impl WinInjector {
             owner: self.id,
             inputs: std::mem::take(&mut self.batch),
             absolute_target,
+            menu_hint,
         });
     }
 }
@@ -262,6 +299,7 @@ struct InjectorBatch {
     owner: u64,
     inputs: Vec<INPUT>,
     absolute_target: Option<(usize, (i32, i32))>,
+    menu_hint: Option<usize>,
 }
 
 /// 当高权限前台窗口（例如管理员运行的截图工具）触发 Windows UIPI 时，`KEYUP` / `BUTTONUP` 可能在 `KEYDOWN` 成功后
@@ -428,7 +466,11 @@ impl InjectorState {
             self.pending_since = None;
             return;
         }
-        let releases: Vec<INPUT> = pending.iter().copied().map(HeldTarget::release_input).collect();
+        let releases: Vec<INPUT> = pending
+            .iter()
+            .copied()
+            .map(HeldTarget::release_input)
+            .collect();
         let sent = send(&releases).min(releases.len());
         for released in &pending[..sent] {
             self.os_held.retain(|t| t != released);
@@ -514,9 +556,8 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
                 crate::host::dpi_aware(|| {
                     if let Some(batch) = next {
                         let total = batch.inputs.len();
-                        let foreground = batch
-                            .absolute_target
-                            .map(|_| unsafe { GetForegroundWindow().0 as usize });
+                        let foreground = (batch.absolute_target.is_some() || batch.menu_hint.is_some())
+                            .then(|| unsafe { GetForegroundWindow().0 as usize });
                         let mut last_err = 0u32;
                         let sent = state.submit(batch.owner, &batch.inputs, now, |inputs| unsafe {
                             let n = SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize;
@@ -531,6 +572,12 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectorBatch>> = LazyLock::new(|| {
                             && let Ok(mut last) = LAST_ABSOLUTE_MOVE.lock()
                         {
                             *last = Some(AbsoluteMove { at: now, foreground, target });
+                        }
+                        if let Some(foreground) = foreground
+                            && batch.menu_hint.is_some_and(|index| index < sent)
+                            && let Ok(mut hint) = MENU_HINT.lock()
+                        {
+                            *hint = Some((foreground, now));
                         }
                         if sent < total {
                             if last_err == 5 || sent == 0 {
@@ -582,6 +629,84 @@ pub(crate) fn uipi_blocked() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_hints_exclude_movement_keys() {
+        for key in [
+            "Tab",
+            "KeyB",
+            "KeyI",
+            "KeyM",
+            "Escape",
+            "MetaLeft",
+            "MetaRight",
+        ] {
+            assert!(possible_menu_key(key));
+        }
+        for key in [
+            "KeyW",
+            "KeyA",
+            "KeyS",
+            "KeyD",
+            "Space",
+            "ShiftLeft",
+            "ControlLeft",
+        ] {
+            assert!(!possible_menu_key(key));
+        }
+    }
+
+    #[test]
+    fn menu_hint_expires_after_new_capture_or_foreground_change() {
+        let press = Instant::now();
+        *MENU_HINT.lock().unwrap() = Some((10, press));
+        let seen = press + Duration::from_millis(250);
+        assert!(recent_menu_hint(10, 10, press, seen));
+        assert!(recent_menu_hint(11, 10, press, seen));
+        assert!(!recent_menu_hint(11, 11, press, seen));
+        assert!(!recent_menu_hint(10, 10, seen, seen));
+        assert!(!recent_menu_hint(
+            10,
+            10,
+            press,
+            press + Duration::from_secs(1)
+        ));
+        *MENU_HINT.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn left_clicks_do_not_release_a_held_right_button() {
+        let mut state = InjectorState::default();
+        let now = Instant::now();
+        let edge = |button, down| {
+            let (flags, data) = button_flags(button, down);
+            mouse(flags, 0, 0, data)
+        };
+        let aim = edge(MouseButton::Right, true);
+        let right = classify(&aim).unwrap().0;
+        state.submit(1, &[aim], now, |batch| batch.len());
+        for _ in 0..2 {
+            let shot = [
+                edge(MouseButton::Left, true),
+                edge(MouseButton::Left, false),
+            ];
+            state.submit(1, &shot, now, |batch| {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(
+                    unsafe { batch[0].Anonymous.mi.dwFlags },
+                    MOUSEEVENTF_LEFTDOWN
+                );
+                assert_eq!(unsafe { batch[1].Anonymous.mi.dwFlags }, MOUSEEVENTF_LEFTUP);
+                batch.len()
+            });
+            assert_eq!(state.os_held, [right]);
+            assert!(!state.has_pending());
+        }
+        state.submit(1, &[edge(MouseButton::Right, false)], now, |batch| {
+            batch.len()
+        });
+        assert!(state.os_held.is_empty() && state.wanted_down.is_empty());
+    }
 
     #[test]
     fn side_buttons_map_to_native_xbuttons_and_release_all_releases_both() {
@@ -647,14 +772,8 @@ mod tests {
         });
         assert!(!state.has_pending());
         assert_eq!(recovered.len(), 2);
-        assert_eq!(
-            classify(&recovered[0]),
-            classify(&key_input(home, false))
-        );
-        assert_eq!(
-            classify(&recovered[1]),
-            classify(&key_input(ctrl, false))
-        );
+        assert_eq!(classify(&recovered[0]), classify(&key_input(home, false)));
+        assert_eq!(classify(&recovered[1]), classify(&key_input(ctrl, false)));
     }
 
     #[test]

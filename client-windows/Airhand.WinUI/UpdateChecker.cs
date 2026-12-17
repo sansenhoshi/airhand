@@ -13,18 +13,18 @@ internal static class UpdateChecker
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{repo}/releases/latest");
         if (!TryParseVersion(currentVersionText, out var currentVersion))
-            throw new FormatException("无法识别当前版本号。");
+            throw new FormatException(L.Text("无法识别当前版本号。", "Could not identify the current version number."));
         request.Headers.UserAgent.Add(new ProductInfoHeaderValue("Airhand", currentVersion.ToString()));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         using var response = await Http.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-            throw new InvalidOperationException("更新仓库不可访问，或尚无公开发布。");
+            throw new InvalidOperationException(L.Text("更新仓库不可访问，或尚无公开发布。", "The update repository is unavailable or has no public releases."));
         response.EnsureSuccessStatusCode();
         using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
         var root = document.RootElement;
         string tag = root.GetProperty("tag_name").GetString() ?? "";
         if (!TryParseVersion(tag, out var latestVersion))
-            throw new FormatException("无法识别 GitHub 发布的版本号。");
+            throw new FormatException(L.Text("无法识别 GitHub 发布的版本号。", "Could not identify the GitHub release version number."));
         Uri? download = null;
         if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
         {

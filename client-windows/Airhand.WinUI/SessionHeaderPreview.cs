@@ -17,7 +17,7 @@ internal sealed partial class VideoWindow
             var quality = BuildQualityMenu((_, label, _, enabled) => new MenuFlyoutSubItem { Text = label, IsEnabled = enabled });
             CheckQualityMenuGroups(quality, Check);
             var displayed = videoSurfaces.Displayed;
-            ShowRetryStatus("正在重连…", stop: true);
+            ShowRetryStatus(() => L.Text("正在重连…", "Reconnecting…"), stop: true);
             ((FrameworkElement)Content).UpdateLayout();
             var shade = (Border)sessionOverlay.Children[0];
             Check(sessionOverlay.Visibility == Visibility.Visible &&
@@ -28,6 +28,16 @@ internal sealed partial class VideoWindow
             Check(sessionOverlay.Children[1] is Border { Opacity: 1 } && stopRetryButton.Visibility == Visibility.Visible &&
                 ReferenceEquals(videoSurfaces.Displayed, displayed) && displayed.Panel.Opacity == 1 && !StreamOperable,
                 "the reconnect card stays fully visible above the retained video surface and remote input stays paused");
+            try
+            {
+                SetRetryCountdown(() => L.Text("连接中断。", "Connection lost."), 4);
+                L.Apply(L.English);
+                Check(overlayText.Text == "Connection lost.\nRetrying in 4 s." &&
+                    stopRetryButton.Content as string == "Stop retrying" &&
+                    ReferenceEquals(videoSurfaces.Displayed, displayed) && !StreamOperable,
+                    "reconnect countdown follows English in the existing session window");
+            }
+            finally { L.Apply(L.Chinese); }
             SetConnected(1, 1, remoteName.Text);
             Check(sessionOverlay.Visibility == Visibility.Collapsed, "a successful reconnect clears the shade with the session card");
             await File.WriteAllTextAsync(Path.ChangeExtension(evidence, ".session-ui.json"), JsonSerializer.Serialize(checks));
@@ -51,21 +61,53 @@ internal sealed partial class VideoWindow
             Check(metricFields.Children.OfType<TextBlock>().All(field => Microsoft.UI.Xaml.Documents.Typography.GetNumeralAlignment(field) == FontNumeralAlignment.Tabular), "all three performance fields use tabular digits");
             string initialName = remoteName.Text;
             SetDeviceDisplayName(initialName, "DESIGN-WS01");
+            MediaStatus(JsonSerializer.SerializeToElement(new { type = "privacy", state = "off" }));
             MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, videoRxKbps = 7800, audioKbps = 200, statsWindowMs = 1000, rttMs = 12, stallPct = 1.5, width = 1920, height = 1080, direct = true }));
             Check(ToolTipService.GetToolTip(sessionMetrics) is ToolTip &&
                 tipDeviceValue.Text == $"{initialName}（DESIGN-WS01）" &&
                 tipCodeValue.Text == "123 456" &&
-                tipLinkValue.Text == "直连" &&
+                tipLinkValue.Text == "直连 · QUIC/UDP" &&
                 tipPerfValue.Text == "60 FPS · 8Mbps · 12ms" &&
                 tipEncoderValue.Text == "H.264 · 硬件编码" &&
                 tipLossValue.Text == "1.5%",
                 "hovering the right-side metrics exposes device/alias, code, link route, performance, encoder and packet-loss impact");
-            var aliasedDetails = BuildConnectionDetailsContent().Children.OfType<TextBlock>().Select(t => t.Text).ToArray();
-            Check(aliasedDetails.Contains("原设备名：DESIGN-WS01") && aliasedDetails.Contains("丢包影响：1.5%"),
-                "connection details also expose reported hostname and packet-loss impact");
-            Check(aliasedDetails.Any(t => t.StartsWith("性能：", StringComparison.Ordinal) &&
+            var aliasedDetails = BuildConnectionDetailsContent();
+            var summaryRows = DetailRows(aliasedDetails);
+            Check(summaryRows.Contains($"{initialName}（DESIGN-WS01）") &&
+                summaryRows.Any(t => t.Contains("60 FPS · 8Mbps · 12ms", StringComparison.Ordinal) && t.Contains("1.5%", StringComparison.Ordinal)),
+                "the summary shows the reported hostname and packet-loss impact alongside the compact performance sample");
+            Check(summaryRows.Contains("防窥模式：已关闭") && summaryRows.Contains("连接安全码：UI-FIXTURE") &&
+                summaryRows.Any(t => t.Contains("正在等待画面", StringComparison.Ordinal)),
+                "privacy state, safety code, and active startup wait are visible in the summary");
+            var diagnostics = aliasedDetails.Children.OfType<Expander>().Single();
+            Check(!diagnostics.IsExpanded && !summaryRows.Any(t => t.Contains("1000 ms 窗口", StringComparison.Ordinal) ||
+                t.Contains("全部物理屏幕", StringComparison.Ordinal)),
+                "detailed samples are collapsed by default");
+            diagnostics.IsExpanded = true;
+            var diagnosticRows = DetailRows((StackPanel)diagnostics.Content);
+            Check(diagnosticRows.Any(t =>
                 t.Contains("视频", StringComparison.Ordinal) && t.Contains("音频", StringComparison.Ordinal) && t.Contains("1000 ms 窗口", StringComparison.Ordinal)),
-                "connection details retain the video and audio rates and the measurement window");
+                "expanded diagnostics retain the video and audio rates and the measurement window");
+            Check(diagnosticRows.Any(t => t.Contains("全部物理屏幕", StringComparison.Ordinal)) &&
+                !diagnosticRows.Any(t => t.Contains("尚无样本", StringComparison.Ordinal)),
+                "expanded diagnostics retain the privacy explanation and omit timing placeholders");
+            try
+            {
+                uint originalSession = SessionId;
+                int? originalDisplay = displays.Current;
+                L.Apply(L.English);
+                ((FrameworkElement)Content).UpdateLayout();
+                Check(SessionId == originalSession && displays.Current == originalDisplay &&
+                    ReferenceEquals(videoSurfaces.Displayed, displayed) &&
+                    controlCenterLabel.Text == "Control Center" && displayTabItems[0].Label.Text.StartsWith("Screen 1", StringComparison.Ordinal),
+                    "the open session and selected display stay in place as the toolbar and tabs switch to English");
+                Check(tipLinkValue.Text == "Direct · QUIC/UDP" && tipEncoderValue.Text == "H.264 · Hardware encoding" &&
+                    telemetry.Statistics.Contains("Total received", StringComparison.Ordinal),
+                    "English metrics reuse the latest route, codec and video samples");
+                Check(controlCenterLabel.Visibility == Visibility.Visible && controlCenterLabel.ActualWidth > 0 && !controlCenterLabel.IsTextTrimmed,
+                    $"the control center button fits its English label ({controlCenterTrigger!.Width:F0} DIP button, {controlCenterLabel.ActualWidth:F0} DIP label)");
+            }
+            finally { L.Apply(L.Chinese); }
             SetDeviceDisplayName(initialName, initialName);
             bool originalOverlay = showCursorInFrame;
             int beforeOverlayActions = actions.Count, overlayChanges = 0;
@@ -86,8 +128,11 @@ internal sealed partial class VideoWindow
                 ControlSettingsChanged -= CountOverlayChange;
             }
             Check(overlayChanges == 2 && actions.Count == beforeOverlayActions, "turning the local overlay back also sends no remote command");
-            var details = BuildConnectionDetailsContent().Children.OfType<TextBlock>().Select(t => t.Text).ToArray();
-            Check(details.Contains(remoteName.Text) && details.Contains("控制码：" + remoteCode.Text) && details.Contains("连接方式：" + telemetry.Link), "connection details preserve full device name, code and route");
+            var details = DetailRows(BuildConnectionDetailsContent());
+            Check(details.Contains(remoteName.Text) &&
+                details.Any(t => t.Contains(remoteCode.Text, StringComparison.Ordinal)) &&
+                details.Any(t => t.Contains("直连 · QUIC/UDP", StringComparison.Ordinal)),
+                "connection details preserve full device name, code and media transport");
             var host = (Grid)Content;
             var detailsFrame = BuildConnectionDetailsPanel();
             var detailsScroll = (ScrollViewer)detailsFrame.Child;
@@ -98,6 +143,9 @@ internal sealed partial class VideoWindow
             detailsFrame.VerticalAlignment = VerticalAlignment.Top;
             Grid.SetRowSpan(detailsFrame, host.RowDefinitions.Count);
             FitConnectionDetailsPanel(detailsFrame, 320, 260);
+            var detailsLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnDetailsLoaded(object sender, RoutedEventArgs args) => detailsLoaded.TrySetResult();
+            detailsBody.Loaded += OnDetailsLoaded;
             host.Children.Add(detailsFrame);
             try
             {
@@ -113,8 +161,20 @@ internal sealed partial class VideoWindow
                 Check(detailsFrame.ActualWidth > 550 && detailsFrame.ActualWidth <= 561 && longRow.ActualHeight > 0 &&
                     longRow.ActualHeight < narrowTextHeight && detailsScroll.ScrollableWidth <= 1,
                     "the same open panel grows and reflows its text into fewer lines at a wider size");
+                await detailsLoaded.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                var routeRow = detailsBody.Children.OfType<TextBlock>().Single(t => t.Text.Contains("直连 · QUIC/UDP", StringComparison.Ordinal));
+                var mountedDiagnostics = detailsBody.Children.OfType<Expander>().Single();
+                mountedDiagnostics.IsExpanded = true;
+                MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, rttMs = 15, width = 1920, height = 1080, frames = 3, direct = false }));
+                Check(ReferenceEquals(detailsScroll.Content, detailsBody) &&
+                    routeRow.Text.Contains("中转 · QUIC/UDP", StringComparison.Ordinal) && mountedDiagnostics.IsExpanded,
+                    "the open details update the same media route row and keep diagnostics expanded");
             }
-            finally { host.Children.Remove(detailsFrame); }
+            finally
+            {
+                detailsBody.Loaded -= OnDetailsLoaded;
+                host.Children.Remove(detailsFrame);
+            }
             var firstTab = displayTabItems[0].Item; var secondTab = displayTabItems[1].Item;
             ulong beforeDisplayEpoch = Stats.StreamEpoch;
             Check(ReferenceEquals(displayTabs.SelectedItem, firstTab), "the actual current display initializes native selection");
@@ -137,7 +197,10 @@ internal sealed partial class VideoWindow
                 MediaStatus(JsonSerializer.SerializeToElement(new { type = "stats", fps = 60, kbps = 8000, rttMs = 15, width = 1920, height = 1080, direct }));
                 var chrome = sessionToolbar!;
                 Check(Math.Abs(((FrameworkElement)Content).ActualWidth - width) < 1, $"{width} DIP fixture width is measured correctly");
-                Check(linkText.Text == (direct ? "直连" : "中转") && linkText.Parent is null && linkText.Visibility == Visibility.Collapsed, $"{width} DIP transport route remains available to details without a redundant badge");
+                var expectedRoute = direct ? "直连 · QUIC/UDP" : "中转 · QUIC/UDP";
+                Check(linkText.Text == expectedRoute && linkText.Parent is null && linkText.Visibility == Visibility.Collapsed &&
+                    DetailRows(BuildConnectionDetailsContent()).Any(t => t.Contains(expectedRoute, StringComparison.Ordinal)),
+                    $"{width} DIP details expose the current media route and protocol without a redundant titlebar badge");
                 Check(displayText.Text.Contains("2/2") && displayTabs.Visibility == Visibility.Visible && displayTabs.TabItems.Count == 2, $"{width} DIP multiple display tabs remain available without a dropdown replacement");
                 double right = chrome.ActualWidth - chrome.Padding.Right - SessionCaptionWidth;
                 double previous = -1;
@@ -214,7 +277,9 @@ internal sealed partial class VideoWindow
                         slotLeft += field.Width + SessionChromeLayout.MetricGap;
                     }
                 }
-                Check(BuildConnectionDetailsContent().Children.OfType<TextBlock>().Any(t => t.Text == "性能：" + telemetry.Statistics), $"{width} DIP details preserve the complete statistics when header text is ellipsized");
+                var currentDetails = BuildConnectionDetailsContent();
+                var currentDiagnostics = (StackPanel)currentDetails.Children.OfType<Expander>().Single().Content;
+                Check(DetailRows(currentDiagnostics).Any(t => t.Contains(telemetry.Statistics, StringComparison.Ordinal)), $"{width} DIP expanded diagnostics preserve the complete statistics when header text is ellipsized");
                 await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, $".{width}.png"));
             }
             var many = Enumerable.Range(0, 8).Select(i => new { index = i, name = "Long physical display " + i, width = 1920, height = 1080, primary = i == 0 }).ToArray();
@@ -263,6 +328,9 @@ internal sealed partial class VideoWindow
         }
         finally { RemoteAction -= actions.Add; }
     }
+    private static string[] DetailRows(StackPanel panel) =>
+        panel.Children.OfType<TextBlock>().Where(t => t.Visibility == Visibility.Visible).Select(t => t.Text).ToArray();
+
     private static FrameworkElement? FindHeaderElement(DependencyObject parent, string name)
     {
         if (parent is FrameworkElement element && element.Name == name) return element;

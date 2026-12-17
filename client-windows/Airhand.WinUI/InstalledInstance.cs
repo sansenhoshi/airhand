@@ -64,7 +64,7 @@ internal sealed class InstalledInstance : IDisposable
         get
         {
             using var identity = WindowsIdentity.GetCurrent();
-            string sid = (identity.User?.Value ?? throw new InvalidOperationException("Cannot identify the current account")).Replace('-', '_');
+            string sid = (identity.User?.Value ?? throw new InvalidOperationException(L.Text("无法识别当前用户", "Cannot identify the current account"))).Replace('-', '_');
             return "Airhand.WinUI.Instance." + sid;
         }
     }

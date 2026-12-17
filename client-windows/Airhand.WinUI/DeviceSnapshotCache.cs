@@ -24,7 +24,7 @@ internal sealed class DeviceSnapshotCache(Action<string> report, string director
         catch (Exception error)
         {
             // A failed cache operation must never poison the serial chain used by later reads/writes.
-            report("设备快照缓存读写失败：" + error.Message);
+            report(L.Text("设备快照缓存读写失败：", "Could not read or write the screenshot cache: ") + error.Message);
             return fallback;
         }
     }

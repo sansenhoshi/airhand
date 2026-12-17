@@ -16,6 +16,10 @@ internal sealed partial class VideoWindow
     private readonly RemoteCursorState remoteCursor = new();
     private readonly RemoteContacts contacts = new();
     private readonly SessionInputPolicy inputPolicy = new();
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? desktopTimer;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? relativeClipRetry;
+    private ScreenClipBounds? relativeClip;
+    private int relativeClipRetries;
     private double cursorX, cursorY;
     private bool pointerInside, touchSupported;
     private bool showCursorInFrame = true;
@@ -28,7 +32,7 @@ internal sealed partial class VideoWindow
     internal void NotifyCursorCaptureReverted(bool captureFailed)
     {
         RecordReadiness(captureFailed ? "cursor-source-reverted-capture-error" : "cursor-source-reverted-unconfirmed", 0);
-        ShowLocalNotice((captureFailed ? "对端报告画面采集失败。" : "未确认切换后的新画面。") + "已请求恢复原始采集，本机光标叠加设置未变。");
+        ShowLocalNotice((captureFailed ? L.Text("对端报告画面采集失败。", "The remote device reported a capture failure. ") : L.Text("未确认切换后的新画面。", "No new frame was confirmed after the switch. ")) + L.Text("已请求恢复原始采集，本机光标叠加设置未变。", "Restoration of the original capture was requested. Your local cursor setting is unchanged."));
     }
     private bool RemoteCursorHidden => remoteCursor.Known && !remoteCursor.Visible;
     private bool WantsRelative => peerPlatform is not ("android" or "ios") && contacts.Count == 0 &&
@@ -54,12 +58,58 @@ internal sealed partial class VideoWindow
             bool wasRelative = WantsRelative, wasSeparate = SeparateVisibleCursor;
             bool foregroundActive = IsWindowForeground && IsNativeInputActive;
             if (!remoteCursor.Read(Convert.FromBase64String(encoded))) return;
-            inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, mouseButtons != 0);
+            if (mouseMode == "auto")
+            {
+                long now = VideoMilliseconds;
+                bool pending = inputPolicy.DesktopDueMs.HasValue;
+                inputPolicy.ObserveCursor(RemoteCursorHidden, now);
+                if (!pending && inputPolicy.DesktopDueMs is long due)
+                    RecordReadiness("mouse-auto-desktop-candidate", due - now);
+                else if (pending && inputPolicy.DesktopDueMs is null)
+                    RecordReadiness("mouse-auto-desktop-cancelled", 0);
+                ScheduleDesktopReturn();
+            }
             inputPolicy.OnRemoteCursorChanged(wasRelative, WantsRelative, foregroundActive);
+            if (!wasRelative && WantsRelative) RecordReadiness("mouse-auto-relative", 0);
             UpdateNativeRelative(); UpdateCursorVisual(); UpdateNativeViewport();
             if (!wasSeparate && SeparateVisibleCursor && DrawCursorOnHost) RemoteAction?.Invoke("cursor-metadata");
         }
         catch (FormatException) { }
+    }
+    private void ScheduleDesktopReturn()
+    {
+        // The final button up or input cancellation schedules a new tick even
+        // if the peer never sends another cursor packet.
+        if (closed || inputPolicy.TrackingClick || inputPolicy.DesktopDueMs is not long due)
+        {
+            desktopTimer?.Stop();
+            return;
+        }
+        if (desktopTimer is null)
+        {
+            desktopTimer = DispatcherQueue.CreateTimer();
+            desktopTimer.IsRepeating = false;
+            desktopTimer.Tick += (_, _) =>
+            {
+                if (closed || inputPolicy.DesktopDueMs is null || inputPolicy.TrackingClick) return;
+                if (!TryReturnToDesktop()) ScheduleDesktopReturn();
+            };
+        }
+        if (desktopTimer.IsRunning) return;
+        desktopTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, due - VideoMilliseconds));
+        desktopTimer.Start();
+    }
+    private bool TryReturnToDesktop()
+    {
+        if (!inputPolicy.TryReturnToDesktop(VideoMilliseconds)) return false;
+        desktopTimer?.Stop();
+        RecordReadiness("mouse-auto-desktop", 0);
+        UpdateNativeRelative();
+        if (IsNativeInputActive && contacts.Count == 0)
+            NativeInput.awi_owner(inputHandle!, true, true, false);
+        UpdateCursorVisual();
+        UpdateNativeViewport();
+        return true;
     }
     private void UpdateCursorVisual()
     {
@@ -86,24 +136,69 @@ internal sealed partial class VideoWindow
     }
     private void UpdateNativeRelative()
     {
-        if (inputHandle is null || closed) return;
-        bool shouldLock = WantsRelative && !inputPolicy.RelativeClickRequired && IsWindowForeground && allowInput && StreamOperable && !LocalInputBlocked && IsNativeInputActive;
-        if (!shouldLock || Content is not FrameworkElement root)
+        if (inputHandle is not { IsClosed: false, IsInvalid: false } keys || closed) return;
+        if (!RelativeLocked)
         {
-            NativeInput.awi_relative(inputHandle, false, 0, 0, 0, 0);
+            ClearRelativeClip();
             return;
         }
-        var origin = new ScreenPoint(); ClientToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this), ref origin);
+        if (!TryGetRelativeClip(out var clip))
+        {
+            // Layout can be unsettled during a move, resize, or presenter change.
+            // Keep the current constraint in place while waiting for valid metrics.
+            if (relativeClipRetries >= 6)
+            {
+                RecordReadiness("mouse-relative-clip-layout-timeout", 0);
+                ReleaseInput();
+                inputPolicy.OnRelativeLockFailed();
+                return;
+            }
+            if (relativeClipRetry is null)
+            {
+                relativeClipRetry = DispatcherQueue.CreateTimer();
+                relativeClipRetry.Interval = TimeSpan.FromMilliseconds(25);
+                relativeClipRetry.IsRepeating = true;
+                relativeClipRetry.Tick += (_, _) =>
+                {
+                    ++relativeClipRetries;
+                    UpdateNativeRelative();
+                };
+            }
+            if (!relativeClipRetry.IsRunning)
+            {
+                RecordReadiness("mouse-relative-clip-layout-pending", 0);
+                relativeClipRetry.Start();
+            }
+            return;
+        }
+        relativeClipRetry?.Stop();
+        relativeClipRetries = 0;
+        if (relativeClip == clip) return;
+        relativeClip = clip;
+        NativeInput.awi_relative(keys, true, clip.Left, clip.Top, clip.Width, clip.Height);
+    }
+    private bool TryGetRelativeClip(out ScreenClipBounds clip)
+    {
+        clip = default;
+        var origin = new ScreenPoint();
+        if (Content is not FrameworkElement root || !inputLayer.IsLoaded || !viewportScroll.IsLoaded ||
+            inputLayer.XamlRoot != root.XamlRoot || viewportScroll.XamlRoot != root.XamlRoot ||
+            !ClientToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this), ref origin))
+            return false;
         var layerOffset = inputLayer.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point());
         var scrollOffset = viewportScroll.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point());
         double scale = Ui.WindowScale(this);
-        if (!PointerTransform().TryClipBounds(origin.X, origin.Y, layerOffset.X, layerOffset.Y,
-            scrollOffset.X, scrollOffset.Y, viewportScroll.ActualWidth, viewportScroll.ActualHeight, scale, out var clip))
-        {
-            NativeInput.awi_relative(inputHandle, false, 0, 0, 0, 0);
-            return;
-        }
-        NativeInput.awi_relative(inputHandle, true, clip.Left, clip.Top, clip.Width, clip.Height);
+        return PointerTransform().TryClipBounds(origin.X, origin.Y, layerOffset.X, layerOffset.Y,
+            scrollOffset.X, scrollOffset.Y, viewportScroll.ActualWidth, viewportScroll.ActualHeight, scale, out clip);
+    }
+    private void ClearRelativeClip()
+    {
+        relativeClipRetry?.Stop();
+        relativeClipRetries = 0;
+        if (relativeClip is null) return;
+        relativeClip = null;
+        if (inputHandle is { IsClosed: false, IsInvalid: false } keys)
+            NativeInput.awi_relative(keys, false, 0, 0, 0, 0);
     }
     private static int TouchPhaseCode(string phase) => phase switch
     {
@@ -127,7 +222,7 @@ internal sealed partial class VideoWindow
         if (phase == "cancel") { if (contacts.End(pointer, true) is { } cancelled) SendTouch(cancelled); if (contacts.Count == 0) ReleaseInput(); return; }
         if (!RemoteContacts.CanForward(touchSupported, ActiveVideoStream))
         {
-            if (phase == "down") { ReleaseInput(); ShowLocalNotice(!touchSupported ? "对端未声明触摸能力；当前协议的笔接触也需要该能力。" : "当前协议触摸仅支持首路画面；请切回连接时的屏幕。"); }
+            if (phase == "down") { ReleaseInput(); ShowLocalNotice(!touchSupported ? L.Text("对端未声明触摸能力；当前协议的笔接触也需要该能力。", "The remote device has not reported touch support. Pen contact requires touch support too.") : L.Text("当前协议触摸仅支持首路画面；请切回连接时的屏幕。", "Touch works on the first stream only. Switch back to the screen you connected to.")); }
             return;
         }
         var position = args.GetCurrentPoint(inputLayer).Position;
@@ -147,7 +242,7 @@ internal sealed partial class VideoWindow
         if (phase == "down" && point is not null) inputLayer.CapturePointer(args.Pointer);
         if (phase == "up") { inputLayer.ReleasePointerCapture(args.Pointer); if (contacts.Count == 0) ReleaseInput(); }
     }
-    private string TouchCapabilityCaption => !touchSupported ? "对端未报告触控支持" : ActiveVideoStream == 0 ? "当前画面支持触控" : "当前画面不支持触控";
+    private string TouchCapabilityCaption => !touchSupported ? L.Text("对端未报告触控支持", "Remote touch support unknown") : ActiveVideoStream == 0 ? L.Text("当前画面支持触控", "Touch is available for this screen") : L.Text("当前画面不支持触控", "Touch is unavailable for this screen");
     private void SetLocalCursorOverlay(bool enabled)
     {
         bool previous = showCursorInFrame;
@@ -159,12 +254,12 @@ internal sealed partial class VideoWindow
     }
     private void BuildPointerMenu(MenuFlyout menu)
     {
-        var branch = new MenuFlyoutSubItem { Text = "鼠标与触控", Icon = Ui.Icon("hand-point-up"), IsEnabled = SessionId != 0 }; PrepareMenuRow(branch);
+        var branch = new MenuFlyoutSubItem { Text = L.Text("鼠标与触控", "Mouse and touch"), Icon = Ui.Icon("hand-point-up"), IsEnabled = SessionId != 0 }; PrepareMenuRow(branch);
         controlCenterBranches["pointer"] = branch;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(branch, "Menu.Pointer");
         if (peerPlatform is not ("android" or "ios"))
         {
-            const string label = "画面里有光标时也显示本机光标";
+            string label = L.Text("画面里有光标时也显示本机光标", "Show local cursor over captured cursor");
             var cursor = new ToggleMenuFlyoutItem { Text = label, IsChecked = showCursorInFrame };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(cursor, "Menu.Pointer.LocalCursor");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(cursor, label);
@@ -172,16 +267,16 @@ internal sealed partial class VideoWindow
             {
                 cursor.IsEnabled = mouseMode != "game";
                 string hint = cursor.IsEnabled
-                    ? "画面已包含光标时，开启会保留跟手的本机光标，关闭则只看画面里的光标。远端单独发送形状时始终使用一支系统光标。"
-                    : "游戏模式下只显示画面里的光标。";
+                    ? L.Text("画面已包含光标时，开启会保留跟手的本机光标，关闭则只看画面里的光标。远端单独发送形状时始终使用一支系统光标。", "Keep a responsive local cursor when the cursor is already visible in the video. When the remote device sends a separate cursor shape, the app shows a single system cursor.")
+                    : L.Text("游戏模式下只显示画面里的光标。", "Game mode shows the cursor captured in the video.");
                 ToolTipService.SetToolTip(cursor, hint);
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(cursor, hint);
             }
             cursor.Click += (_, _) => SetLocalCursorOverlay(cursor.IsChecked);
             foreach (var (mode, name, hint) in new[] {
-                ("auto", "自动模式", "跟随远端光标状态选择移动方式。"),
-                ("desktop", "桌面模式", "使用绝对坐标定位光标。"),
-                ("game", "游戏模式", $"使用 Raw Input 发送相对移动。按 {UserPreferences.Current.ReleaseChord} 可释放鼠标。") })
+                ("auto", L.Text("自动模式", "Automatic"), L.Text("跟随远端光标状态选择移动方式。", "Choose mouse movement based on the remote cursor state.")),
+                ("desktop", L.Text("桌面模式", "Desktop mode"), L.Text("使用绝对坐标定位光标。", "Position the cursor using absolute coordinates.")),
+                ("game", L.Text("游戏模式", "Game mode"), L.Format("使用 Raw Input 发送相对移动。按 {0} 可释放鼠标。", "Use Raw Input for relative movement. Press {0} to release the mouse.", UserPreferences.Current.ReleaseChord)) })
             {
                 var item = new RadioMenuFlyoutItem { Text = name, GroupName = menuScope + "mouse", IsChecked = mouseMode == mode };
                 ToolTipService.SetToolTip(item, hint);
@@ -192,7 +287,7 @@ internal sealed partial class VideoWindow
                     ReleaseInput(true); mouseMode = mode; ResetPointerMode();
                     if (DrawCursorOnHost != previous) RemoteAction?.Invoke("cursor-mode-changed");
                     RefreshCursorOption(); ControlSettingsChanged?.Invoke(); UpdateCursorVisual();
-                    ShowLocalNotice(mode == "game" ? $"点击画面锁定鼠标；按 {UserPreferences.Current.ReleaseChord} 释放。" : "鼠标模式已切换；滑入画面即可操作。");
+                    ShowLocalNotice(mode == "game" ? L.Format("点击画面锁定鼠标；按 {0} 释放。", "Click the video to capture the mouse. Press {0} to release it.", UserPreferences.Current.ReleaseChord) : L.Text("鼠标模式已切换；滑入画面即可操作。", "Mouse mode changed. Move the pointer into the video to control the remote device."));
                     UpdateNativeViewport();
                 };
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(item, "Menu.Pointer." + mode);
@@ -211,7 +306,8 @@ internal sealed partial class VideoWindow
 
     private void ResetPointerMode()
     {
+        desktopTimer?.Stop();
         inputPolicy.OnModeChanged();
-        inputPolicy.UpdateAutomaticRelative(RemoteCursorHidden, false);
+        if (mouseMode == "auto") inputPolicy.ObserveCursor(RemoteCursorHidden, VideoMilliseconds);
     }
 }

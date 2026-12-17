@@ -17,7 +17,7 @@ internal sealed partial class ConsoleWindow : Window
     private readonly StackPanel page = new() { Spacing = 20, Padding = new Thickness(28) };
     private readonly TextBlock server = new() { FontSize = 12, TextWrapping = TextWrapping.NoWrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly StatusNotice notice = new() { Margin = new Thickness(24, 8, 24, 0) };
-    private readonly TextBox config = new() { Header = "现有 Airhand 配置文件", PlaceholderText = "选择已有安装目录中的 config.toml" };
+    private readonly TextBox config = new() { Header = L.Text("现有 Airhand 配置文件", "Existing Airhand configuration file"), PlaceholderText = L.Text("选择已有安装目录中的 config.toml", "Select config.toml from an existing installation") };
     private readonly TextBox code = CreateNumberInput();
     private readonly TextBox pairing = CreateNumberInput("000 000");
     private static TextBox CreateNumberInput(string placeholder = "") => new()
@@ -34,8 +34,8 @@ internal sealed partial class ConsoleWindow : Window
             Names = { new Microsoft.UI.Xaml.Input.InputScopeName { NameValue = Microsoft.UI.Xaml.Input.InputScopeNameValue.Number } }
         }
     };
-    private readonly Button connect = new() { Content = "远程桌面", HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly MenuFlyoutItem terminal = new() { Text = "远程终端", Icon = Ui.Icon("terminal") };
+    private readonly Button connect = new() { Content = L.Text("远程桌面", "Remote Desktop"), HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly MenuFlyoutItem terminal = new() { Text = L.Text("远程终端", "Remote terminal"), Icon = Ui.Icon("terminal") };
     private readonly Grid terminalHost = new() { Visibility = Visibility.Collapsed };
     private ScrollViewer? home;
     private bool terminalFullscreen;
@@ -47,6 +47,8 @@ internal sealed partial class ConsoleWindow : Window
     private JsonElement deviceList = JsonSerializer.SerializeToElement(Array.Empty<object>());
     private bool lastReady;
     private int draftRevision;
+    private bool connectingDesktopDraft;
+    private TemporaryControl? pendingTemporary;
 
     internal ConsoleWindow(ClientShell shell, bool startupProbe = false)
     {
@@ -65,7 +67,11 @@ internal sealed partial class ConsoleWindow : Window
         ConfigureConsoleFrame();
         Ui.Resize(this, 1000, 725);
         code.BeforeTextChanging += (_, args) => args.Cancel = args.NewText.Length > 6 || args.NewText.Any(c => !char.IsAsciiDigit(c));
-        code.TextChanged += (_, _) => { ++draftRevision; ClearInvitationError(); UpdateState(); };
+        code.TextChanged += (_, _) =>
+        {
+            if (pendingTemporary is not null && pendingTemporary.Code != code.Text) temporaryControl.IsOn = false;
+            ++draftRevision; ClearInvitationError(); UpdateState();
+        };
         code.Paste += async (_, args) =>
         {
             args.Handled = true;
@@ -76,12 +82,12 @@ internal sealed partial class ConsoleWindow : Window
                 if (!clipboard.Contains(StandardDataFormats.Text)) return;
                 string text = await clipboard.GetTextAsync();
                 if (disposed || revision != draftRevision) return;
-                if (text.Length > 8192) throw new FormatException("连接信息过长");
+                if (text.Length > 8192) throw new FormatException(L.Text("连接信息过长", "The connection information is too long"));
                 string partial = new(text.Where(char.IsAsciiDigit).ToArray());
                 if (partial.Length is > 0 and < 6 && text.All(c => char.IsAsciiDigit(c) || char.IsWhiteSpace(c) || c == '-'))
                 {
                     if (code.Text.Length - code.SelectionLength + partial.Length > code.MaxLength)
-                        throw new FormatException("控制码最多为 6 位数字。");
+                        throw new FormatException(L.Text("控制码最多为 6 位数字。", "The control code can contain up to 6 digits."));
                     int start = code.SelectionStart; code.SelectedText = partial; code.SelectionStart = Math.Min(start + partial.Length, code.Text.Length); ClearInvitationError(); return;
                 }
                 TryFillInvitation(text);
@@ -100,7 +106,7 @@ internal sealed partial class ConsoleWindow : Window
                 if (!clipboard.Contains(StandardDataFormats.Text)) return;
                 string text = await clipboard.GetTextAsync();
                 if (disposed || revision != draftRevision) return;
-                if (text.Length > 8192) throw new FormatException("连接信息过长");
+                if (text.Length > 8192) throw new FormatException(L.Text("连接信息过长", "The connection information is too long"));
                 string trimmed = text.Trim();
                 if (trimmed.Contains("airhand://", StringComparison.OrdinalIgnoreCase))
                 {
@@ -109,7 +115,7 @@ internal sealed partial class ConsoleWindow : Window
                 }
                 string digits = new(trimmed.Where(char.IsAsciiDigit).ToArray());
                 if (digits.Length == 0 || !trimmed.All(c => char.IsAsciiDigit(c) || char.IsWhiteSpace(c) || c == '-'))
-                    throw new FormatException("配对码应为 6 位数字。");
+                    throw new FormatException(L.Text("配对码应为 6 位数字。", "The pairing code must contain 6 digits."));
                 if (digits.Length == 6)
                 {
                     pairing.Text = digits;
@@ -123,7 +129,7 @@ internal sealed partial class ConsoleWindow : Window
                     return;
                 }
                 if (pairing.Text.Length - pairing.SelectionLength + digits.Length > pairing.MaxLength)
-                    throw new FormatException("配对码最多为 6 位数字。");
+                    throw new FormatException(L.Text("配对码最多为 6 位数字。", "The pairing code can contain up to 6 digits."));
                 int start = pairing.SelectionStart;
                 pairing.SelectedText = digits;
                 pairing.SelectionStart = Math.Min(start + digits.Length, pairing.Text.Length);
@@ -136,13 +142,14 @@ internal sealed partial class ConsoleWindow : Window
         code.KeyDown += async (_, args) => { if (args.Key == Windows.System.VirtualKey.Enter) { args.Handled = true; await ConnectAsync(); } };
         pairing.KeyDown += async (_, args) => { if (args.Key == Windows.System.VirtualKey.Enter) { args.Handled = true; await ConnectAsync(); } };
         shell.Changed += UpdateState; shell.HostChanged += HostChanged; shell.Error += OnError; shell.DeviceMetadataChanged += DeviceMetadataChanged;
+        L.Changed += RefreshConsoleLanguage;
         AppWindow.Closing += async (_, args) =>
         {
             if (allowClose) return;
             args.Cancel = true;
             await RequestConsoleCloseAsync();
         };
-        Closed += (_, _) => { disposed = true; shell.Changed -= UpdateState; shell.HostChanged -= HostChanged; shell.Error -= OnError; shell.DeviceMetadataChanged -= DeviceMetadataChanged; };
+        Closed += (_, _) => { disposed = true; shell.Changed -= UpdateState; shell.HostChanged -= HostChanged; shell.Error -= OnError; shell.DeviceMetadataChanged -= DeviceMetadataChanged; L.Changed -= RefreshConsoleLanguage; };
         root.Loaded += (_, _) =>
         {
             if (selectedPage == "connect" && !offscreenConsolePreview) code.Focus(FocusState.Programmatic);
@@ -192,25 +199,31 @@ internal sealed partial class ConsoleWindow : Window
         consoleDialogOpen = true;
         try
         {
-            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = action + "？", Content = impact,
-                PrimaryButtonText = action, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = action + L.Text("？", "?"), Content = impact,
+                PrimaryButtonText = action, CloseButtonText = L.Text("取消", "Cancel"), DefaultButton = ContentDialogButton.Close };
             return await dialog.ShowAsync() == ContentDialogResult.Primary;
         }
         finally { consoleDialogOpen = false; }
     }
     private void RenderPage() => RenderWorkspacePage();
     internal void ShowSettings() { selectedDevice = null; selectedPage = "settings"; RenderPage(); }
-    internal void EditConnection(string targetCode)
+    internal void EditConnection(string targetCode, bool temporary)
     {
         selectedDevice = null; selectedPage = "connect"; RenderPage();
+        pendingTemporary = null;
         code.Text = targetCode; pairing.Text = ""; pairingArea.Visibility = Visibility.Visible;
+        temporaryControl.IsOn = temporary;
         pairing.Focus(FocusState.Keyboard);
+    }
+    internal void TemporaryConnectionStarted(TemporaryControl session)
+    {
+        if (!disposed && pendingTemporary == session && code.Text == session.Code) temporaryControl.IsOn = false;
     }
     private void UpdateState()
     {
         if (lastReady != shell.IsReady) { lastReady = shell.IsReady; if (setupCard?.Child is Panel oldSetup) oldSetup.Children.Remove(config); setupCard = null; RenderPage(); return; }
-        if (!shell.IsReady) hostState.Text = "尚未加载本机服务";
-        server.Text = shell.IsReady ? shell.ServerStatus.Caption : "尚未启动连接核心";
+        if (!shell.IsReady) hostState.Text = L.Text("尚未加载本机服务", "The local service has not started");
+        server.Text = shell.IsReady ? shell.ServerStatus.Caption : L.Text("尚未启动连接核心", "Connection service has not started");
         if (!uiPreview && selectedPage == "settings" && settingsNetworkState is not null) settingsNetworkState.Text = server.Text;
         string? draftTarget = code.Text.Length == 6 ? code.Text : null;
         SyncDraftToTargetDevice();
@@ -226,7 +239,7 @@ internal sealed partial class ConsoleWindow : Window
         bool existingDesktop = code.Text.Length == 6 && shell.HasDesktopWindow(code.Text);
         connect.IsEnabled = validDraft && shell.IsReady && (existingDesktop || (blockReason is null && shell.ServerConnected));
         terminal.IsEnabled = validDraft && shell.IsReady && blockReason is null && shell.ServerConnected;
-        code.IsEnabled = pairing.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
+        code.IsEnabled = pairing.IsEnabled = temporaryControl.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         qualityChoices.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         customQuality.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
         foreach (var button in draftButtons) button.IsEnabled = !connectingDraft && !shell.OutgoingControlBlocked;
@@ -240,20 +253,25 @@ internal sealed partial class ConsoleWindow : Window
     {
         if (!(isTerminal ? terminal.IsEnabled : connect.IsEnabled) || connectingDraft) return;
         notice.Text = ""; connectingDraft = true;
-        object original = connect.Content;
-        if (!isTerminal) connect.Content = Ui.Row(new ProgressRing { IsActive = true, Width = 16, Height = 16 }, new TextBlock { Text = "正在连接…", FontSize = 13 });
+        connectingDesktopDraft = !isTerminal;
+        UpdateConnectButtonLabel();
         UpdateState();
         try
         {
-            if (isTerminal) await shell.ConnectTerminalAsync(code.Text, pairing.Text);
+            var temporary = pendingTemporary = temporaryControl.IsOn ? new TemporaryControl(code.Text) : null;
+            if (isTerminal) await shell.ConnectTerminalAsync(code.Text, pairing.Text, temporary);
             else
             {
                 var (quality, preserveCodec) = CurrentDraft();
-                await shell.ConnectAsync(code.Text, pairing.Text, quality, preserveCodec);
+                await shell.ConnectAsync(code.Text, pairing.Text, quality, preserveCodec, temporary);
             }
         }
         catch (Exception error) { if (!disposed) OnError(error.Message); }
-        finally { connectingDraft = false; if (!disposed) { connect.Content = original; UpdateState(); } }
+        finally
+        {
+            connectingDraft = connectingDesktopDraft = false;
+            if (!disposed) { UpdateConnectButtonLabel(); UpdateState(); }
+        }
     }
     private int deviceListRevision;
     internal async Task RefreshDevicesAsync(string? forgottenCode = null)
@@ -274,7 +292,7 @@ internal sealed partial class ConsoleWindow : Window
             shell.UpdateDeviceWatch(deviceList, loaded);
             RenderDevices();
         }
-        catch (Exception error) { if (!disposed) notice.Text = "设备读取失败：" + error.Message; }
+        catch (Exception error) { if (!disposed) notice.Text = L.Text("设备读取失败：", "Could not read devices: ") + error.Message; }
     }
     private void HostChanged(JsonElement value)
     {

@@ -143,12 +143,6 @@ LangString CreateDesktopText ${LANG_ENGLISH} "Create desktop shortcut"
 LangString LaunchAppText ${LANG_SIMPCHINESE} "打开 Airhand 控制台"
 LangString LaunchAppText ${LANG_ENGLISH} "Open Airhand Console"
 
-LangString DownloadingWebView2 ${LANG_SIMPCHINESE} "正在下载 Microsoft Edge WebView2 运行时引导程序…"
-LangString DownloadingWebView2 ${LANG_ENGLISH} "Downloading Microsoft Edge WebView2 Runtime bootstrapper..."
-
-LangString InstallingWebView2 ${LANG_SIMPCHINESE} "正在安装 Microsoft Edge WebView2 运行时…"
-LangString InstallingWebView2 ${LANG_ENGLISH} "Installing Microsoft Edge WebView2 Runtime..."
-
 LangString WebView2Failed ${LANG_SIMPCHINESE} "未能自动安装 WebView2 运行时（远程终端功能需要此组件，桌面远控不受影响）。"
 LangString WebView2Failed ${LANG_ENGLISH} "Could not install WebView2 Runtime automatically (required only for Remote Terminal; remote desktop still works)."
 
@@ -192,6 +186,22 @@ LangString UninstDeletePrefs ${LANG_SIMPCHINESE} "同时删除本机界面偏好
 LangString UninstDeletePrefs ${LANG_ENGLISH} "Also delete local UI preferences and diagnostic logs (%LOCALAPPDATA%\Airhand)"
 
 ; ───────────────────────────── Helpers ─────────────────────────────
+
+; Child processes use different console encodings. Log their status in English
+; and leave the original result in $0 for the installer's existing checks.
+!macro RUN_SETUP_COMMAND LABEL COMMAND
+  nsExec::Exec '${COMMAND}'
+  Pop $0
+  ${If} $0 == "0"
+    DetailPrint "${LABEL} - OK"
+  ${ElseIf} $0 == "error"
+    DetailPrint "${LABEL} - could not start command"
+  ${ElseIf} $0 == "timeout"
+    DetailPrint "${LABEL} - command timed out"
+  ${Else}
+    DetailPrint "${LABEL} - exit code $0"
+  ${EndIf}
+!macroend
 
 !macro CHECK_UNDER_DIR RESULT BASEDIR
   Push $R0
@@ -359,12 +369,12 @@ Section "-Prerequisites"
   ${EndIf}
   ${If} $4 == ""
   ${AndIf} $UpdateMode != 1
-    DetailPrint "$(DownloadingWebView2)"
+    DetailPrint "Downloading Microsoft Edge WebView2 Runtime bootstrapper..."
     Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
     NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
     Pop $0
     ${If} $0 == "success"
-      DetailPrint "$(InstallingWebView2)"
+      DetailPrint "Installing Microsoft Edge WebView2 Runtime..."
       ExecWait '"$TEMP\MicrosoftEdgeWebview2Setup.exe" /silent /install' $1
       Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
       ${If} $1 != 0
@@ -395,17 +405,14 @@ Section "Install"
   ; 1. Gracefully stop existing Airhand service & tray before overwriting files
   ${If} ${FileExists} "$INSTDIR\${MAINBINARY}"
     DetailPrint "Stopping existing Airhand service and tray..."
-    nsExec::ExecToLog '"$INSTDIR\${MAINBINARY}" --stop'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Stop Airhand service and tray" '"$INSTDIR\${MAINBINARY}" --stop'
   ${EndIf}
   ${If} ${FileExists} "$INSTDIR\${LEGACYBINARY}"
     DetailPrint "Stopping legacy Airhand service and tray..."
-    nsExec::ExecToLog '"$INSTDIR\${LEGACYBINARY}" --stop'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Stop legacy Airhand service and tray" '"$INSTDIR\${LEGACYBINARY}" --stop'
   ${EndIf}
   ; Fallback service stop in case previous binary was moved or damaged
-  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop Airhand'
-  Pop $0
+  !insertmacro RUN_SETUP_COMMAND "Stop Airhand service (fallback)" '"$SYSDIR\sc.exe" stop Airhand'
   Sleep 800
 
   ; Clean legacy binary if migrating from Tauri airhand.exe (preserves config.toml!)
@@ -414,6 +421,22 @@ Section "Install"
   ${EndIf}
 
   ; 2. Extract full WinUI 3 Release payload (never overwrites existing config.toml)
+  !ifndef AIRHAND_DIAGNOSTICS
+    ; A regular installer can be overlaid directly on a diagnostics install.
+    IfFileExists "$INSTDIR\airhand-test-build.txt" 0 diagnostic_marker_removed
+    SetFileAttributes "$INSTDIR\airhand-test-build.txt" NORMAL
+    Delete "$INSTDIR\airhand-test-build.txt"
+    IfFileExists "$INSTDIR\airhand-test-build.txt" 0 diagnostic_marker_removed
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode == 1
+      SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
+    ${Else}
+      MessageBox MB_ICONSTOP "$(StillRunningAbort)"
+    ${EndIf}
+    Abort
+    diagnostic_marker_removed:
+  !endif
+
   ; Keep an installer-level copy as a second guard. The packaging script excludes
   ; config.toml, but restoring here also protects upgrades if a future payload
   ; accidentally contains one.
@@ -469,16 +492,11 @@ Section "Install"
 
   ; 6. Register Windows Defender Firewall rules for QUIC P2P direct connections
   DetailPrint "Configuring Windows Firewall rules for Airhand..."
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${LEGACYBINARY}"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (UDP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=UDP enable=yes'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (TCP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=TCP enable=yes'
-  Pop $0
+  !insertmacro RUN_SETUP_COMMAND "Remove previous UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
+  !insertmacro RUN_SETUP_COMMAND "Remove previous TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
+  !insertmacro RUN_SETUP_COMMAND "Remove legacy application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${LEGACYBINARY}"'
+  !insertmacro RUN_SETUP_COMMAND "Add inbound UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (UDP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=UDP enable=yes'
+  !insertmacro RUN_SETUP_COMMAND "Add inbound TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (TCP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=TCP enable=yes'
 
   ; 7. Create Start Menu shortcut (and Desktop shortcut in silent/passive mode)
   ${If} $NoShortcutMode != 1
@@ -557,8 +575,7 @@ Section "Install"
 
   ; 11. Register and start the Airhand Windows System Service + HKLM\...\Run autostart
   DetailPrint "Registering and starting the Airhand Windows Service..."
-  nsExec::ExecToLog '"$INSTDIR\${MAINBINARY}" --install'
-  Pop $0
+  !insertmacro RUN_SETUP_COMMAND "Register and start Airhand service" '"$INSTDIR\${MAINBINARY}" --install'
   ${If} $0 != 0
     ${If} ${Silent}
     ${OrIf} $PassiveMode == 1
@@ -681,17 +698,14 @@ Section "Uninstall"
   ; 1. Stop & delete Airhand Windows Service, recover virtual display, and stop tray
   DetailPrint "Stopping and unregistering Airhand service..."
   ${If} ${FileExists} "$INSTDIR\${MAINBINARY}"
-    nsExec::ExecToLog '"$INSTDIR\${MAINBINARY}" --uninstall'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Unregister Airhand service" '"$INSTDIR\${MAINBINARY}" --uninstall'
   ${Else}
     StrCpy $0 1
   ${EndIf}
   ${If} $0 != 0
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop Airhand'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Stop Airhand service (fallback)" '"$SYSDIR\sc.exe" stop Airhand'
     Sleep 2500
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete Airhand'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Delete Airhand service (fallback)" '"$SYSDIR\sc.exe" delete Airhand'
     DeleteRegValue HKLM "${AIRHAND_RUNKEY}" "Airhand"
   ${EndIf}
 
@@ -699,17 +713,13 @@ Section "Uninstall"
   ${If} $AirhandRemoveVdd == ${BST_CHECKED}
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARY}"
     DetailPrint "Removing Virtual Display Driver..."
-    nsExec::ExecToLog '"$INSTDIR\${MAINBINARY}" --uninstall-vdd'
-    Pop $0
+    !insertmacro RUN_SETUP_COMMAND "Remove Virtual Display Driver" '"$INSTDIR\${MAINBINARY}" --uninstall-vdd'
   ${EndIf}
 
   ; 3. Remove firewall rules & airhand:// URL protocol
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARY}"'
-  Pop $0
+  !insertmacro RUN_SETUP_COMMAND "Remove UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
+  !insertmacro RUN_SETUP_COMMAND "Remove TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
+  !insertmacro RUN_SETUP_COMMAND "Remove application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARY}"'
   DeleteRegKey HKLM "${AIRHAND_PROTOCOLKEY}"
 
   ; 4. Remove shortcuts & Add/Remove Programs entries

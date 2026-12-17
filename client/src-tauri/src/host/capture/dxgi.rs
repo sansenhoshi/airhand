@@ -17,7 +17,7 @@ mod hybrid;
 
 pub use hybrid::ignore_gpu_preference;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
@@ -47,8 +47,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetClientRect, GetClipCursor, GetCursorInfo,
-    GetCursorPos, GetForegroundWindow,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GA_ROOT, GWL_EXSTYLE, GetAncestor,
+    GetClientRect, GetClipCursor, GetCursorInfo, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::Interface;
 
@@ -425,7 +428,6 @@ pub struct DxgiCapturer {
     cursor_retry_at: Option<Instant>,
     /// 把光标那一块读回来用的 staging 纹理
     pointer_staging: PointerStaging,
-    hidden_cursor: HiddenCursorTracker,
 }
 
 /// 纯 GPU 着色器异步光标合成器（按形状哈希缓存光标纹理，在独立延迟上下文上局部视口绘制，彻底消除 `D3D11_MAP_READ` 回读停顿）
@@ -581,7 +583,12 @@ impl GpuCursorPainter {
         &mut self,
         device: &ID3D11Device,
         bitmap: &CursorBitmap,
-    ) -> Result<(windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView, u32, u32, i32)> {
+    ) -> Result<(
+        windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+        u32,
+        u32,
+        i32,
+    )> {
         use std::hash::{Hash, Hasher};
         use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT;
@@ -640,7 +647,10 @@ impl GpuCursorPainter {
             CursorBitmap::MaskedColor { bgrm, .. } => {
                 let total = (w as usize) * (h as usize) * 4;
                 converted.resize(total, 0u8);
-                for (s, d) in bgrm[..total].chunks_exact(4).zip(converted.chunks_exact_mut(4)) {
+                for (s, d) in bgrm[..total]
+                    .chunks_exact(4)
+                    .zip(converted.chunks_exact_mut(4))
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -806,7 +816,6 @@ impl DxgiCapturer {
                 drawn_fresh: false,
                 cursor_retry_at: None,
                 pointer_staging: PointerStaging::default(),
-                hidden_cursor: HiddenCursorTracker::default(),
             })
         }
     }
@@ -893,7 +902,11 @@ impl WakeCheck {
         };
         if update.first_texture {
             // 第一张纹理可能在显示器启动后较晚才到，给这次采集完整的刷新时间。
-            let wait = if self.retried { FIRST_FRAME_TIMEOUT } else { WAKE_REFRESH_WAIT };
+            let wait = if self.retried {
+                FIRST_FRAME_TIMEOUT
+            } else {
+                WAKE_REFRESH_WAIT
+            };
             self.deadline = Some(now + wait);
             return false;
         }
@@ -988,7 +1001,8 @@ impl Capturer for DxgiCapturer {
         }
 
         // 第一个鼠标更新也能带回一张可用纹理，之后只复制真正变化的桌面。
-        let desktop_changed = info.LastPresentTime != 0 && info.LastPresentTime != self.last_present;
+        let desktop_changed =
+            info.LastPresentTime != 0 && info.LastPresentTime != self.last_present;
         let copied = if !desktop_changed && self.first_frame_by.is_none() {
             Ok(None)
         } else {
@@ -1165,14 +1179,7 @@ fn draw_on_gpu(
         Rotation::R270 => 3,
     };
     let cb_data: [i32; 8] = [
-        pos.0,
-        pos.1,
-        cw as i32,
-        ch as i32,
-        tw as i32,
-        th as i32,
-        rot_code,
-        mode,
+        pos.0, pos.1, cw as i32, ch as i32, tw as i32, th as i32, rot_code, mode,
     ];
 
     unsafe {
@@ -1381,16 +1388,69 @@ fn pointer_bitmap(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Option<Cu
     (w > 0 && w <= 256 && bitmap.valid()).then_some(bitmap)
 }
 
-/// 识别隐藏系统光标后将指针拉回中心的程序。
+// HWND can be recycled while a game is in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorWindow {
+    hwnd: usize,
+    pid: u32,
+}
+
+fn client_center(client: &RECT) -> POINT {
+    POINT {
+        x: client.left + (client.right - client.left) / 2,
+        y: client.top + (client.bottom - client.top) / 2,
+    }
+}
+
+// Only treat a topmost, click-through layered window as a passive HUD when
+// Windows still routes clicks through it to the previously confirmed game.
+// Never change focus, redirect input, or exempt an interactive settings panel.
+fn passive_overlay(style: u32, game: CursorWindow, hit: Option<CursorWindow>) -> bool {
+    let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST).0;
+    style & mask == mask && hit == Some(game)
+}
+
+fn game_under_overlay(foreground: HWND, tracker: &HiddenCursorTracker) -> Option<CursorWindow> {
+    let game = tracker.foreground?;
+    if !tracker.locked || game.hwnd == foreground.0 as usize || foreground.is_invalid() {
+        return None;
+    }
+    let style = unsafe { GetWindowLongW(foreground, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TRANSPARENT.0 == 0 {
+        return None;
+    }
+    let hwnd = HWND(game.hwnd as _);
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    let center = client_center(&client_bounds(hwnd)?);
+    let hit = unsafe { GetAncestor(WindowFromPoint(center), GA_ROOT) };
+    passive_overlay(style, game, CursorWindow::identify(hit)).then_some(game)
+}
+
+impl CursorWindow {
+    fn identify(hwnd: HWND) -> Option<Self> {
+        let mut pid = 0;
+        if hwnd.is_invalid() || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 {
+            return None;
+        }
+        Some(Self {
+            hwnd: hwnd.0 as usize,
+            pid,
+        })
+    }
+}
+
+/// 识别游戏限制指针或将它拉回中心的行为，包括使用准心浮层的情况。
 ///
 /// 桌面复制的 `PointerPosition.Visible` 说的是**硬件光标**：拖动窗口、改变窗口大小时（还有放大镜、
 /// 某些显卡驱动和虚拟显示器）系统改用软件光标，直接画进桌面画面里，这时它也是 FALSE，光标却没有隐藏。
 /// 把它当成隐藏，控制端就会改发相对移动、锁定指针，每拖一次窗口锁一次（浏览器每次都提示"按 Esc 显示光标"）。
 /// 用 `GetCursorInfo` 区分：
 ///
-/// * 隐藏系统光标后，钉住指针或把远控已注入的移动拉回窗口中心：相对输入；
+/// * 钉住指针或持续把远控已注入的移动拉回窗口中心：相对输入。系统光标可见时须验证不同移动目标；
 /// * 系统光标隐藏、指针仍能正常移动：截图等应用可自绘光标，保持绝对输入；
-/// * 显示着、在这块显示器上：画在画面里了，控制端照常发绝对坐标（本地光标显示不显示看控制端的设置）；
+/// * 持续显示可操作的指针时恢复绝对坐标。中心静止的可见准心不能单独建立或解除捕获；
 /// * 显示着、在别的显示器上（这块显示器的硬件光标也是不可见）：控制端照常显示本地光标、发绝对坐标，
 ///   一动就回到这块屏幕上。
 ///
@@ -1398,34 +1458,271 @@ fn pointer_bitmap(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Option<Cu
 /// 线程按每显示器 DPI 感知运行，坐标和 `DesktopCoordinates` 一样是物理像素
 #[derive(Default)]
 struct HiddenCursorTracker {
-    foreground: usize,
+    foreground: Option<CursorWindow>,
     mismatch_since: Option<Instant>,
+    first_visible_target: Option<(i32, i32)>,
+    visible_since: Option<Instant>,
+    confined_since: Option<Instant>,
+    released_clip_at: Option<Instant>,
+    last_game: Option<(CursorWindow, Instant)>,
+    free_motion: Option<FreeMotion>,
+    software_menu: bool,
+    placed_at_center: bool,
     locked: bool,
+    locked_at: Option<Instant>,
+    overlay: bool,
+    signal: &'static str,
+    last_transition: &'static str,
+    transitions: u64,
+}
+
+// All DXGI outputs see the same system cursor. Keep its input state when the
+// selected display changes or an output's duplication session is reopened.
+static HIDDEN_CURSOR: LazyLock<Mutex<HiddenCursorTracker>> =
+    LazyLock::new(|| Mutex::new(HiddenCursorTracker::default()));
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CursorSample {
+    Uncertain,
+    Visible,
+    VisibleCenter,
+    VisibleRecentering((i32, i32)),
+    Pinned,
+    Hidden,
+    Free(POINT),
+    Confined,
+    Centered,
+    AtAbsoluteTarget,
+    Recentering,
+}
+
+impl CursorSample {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uncertain => "unknown",
+            Self::Visible => "visible",
+            Self::VisibleCenter => "visible-center",
+            Self::VisibleRecentering(_) => "visible-recenter",
+            Self::Pinned => "pinned",
+            Self::Hidden => "hidden",
+            Self::Free(_) => "free",
+            Self::Confined => "confined",
+            Self::Centered => "center",
+            Self::AtAbsoluteTarget => "absolute-target",
+            Self::Recentering => "recenter",
+        }
+    }
+}
+
+// The sampler runs outside capture. Never export HWNDs, PIDs, coordinates,
+// window titles, key data, or the contents of cursor images.
+pub(in crate::host) fn cursor_diagnostics() -> Option<serde_json::Value> {
+    let tracker = HIDDEN_CURSOR.try_lock().ok()?;
+    Some(serde_json::json!({
+        "relative": tracker.locked,
+        "signal": tracker.signal,
+        "passiveOverlay": tracker.overlay,
+        "changes": tracker.transitions,
+        "lastChange": tracker.last_transition,
+    }))
+}
+
+const CURSOR_VISIBLE_CONFIRM: Duration = Duration::from_millis(200);
+const GAME_RETURN_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+// A game can draw its own inventory pointer while Windows still reports a
+// hidden cursor. Aiming with raw input also moves the OS pointer and can
+// stop anywhere. Only look for a drag/pause after a separate menu signal.
+struct FreeMotion {
+    position: POINT,
+    last_move: Instant,
+    positions: u8,
+}
+
+impl FreeMotion {
+    fn settled(&mut self, point: POINT, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_move);
+        if self.position.x.abs_diff(point.x) > 4 || self.position.y.abs_diff(point.y) > 4 {
+            self.positions = if elapsed > Duration::from_millis(500) {
+                1
+            } else {
+                self.positions.saturating_add(1)
+            };
+            self.position = point;
+            self.last_move = now;
+            return false;
+        }
+        self.positions >= 3 && elapsed >= Duration::from_millis(120)
+    }
 }
 
 impl HiddenCursorTracker {
-    fn is_recentering(
+    fn relative(
         &mut self,
-        foreground: usize,
-        at_center: bool,
-        target_away: bool,
+        foreground: Option<CursorWindow>,
+        sample: CursorSample,
         now: Instant,
     ) -> bool {
+        self.observe(foreground, sample, now, false)
+    }
+
+    fn observe(
+        &mut self,
+        foreground: Option<CursorWindow>,
+        sample: CursorSample,
+        now: Instant,
+        menu_hint: bool,
+    ) -> bool {
+        let previous = self.locked;
+        let switched = foreground.is_some() && self.foreground != foreground;
+        self.signal = sample.name();
+        let relative = self.update(foreground, sample, now, menu_hint);
+        if previous != self.locked || switched {
+            self.locked_at = self.locked.then_some(now);
+        }
+        if previous != self.locked {
+            self.transitions += 1;
+            self.last_transition = if switched && previous {
+                "foreground"
+            } else {
+                self.signal
+            };
+        }
+        relative
+    }
+
+    fn update(
+        &mut self,
+        foreground: Option<CursorWindow>,
+        sample: CursorSample,
+        now: Instant,
+        menu_hint: bool,
+    ) -> bool {
+        let Some(window) = foreground else {
+            // The foreground may be unavailable briefly during activation.
+            self.visible_since = None;
+            self.mismatch_since = None;
+            self.first_visible_target = None;
+            self.free_motion = None;
+            self.confined_since = None;
+            self.released_clip_at = None;
+            return self.locked || matches!(sample, CursorSample::Pinned);
+        };
+        // Win / Alt+Tab ends capture immediately. Keep only the most recently
+        // confirmed game, never its active lock or a pending transition.
         if self.foreground != foreground {
             *self = Self {
                 foreground,
+                last_game: self.last_game,
+                signal: self.signal,
+                last_transition: self.last_transition,
+                transitions: self.transitions,
                 ..Self::default()
             };
         }
-        if !self.locked {
-            if at_center && target_away {
-                // Allow asynchronous SendInput to place the cursor before treating
-                // a sustained mismatch as evidence of recentering.
-                let since = *self.mismatch_since.get_or_insert(now);
-                self.locked = now.saturating_duration_since(since) >= Duration::from_millis(16);
-            } else {
+        let returning = self.last_game.is_some_and(|(game, seen)| {
+            game == window && now.saturating_duration_since(seen) < GAME_RETURN_WINDOW
+        });
+        if !matches!(sample, CursorSample::Visible) {
+            self.visible_since = None;
+        }
+        if !matches!(sample, CursorSample::VisibleRecentering(_)) {
+            self.first_visible_target = None;
+        }
+        if matches!(sample, CursorSample::Pinned | CursorSample::Confined) {
+            self.confined_since.get_or_insert(now);
+            self.released_clip_at = None;
+        } else if let Some(since) = self.confined_since.take() {
+            // A brief clip while the game starts is not a menu opening.
+            if self.locked && now.saturating_duration_since(since) >= Duration::from_millis(200) {
+                self.released_clip_at = Some(now);
+            }
+        }
+        if matches!(
+            sample,
+            CursorSample::Recentering
+                | CursorSample::VisibleRecentering(_)
+                | CursorSample::Uncertain
+                | CursorSample::Visible
+        ) {
+            self.released_clip_at = None;
+        }
+        let menu_possible = menu_hint
+            || self
+                .released_clip_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1500));
+        if !menu_possible || !matches!(sample, CursorSample::Free(_)) {
+            self.free_motion = None;
+        }
+        if !matches!(sample, CursorSample::Centered | CursorSample::Uncertain) {
+            self.placed_at_center = matches!(sample, CursorSample::AtAbsoluteTarget);
+        }
+        match sample {
+            // On return from a menu, don't wait for an absolute movement
+            // to prove recentering in the same game a second time.
+            CursorSample::Centered | CursorSample::Recentering | CursorSample::Confined
+                if returning && !self.software_menu && !self.placed_at_center =>
+            {
+                self.locked = true;
                 self.mismatch_since = None;
             }
+            CursorSample::Pinned => {
+                self.locked = true;
+                self.mismatch_since = None;
+            }
+            CursorSample::VisibleRecentering(target) if !self.locked => {
+                // Dialogs may snap the visible cursor to a default button
+                // once. Repeated samples of that same warp are not aiming.
+                if self.first_visible_target.is_none() {
+                    self.first_visible_target = Some(target);
+                    self.mismatch_since = Some(now);
+                }
+                self.locked = self.first_visible_target != Some(target)
+                    && self.mismatch_since.is_some_and(|since| {
+                        now.saturating_duration_since(since) >= Duration::from_millis(32)
+                    });
+            }
+            CursorSample::Recentering if !self.locked => {
+                // Give asynchronous SendInput time to place the cursor before
+                // interpreting a sustained mismatch as recentering.
+                let since = *self.mismatch_since.get_or_insert(now);
+                self.locked = now.saturating_duration_since(since) >= Duration::from_millis(16);
+            }
+            CursorSample::Centered if self.software_menu && returning && !self.placed_at_center => {
+                // Crossing the center while dragging an item is not recapture.
+                let since = *self.mismatch_since.get_or_insert(now);
+                self.locked = now.saturating_duration_since(since) >= Duration::from_millis(50);
+            }
+            CursorSample::Free(point) if self.locked && menu_possible => {
+                self.mismatch_since = None;
+                let motion = self.free_motion.get_or_insert(FreeMotion {
+                    position: point,
+                    last_move: now,
+                    positions: 1,
+                });
+                if motion.settled(point, now) {
+                    self.locked = false;
+                    self.software_menu = true;
+                    self.free_motion = None;
+                }
+            }
+            CursorSample::Visible if self.locked => {
+                self.mismatch_since = None;
+                let since = *self.visible_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= CURSOR_VISIBLE_CONFIRM {
+                    self.locked = false;
+                    self.visible_since = None;
+                }
+            }
+            CursorSample::Visible => {
+                self.software_menu = false;
+                self.mismatch_since = None;
+            }
+            _ => self.mismatch_since = None,
+        }
+        if self.locked {
+            self.last_game = Some((window, now));
+            self.software_menu = false;
         }
         self.locked
     }
@@ -1433,8 +1730,10 @@ impl HiddenCursorTracker {
 
 impl DxgiCapturer {
     fn update_cursor_visibility(&mut self, update: &mut CaptureUpdate) {
-        let (visibility, here) =
-            cursor_visibility(&self.desktop, self.hw_cursor, &mut self.hidden_cursor);
+        let mut tracker = HIDDEN_CURSOR
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (visibility, here) = cursor_visibility(&self.desktop, self.hw_cursor, &mut tracker);
         update.cursor_visibility = Some(visibility);
         update.cursor_here = Some(here);
     }
@@ -1444,16 +1743,101 @@ fn contains_point(desktop: &RECT, x: i32, y: i32) -> bool {
     (desktop.left..desktop.right).contains(&x) && (desktop.top..desktop.bottom).contains(&y)
 }
 
-fn client_center(hwnd: HWND) -> Option<POINT> {
+fn client_bounds(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
-    let mut center = POINT {
-        x: rect.right / 2,
-        y: rect.bottom / 2,
+    let mut origin = POINT::default();
+    if rect.right <= 0
+        || rect.bottom <= 0
+        || !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
+    {
+        return None;
+    }
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + rect.right,
+        bottom: origin.y + rect.bottom,
+    })
+}
+
+fn cursor_clip() -> Option<RECT> {
+    let mut clip = RECT::default();
+    unsafe { GetClipCursor(&mut clip) }.ok().map(|_| clip)
+}
+
+fn pinned(clip: &RECT) -> bool {
+    (0..=2).contains(&(clip.right - clip.left)) && (0..=2).contains(&(clip.bottom - clip.top))
+}
+
+fn confined_to_client(clip: &RECT, client: &RECT, desktop: (i32, i32)) -> bool {
+    // GetClipCursor also succeeds when there is no constraint at all.
+    let width = clip.right - clip.left;
+    let height = clip.bottom - clip.top;
+    width > 2
+        && height > 2
+        && (width < desktop.0 || height < desktop.1)
+        && clip.left.abs_diff(client.left) <= 2
+        && clip.top.abs_diff(client.top) <= 2
+        && clip.right.abs_diff(client.right) <= 2
+        && clip.bottom.abs_diff(client.bottom) <= 2
+}
+
+fn pointer_sample(
+    shown: bool,
+    point: POINT,
+    clip: &RECT,
+    client: &RECT,
+    target: Option<(i32, i32)>,
+    menu_hint: bool,
+) -> CursorSample {
+    if pinned(clip) {
+        return CursorSample::Pinned;
+    }
+    let center = client_center(client);
+    let dx = center.x.abs_diff(point.x);
+    let dy = center.y.abs_diff(point.y);
+    if dx.max(dy) <= 2 {
+        return match target {
+            Some((x, y)) if x.abs_diff(point.x) > 8 || y.abs_diff(point.y) > 8 => {
+                if shown {
+                    CursorSample::VisibleRecentering((x, y))
+                } else {
+                    CursorSample::Recentering
+                }
+            }
+            // A visible cursor at rest can maintain a confirmed lock but
+            // cannot acquire it. Menus can spawn right at the aiming point.
+            _ if shown && menu_hint => CursorSample::Visible,
+            _ if shown => CursorSample::VisibleCenter,
+            Some(_) => CursorSample::AtAbsoluteTarget,
+            None => CursorSample::Centered,
+        };
+    }
+    // Inventories may keep a visible pointer clipped to the game window.
+    if shown {
+        return CursorSample::Visible;
+    }
+    let desktop = unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
     };
-    unsafe { ClientToScreen(hwnd, &mut center) }
-        .as_bool()
-        .then_some(center)
+    if confined_to_client(clip, client, desktop) {
+        return CursorSample::Confined;
+    }
+    // Hitting the edge of the screen during a turn also stops the pointer.
+    if dx.max(dy) > 12
+        && point.x > client.left + 4
+        && point.x < client.right - 4
+        && point.y > client.top + 4
+        && point.y < client.bottom - 4
+        && (clip.right - clip.left, clip.bottom - clip.top) == desktop
+    {
+        return CursorSample::Free(point);
+    }
+    CursorSample::Hidden
 }
 
 fn cursor_visibility(
@@ -1461,62 +1845,61 @@ fn cursor_visibility(
     hardware: bool,
     tracker: &mut HiddenCursorTracker,
 ) -> (CursorVisibility, bool) {
+    let foreground = unsafe { GetForegroundWindow() };
+    let underlying = game_under_overlay(foreground, tracker);
+    tracker.overlay = underlying.is_some();
+    let window = underlying.or_else(|| CursorWindow::identify(foreground));
+    let now = Instant::now();
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-        let visibility = if hardware {
-            CursorVisibility::Shown
-        } else {
-            CursorVisibility::Hidden
-        };
-        return (visibility, true);
-    }
-    if ci.flags.0 & CURSOR_SUPPRESSED.0 != 0 {
-        return (
-            CursorVisibility::Hidden,
-            contains_point(desktop, ci.ptScreenPos.x, ci.ptScreenPos.y),
-        );
-    }
-    if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() || ci.flags.0 & CURSOR_SUPPRESSED.0 != 0 {
+        // Pen or touch suppresses the system cursor. That is not a mouse lock.
         let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            return (CursorVisibility::Hidden, true);
-        }
-        if !contains_point(desktop, point.x, point.y) {
-            *tracker = HiddenCursorTracker::default();
-            return (CursorVisibility::Shown, false);
-        }
-        let mut clip = RECT::default();
-        if unsafe { GetClipCursor(&mut clip) }.is_ok()
-            && (clip.right - clip.left) <= 2
-            && (clip.bottom - clip.top) <= 2
-        {
-            return (CursorVisibility::Hidden, true);
-        }
-        let foreground = unsafe { GetForegroundWindow() };
-        let hwnd = foreground.0 as usize;
-        let now = Instant::now();
-        let at_center = client_center(foreground).is_some_and(|center| {
-            center.x.abs_diff(point.x) <= 2 && center.y.abs_diff(point.y) <= 2
-        });
-        let target_away = crate::host::input::recent_absolute_target(hwnd, now)
-            .is_some_and(|(x, y)| x.abs_diff(point.x) > 8 || y.abs_diff(point.y) > 8);
-        let visibility = if tracker.is_recentering(hwnd, at_center, target_away, now) {
-            CursorVisibility::Hidden
-        } else {
-            CursorVisibility::InFrame
-        };
-        return (visibility, true);
+        let here = unsafe { GetCursorPos(&mut point) }.is_err()
+            || contains_point(desktop, point.x, point.y);
+        let relative = tracker.relative(window, CursorSample::Uncertain, now);
+        return (visibility_for_output(here, relative, hardware), here);
     }
-    *tracker = HiddenCursorTracker::default();
-    let p = ci.ptScreenPos;
-    let here = contains_point(desktop, p.x, p.y);
-    if here && !hardware {
-        (CursorVisibility::InFrame, true)
+    let shown = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+    let mut point = ci.ptScreenPos;
+    let located = shown || unsafe { GetCursorPos(&mut point) }.is_ok();
+    let here = contains_point(desktop, point.x, point.y);
+    let menu = window
+        .zip(tracker.locked_at)
+        .is_some_and(|(active, locked_at)| {
+            crate::host::input::recent_menu_hint(foreground.0 as usize, active.hwnd, locked_at, now)
+        });
+    let sample = match (located, window, cursor_clip()) {
+        (true, Some(_), Some(clip)) if pinned(&clip) => CursorSample::Pinned,
+        (true, Some(active), Some(clip)) => {
+            let raw = foreground.0 as usize;
+            let target = crate::host::input::recent_absolute_target(raw, now);
+            if shown && !tracker.locked && target.is_none() {
+                CursorSample::Visible
+            } else if let Some(client) = client_bounds(HWND(active.hwnd as _)) {
+                pointer_sample(shown, point, &clip, &client, target, menu)
+            } else {
+                CursorSample::Uncertain
+            }
+        }
+        _ => CursorSample::Uncertain,
+    };
+    let relative = tracker.observe(window, sample, now, menu);
+    (
+        visibility_for_output(here, relative, shown && hardware),
+        here,
+    )
+}
+
+fn visibility_for_output(here: bool, relative: bool, hardware: bool) -> CursorVisibility {
+    if relative {
+        CursorVisibility::Hidden
+    } else if here && !hardware {
+        CursorVisibility::InFrame
     } else {
-        (CursorVisibility::Shown, here)
+        CursorVisibility::Shown
     }
 }
 
@@ -1630,6 +2013,9 @@ fn outline_inverted(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
 mod tests {
     use super::*;
 
+    const GAME: Option<CursorWindow> = Some(CursorWindow { hwnd: 1, pid: 40 });
+    const OTHER: Option<CursorWindow> = Some(CursorWindow { hwnd: 2, pid: 50 });
+
     #[test]
     fn dxgi_reopens_after_first_frame_timeout_and_allows_established_idle() {
         let opened = Instant::now();
@@ -1712,25 +2098,414 @@ mod tests {
     }
 
     #[test]
-    fn game_recenter_is_detected_even_when_each_capture_sees_the_same_position() {
+    fn only_a_pass_through_hud_over_the_live_game_preserves_capture() {
+        let game = GAME.unwrap();
+        let hud = (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED).0;
+        assert!(passive_overlay(hud, game, GAME));
+        // The same utility's settings window and a different app behind
+        // the overlay must both trigger a real foreground change.
+        assert!(!passive_overlay(hud & !WS_EX_TRANSPARENT.0, game, GAME));
+        assert!(!passive_overlay(hud & !WS_EX_LAYERED.0, game, GAME));
+        assert!(!passive_overlay(hud, game, OTHER));
+        assert!(!passive_overlay(hud, game, None));
+        let reused = CursorWindow {
+            hwnd: game.hwnd,
+            pid: game.pid + 1,
+        };
+        assert!(!passive_overlay(hud, game, Some(reused)));
+    }
+
+    #[test]
+    #[ignore = "requires permission to create a private Win32 desktop"]
+    fn layered_reticle_hit_test_on_private_desktop() {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, HDESK, SetThreadDesktop,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LWA_ALPHA, SetLayeredWindowAttributes,
+            WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::{HSTRING, PCWSTR, w};
+
+        // Never switch the input desktop, move the pointer, or inject events.
+        let name = HSTRING::from(format!("Airhand.Reticle.{}", std::process::id()));
+        let desktop = unsafe {
+            CreateDesktopW(
+                &name,
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                0x10000000,
+                None,
+            )
+            .unwrap()
+        };
+        let id = desktop.0 as usize;
+        let result = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(HDESK(id as _)).unwrap();
+            let create = |style| {
+                CreateWindowExW(
+                    style,
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_POPUP | WS_VISIBLE,
+                    20,
+                    20,
+                    480,
+                    320,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let game = create(WS_EX_NOACTIVATE);
+            let owner = CursorWindow::identify(game).unwrap();
+            let center = client_center(&client_bounds(game).unwrap());
+            assert_eq!(
+                WindowFromPoint(center),
+                game,
+                "isolated game must accept hits"
+            );
+            let mut tracker = HiddenCursorTracker::default();
+            let now = Instant::now();
+            assert!(tracker.relative(Some(owner), CursorSample::Pinned, now));
+            let hud = create(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE);
+            SetLayeredWindowAttributes(hud, Default::default(), 200, LWA_ALPHA).unwrap();
+            assert_eq!(
+                WindowFromPoint(center),
+                game,
+                "layered window should pass hits through"
+            );
+            for i in 1..=50 {
+                let fg = if i % 2 == 0 { hud } else { game };
+                let active =
+                    game_under_overlay(fg, &tracker).or_else(|| CursorWindow::identify(fg));
+                assert_eq!(active, Some(owner));
+                assert!(tracker.relative(
+                    active,
+                    CursorSample::VisibleCenter,
+                    now + Duration::from_millis(i * 50)
+                ));
+            }
+            assert_eq!(tracker.transitions, 1);
+            let panel = create(WS_EX_TOPMOST);
+            assert!(game_under_overlay(panel, &tracker).is_none());
+            assert!(game_under_overlay(hud, &tracker).is_none());
+            assert!(!tracker.relative(
+                CursorWindow::identify(panel),
+                CursorSample::Visible,
+                now + Duration::from_secs(3)
+            ));
+            assert_eq!(tracker.last_transition, "foreground");
+            for hwnd in [panel, hud, game] {
+                DestroyWindow(hwnd).unwrap();
+            }
+        })
+        .join();
+        unsafe { CloseDesktop(desktop).unwrap() };
+        result.unwrap();
+    }
+
+    #[test]
+    fn visible_reticle_requires_distinct_recentered_moves_or_a_pin_to_enter() {
+        let client = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let center = client_center(&client);
         let mut tracker = HiddenCursorTracker::default();
         let now = Instant::now();
-        assert!(!tracker.is_recentering(1, true, false, now));
-        assert!(!tracker.is_recentering(1, true, true, now));
-        assert!(tracker.is_recentering(1, true, true, now + Duration::from_millis(17)));
-        assert!(tracker.is_recentering(1, false, false, now + Duration::from_secs(1)));
-        assert!(!tracker.is_recentering(2, true, false, now + Duration::from_secs(1)));
+        let at = |ms| now + Duration::from_millis(ms);
+        let sample = |target| pointer_sample(true, center, &client, &client, target, false);
+        assert!(!tracker.relative(GAME, sample(None), at(0)));
+        assert!(!tracker.relative(GAME, sample(Some((-960, 540))), at(50)));
+        for ms in [100, 116, 134, 155] {
+            assert!(!tracker.relative(GAME, sample(Some((-1010, 540))), at(ms)));
+        }
+        assert!(tracker.relative(GAME, sample(Some((-1040, 540))), at(170)));
+        assert!(tracker.relative(GAME, sample(None), at(600)));
+        assert!(tracker.relative(GAME, sample(None), at(2200)));
+        assert_eq!(tracker.last_transition, "visible-recenter");
+        assert_eq!(tracker.transitions, 1);
+        let pin = RECT {
+            left: -960,
+            right: -959,
+            top: 540,
+            bottom: 541,
+        };
+        let sample = pointer_sample(true, center, &pin, &client, None, true);
+        assert_eq!(sample, CursorSample::Pinned);
+        assert!(HiddenCursorTracker::default().relative(GAME, sample, at(0)));
+    }
+
+    #[test]
+    fn reticle_allows_centered_escape_and_movable_inventory_inside_game_clip() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let center = client_center(&client);
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        for (point, menu) in [(center, true), (POINT { x: 1050, y: 700 }, false)] {
+            let mut tracker = HiddenCursorTracker::default();
+            assert!(tracker.relative(GAME, CursorSample::Pinned, now));
+            let reticle = pointer_sample(true, center, &client, &client, None, false);
+            let menu_pointer = pointer_sample(true, point, &client, &client, None, menu);
+            assert_eq!(reticle, CursorSample::VisibleCenter);
+            assert_eq!(menu_pointer, CursorSample::Visible);
+            assert!(tracker.relative(GAME, menu_pointer, at(10)));
+            assert!(tracker.relative(GAME, reticle, at(80)));
+            assert!(tracker.relative(GAME, menu_pointer, at(110)));
+            assert!(tracker.relative(GAME, menu_pointer, at(309)));
+            assert!(!tracker.relative(GAME, menu_pointer, at(310)));
+            assert!(!tracker.relative(GAME, reticle, at(360)));
+            assert!(tracker.relative(GAME, CursorSample::Pinned, at(400)));
+        }
+    }
+
+    #[test]
+    fn game_recenter_is_detected_even_when_each_capture_sees_the_same_position() {
+        use CursorSample::{Hidden, Recentering};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.relative(GAME, Hidden, now));
+        assert!(!tracker.relative(GAME, Recentering, now));
+        assert!(tracker.relative(GAME, Recentering, now + Duration::from_millis(17)));
+        assert!(tracker.relative(GAME, Hidden, now + Duration::from_secs(1)));
+        assert!(!tracker.relative(OTHER, Hidden, now + Duration::from_secs(1)));
     }
 
     #[test]
     fn software_cursor_can_pause_at_center_and_follow_a_drag() {
+        use CursorSample::{Hidden, Recentering};
         let mut tracker = HiddenCursorTracker::default();
         let now = Instant::now();
-        assert!(!tracker.is_recentering(1, true, false, now));
-        assert!(!tracker.is_recentering(1, true, false, now + Duration::from_secs(1)));
-        assert!(!tracker.is_recentering(1, true, true, now + Duration::from_secs(2)));
-        assert!(!tracker.is_recentering(1, false, true, now + Duration::from_secs(3)));
-        assert!(!tracker.is_recentering(1, true, true, now + Duration::from_secs(4)));
+        assert!(!tracker.relative(GAME, Hidden, now));
+        assert!(!tracker.relative(GAME, Hidden, now + Duration::from_secs(1)));
+        assert!(!tracker.relative(GAME, Recentering, now + Duration::from_secs(2)));
+        assert!(!tracker.relative(GAME, Hidden, now + Duration::from_secs(3)));
+        assert!(!tracker.relative(GAME, Recentering, now + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn released_clip_and_transient_visibility_do_not_unlock_the_game() {
+        use CursorSample::{Hidden, Pinned, Uncertain, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(tracker.relative(GAME, Pinned, at(0)));
+        assert!(tracker.relative(GAME, Hidden, at(500)));
+        assert!(tracker.relative(GAME, Visible, at(510)));
+        assert!(tracker.relative(GAME, Uncertain, at(560)));
+        assert!(tracker.relative(GAME, Visible, at(800)));
+        assert!(tracker.relative(GAME, Visible, at(999)));
+        assert!(!tracker.relative(GAME, Visible, at(1000)));
+    }
+
+    #[test]
+    fn returning_from_game_menu_needs_no_absolute_probe() {
+        use CursorSample::{Centered, Hidden, Pinned, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.relative(GAME, Centered, now));
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(GAME, Visible, now));
+        let later = now + CURSOR_VISIBLE_CONFIRM;
+        assert!(!tracker.relative(GAME, Visible, later));
+        assert!(!tracker.relative(GAME, Hidden, later));
+        assert!(tracker.relative(GAME, Centered, later));
+        assert!(!tracker.relative(OTHER, Centered, later));
+    }
+
+    #[test]
+    fn win_key_and_alt_tab_remember_the_game_but_do_not_lock_its_menu() {
+        use CursorSample::{Centered, Confined, Hidden, Pinned, Uncertain, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(None, Uncertain, now));
+        assert!(!tracker.relative(OTHER, Visible, now));
+        assert!(!tracker.relative(OTHER, Centered, now));
+        assert!(!tracker.relative(OTHER, Confined, now));
+        let back = now + Duration::from_secs(10);
+        assert!(!tracker.relative(GAME, Visible, back));
+        assert!(!tracker.relative(GAME, Hidden, back));
+        assert!(tracker.relative(GAME, Centered, back));
+        assert!(!tracker.relative(OTHER, Visible, back));
+        assert!(tracker.relative(GAME, Confined, back));
+    }
+
+    #[test]
+    fn repeated_turn_and_pause_cannot_fake_a_hidden_inventory() {
+        use CursorSample::{Centered, Free, Recentering};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(!tracker.relative(GAME, Recentering, now));
+        assert!(tracker.relative(GAME, Recentering, at(17)));
+        // The old rule released on three positions and a 120 ms pause.
+        for turn in 0..11 {
+            let start = 100 + turn * 2200;
+            for (delay, x) in [(0, 100), (40, 140), (80, 180), (200, 180), (1500, 180)] {
+                assert!(tracker.relative(GAME, Free(POINT { x, y: 300 }), at(start + delay)));
+            }
+            assert!(tracker.relative(GAME, Centered, at(start + 1900)));
+        }
+        assert_eq!(tracker.transitions, 1);
+        assert!(tracker.relative(GAME, CursorSample::Visible, at(25000)));
+        assert!(!tracker.relative(GAME, CursorSample::Visible, at(25200)));
+    }
+
+    #[test]
+    fn menu_hint_needs_fresh_free_movement_before_releasing() {
+        use CursorSample::{Free, Pinned};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(tracker.relative(GAME, Pinned, now));
+        for (ms, x) in [(20, 100), (60, 130), (100, 160), (220, 160)] {
+            assert!(tracker.relative(GAME, Free(POINT { x, y: 300 }), at(ms)));
+        }
+        for (ms, x) in [(300, 160), (500, 160), (540, 190), (580, 220)] {
+            assert!(tracker.observe(GAME, Free(POINT { x, y: 300 }), at(ms), true));
+        }
+        assert!(!tracker.observe(GAME, Free(POINT { x: 220, y: 300 }), at(700), true));
+    }
+
+    #[test]
+    fn inventory_can_draw_its_own_pointer_after_releasing_a_stable_clip() {
+        use CursorSample::{Centered, Free, Pinned};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let away = |x| Free(POINT { x, y: 130 });
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(GAME, Pinned, at(300)));
+        let at = |ms: u64| now + Duration::from_millis(300 + ms);
+        assert!(tracker.relative(GAME, away(100), at(20)));
+        assert!(tracker.relative(GAME, away(130), at(60)));
+        assert!(tracker.relative(GAME, away(160), at(100)));
+        assert!(tracker.relative(GAME, away(160), at(219)));
+        assert!(!tracker.relative(GAME, away(160), at(220)));
+        // Dragging an item across the middle cannot re-lock the view.
+        assert!(!tracker.relative(GAME, Centered, at(510)));
+        assert!(!tracker.relative(GAME, away(250), at(526)));
+        assert!(!tracker.relative(GAME, Centered, at(800)));
+        assert!(tracker.relative(GAME, Centered, at(855)));
+    }
+
+    #[test]
+    fn placing_an_item_at_the_center_is_not_a_game_warp() {
+        use CursorSample::{AtAbsoluteTarget, Centered, Pinned, Recentering, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(GAME, Visible, now));
+        assert!(!tracker.relative(GAME, Visible, now + CURSOR_VISIBLE_CONFIRM));
+        assert!(!tracker.relative(GAME, AtAbsoluteTarget, now + Duration::from_secs(1)));
+        assert!(!tracker.relative(GAME, Centered, now + Duration::from_secs(2)));
+        assert!(tracker.relative(GAME, Recentering, now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn panning_or_a_brief_release_does_not_look_like_an_inventory() {
+        use CursorSample::{Centered, Free, Pinned};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(tracker.relative(GAME, Pinned, now));
+        let away = |x| Free(POINT { x, y: 400 });
+        for frame in 1..=40 {
+            let sample = if frame == 40 {
+                Centered
+            } else {
+                away(frame * 8)
+            };
+            assert!(tracker.relative(GAME, sample, now + Duration::from_millis(frame as u64 * 16)));
+        }
+        assert!(tracker.relative(GAME, away(700), now + Duration::from_secs(1)));
+        assert!(tracker.relative(GAME, away(700), now + Duration::from_secs(2)));
+        assert!(tracker.relative(GAME, Pinned, now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn stale_game_identity_cannot_capture_a_reused_window() {
+        use CursorSample::{Centered, Pinned, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(tracker.relative(GAME, Pinned, now));
+        let reused = Some(CursorWindow { hwnd: 1, pid: 77 });
+        assert!(!tracker.relative(reused, Centered, now));
+        assert!(!tracker.relative(OTHER, Visible, now));
+        assert!(!tracker.relative(GAME, Centered, now + GAME_RETURN_WINDOW));
+    }
+
+    #[test]
+    fn default_virtual_desktop_clip_is_not_game_confinement() {
+        let monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let full = RECT {
+            right: 1920,
+            ..monitor
+        };
+        assert!(!confined_to_client(&full, &full, (3840, 1080)));
+        assert!(!confined_to_client(&monitor, &full, (3840, 1080)));
+        assert!(confined_to_client(&monitor, &monitor, (3840, 1080)));
+        assert!(!confined_to_client(&monitor, &monitor, (1920, 1080)));
+    }
+
+    #[test]
+    fn off_output_does_not_override_confirmed_relative_capture() {
+        for hardware in [true, false] {
+            assert_eq!(
+                visibility_for_output(false, true, hardware),
+                CursorVisibility::Hidden
+            );
+            assert_eq!(
+                visibility_for_output(false, false, hardware),
+                CursorVisibility::Shown
+            );
+        }
+    }
+
+    #[test]
+    fn touch_suppression_or_query_failure_cannot_start_mouse_capture() {
+        use CursorSample::{Pinned, Uncertain};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(!tracker.relative(GAME, Uncertain, now));
+        assert_eq!(
+            visibility_for_output(true, false, false),
+            CursorVisibility::InFrame
+        );
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(GAME, Uncertain, now));
+        assert_eq!(
+            visibility_for_output(false, true, false),
+            CursorVisibility::Hidden
+        );
+    }
+
+    #[test]
+    fn temporary_foreground_loss_preserves_lock_until_another_window_is_known() {
+        use CursorSample::{Pinned, Uncertain, Visible};
+        let mut tracker = HiddenCursorTracker::default();
+        let now = Instant::now();
+        assert!(tracker.relative(GAME, Pinned, now));
+        assert!(tracker.relative(GAME, Visible, now));
+        assert!(tracker.relative(None, Uncertain, now + CURSOR_VISIBLE_CONFIRM));
+        assert!(tracker.relative(GAME, Visible, now + CURSOR_VISIBLE_CONFIRM));
+        assert!(!tracker.relative(OTHER, Visible, now + CURSOR_VISIBLE_CONFIRM));
     }
 
     #[test]
@@ -1746,7 +2521,11 @@ mod tests {
                 assert_eq!(n, 0, "no repeated GPU attempts during backoff");
                 anyhow::bail!("simulated cursor staging failure")
             });
-            slot.publish(CaptureUpdate { frame: Some(raw.clone()), drawn: Some(drawn), ..Default::default() });
+            slot.publish(CaptureUpdate {
+                frame: Some(raw.clone()),
+                drawn: Some(drawn),
+                ..Default::default()
+            });
             for drawn in [false, true] {
                 let (seq, got) = slot.try_newer(u64::from(n), drawn).unwrap();
                 assert_eq!(seq, u64::from(n) + 1);
@@ -1757,7 +2536,10 @@ mod tests {
         let composed = base(99);
         let deadline = retry_at.unwrap();
         let drawn = cursor_frame_or_base(&raw, &mut retry_at, deadline, || Ok(composed.clone()));
-        slot.publish(CaptureUpdate { drawn: Some(drawn), ..Default::default() });
+        slot.publish(CaptureUpdate {
+            drawn: Some(drawn),
+            ..Default::default()
+        });
         assert!(retry_at.is_none());
         assert!(slot.try_newer(2, false).is_none());
         assert!(Arc::ptr_eq(&slot.try_newer(2, true).unwrap().1, &composed));

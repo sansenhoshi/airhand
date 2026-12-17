@@ -11,7 +11,7 @@ internal sealed partial class VideoWindow
     private readonly SessionDisplayState displays = new();
     private readonly HashSet<int> preferredLocalDisplay = [];
     private RemoteResolution? localResolutionOverride;
-    private readonly TextBlock displayText = ChromeText("显示器待报告");
+    private readonly TextBlock displayText = ChromeText(L.Text("显示器待报告", "Waiting for displays"));
     private TabView? displayTabs;
     private readonly Dictionary<int, (TabViewItem Item, Grid Header, BitmapIcon Icon, TextBlock Label, ProgressRing Progress)> displayTabItems = [];
     private bool updatingDisplayTabs;
@@ -37,7 +37,7 @@ internal sealed partial class VideoWindow
             Visibility = Visibility.Collapsed
         };
         AutomationProperties.SetAutomationId(tabs, "Session.DisplayTabs");
-        AutomationProperties.SetName(tabs, "远端显示器页签");
+        AutomationProperties.SetName(tabs, L.Text("远端显示器页签", "Remote display tabs"));
         tabs.GotFocus += (_, _) => ReleaseInput();
         tabs.PointerPressed += (_, _) => ReleaseInput();
         tabs.SelectionChanged += (_, _) =>
@@ -79,7 +79,7 @@ internal sealed partial class VideoWindow
                 string modelSuffix = string.IsNullOrWhiteSpace(monitor.Label) ? "" : $" ({monitor.Label.Trim()})";
                 var item = new RadioMenuFlyoutItem
                 {
-                    Text = $"显示屏 {displays.Position(index)}{(monitor.Primary ? " · 主屏" : "")}{modelSuffix}   {monitor.Width} × {monitor.Height}",
+                    Text = L.Format("显示屏 {0}{1}{2}   {3} × {4}", "Display {0}{1}{2}   {3} × {4}", displays.Position(index), monitor.Primary ? L.Text(" · 主屏", " · Primary") : "", modelSuffix, monitor.Width, monitor.Height),
                     GroupName = menuScope + "display",
                     IsChecked = displays.Current == index,
                     IsEnabled = enabled
@@ -104,13 +104,13 @@ internal sealed partial class VideoWindow
                 bool localSupported = active.CanUseResolution(local);
                 var followLocalItem = new RadioMenuFlyoutItem
                 {
-                    Text = $"跟随当前显示屏 ({local})",
+                    Text = L.Format("跟随当前显示屏 ({0})", "Match local display ({0})", local),
                     GroupName = menuScope + "display-res",
                     IsChecked = localChecked,
                     IsEnabled = enabled && localSupported
                 };
                 AutomationProperties.SetAutomationId(followLocalItem, "Menu.Display.FollowLocal");
-                if (!localSupported) ToolTipService.SetToolTip(followLocalItem, "被控端显示器不支持此分辨率，请在「其他分辨率」中选择");
+                if (!localSupported) ToolTipService.SetToolTip(followLocalItem, L.Text("被控端显示器不支持此分辨率，请在「其他分辨率」中选择", "The remote display does not support this resolution. Choose an option under Other resolutions."));
                 followLocalItem.Click += (_, _) =>
                 {
                     preferredLocalDisplay.Add(active.Index);
@@ -122,7 +122,7 @@ internal sealed partial class VideoWindow
             {
                 var followRemoteItem = new RadioMenuFlyoutItem
                 {
-                    Text = $"跟随被控端 ({native})",
+                    Text = L.Format("跟随被控端 ({0})", "Use remote resolution ({0})", native),
                     GroupName = menuScope + "display-res",
                     IsChecked = nativeChecked,
                     IsEnabled = enabled
@@ -135,7 +135,7 @@ internal sealed partial class VideoWindow
                 };
                 PrepareMenuRow(followRemoteItem); items.Add(followRemoteItem);
             }
-            var otherRes = new MenuFlyoutSubItem { Text = "其他分辨率", IsEnabled = enabled && active.AvailableModes.Length > 0 };
+            var otherRes = new MenuFlyoutSubItem { Text = L.Text("其他分辨率", "Other resolutions"), IsEnabled = enabled && active.AvailableModes.Length > 0 };
             AutomationProperties.SetAutomationId(otherRes, "Menu.Display.OtherResolutions");
             controlCenterBranches["display-resolutions"] = otherRes;
             PrepareMenuRow(otherRes);
@@ -162,12 +162,12 @@ internal sealed partial class VideoWindow
         {
             var fixedItem = new RadioMenuFlyoutItem
             {
-                Text = $"跟随被控端 ({current})",
+                Text = L.Format("跟随被控端 ({0})", "Use remote resolution ({0})", current),
                 GroupName = menuScope + "display-res",
                 IsChecked = true,
                 IsEnabled = false
             };
-            ToolTipService.SetToolTip(fixedItem, "对端暂不支持远程修改系统桌面分辨率；可在「画质 → 传输分辨率」调整视频流清晰度");
+            ToolTipService.SetToolTip(fixedItem, L.Text("对端暂不支持远程修改系统桌面分辨率；可在「画质 → 传输分辨率」调整视频流清晰度", "The remote device does not support changing its desktop resolution remotely. Choose Quality → Stream resolution to adjust video size."));
             PrepareMenuRow(fixedItem); items.Add(fixedItem);
         }
 
@@ -192,7 +192,7 @@ internal sealed partial class VideoWindow
                 }
                 if (extraScales.Length > 0)
                 {
-                    var otherScales = new MenuFlyoutSubItem { Text = "其他缩放", IsEnabled = enabled };
+                    var otherScales = new MenuFlyoutSubItem { Text = L.Text("其他缩放", "Other scaling options"), IsEnabled = enabled };
                     AutomationProperties.SetAutomationId(otherScales, "Menu.Display.OtherScales");
                     controlCenterBranches["display-scales"] = otherScales;
                     PrepareMenuRow(otherScales);
@@ -261,16 +261,16 @@ internal sealed partial class VideoWindow
                     tab = (item, header, icon, label, progress); displayTabItems.Add(monitor.Index, tab);
                 }
                 int position = displays.Position(monitor.Index);
-                string text = $"屏幕 {position}" + (monitor.Primary && displays.Displays.Length > 1 ? " · 主屏" : "");
+                string text = L.Format("屏幕 {0}", "Screen {0}", position) + (monitor.Primary && displays.Displays.Length > 1 ? L.Text(" · 主屏", " · Primary") : "");
                 tab.Label.Text = text;
-                string description = $"显示器 {position}：{monitor.Name} · {monitor.Width} × {monitor.Height}" + (monitor.Primary ? " · 主屏" : "");
+                string description = L.Format("显示器 {0}：{1} · {2} × {3}", "Display {0}: {1} · {2} × {3}", position, monitor.Name, monitor.Width, monitor.Height) + (monitor.Primary ? L.Text(" · 主屏", " · Primary") : "");
                 bool pending = displays.Pending == monitor.Index || IsDisplayWarming(monitor.Index) || IsDisplayRestoringQuality(monitor.Index) || (videoSurfaces.HasCandidate || !displayPreparationTask.IsCompleted) && Volatile.Read(ref displaySwitchMeasurement) is { Complete: false } switching && switching.Display == monitor.Index;
                 tab.Progress.IsActive = pending; tab.Progress.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
                 tab.Icon.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
                 tab.Item.IsEnabled = SessionId != 0;
                 string warmStatus = WarmDescription(monitor.Index);
-                ToolTipService.SetToolTip(tab.Item, description + (warmStatus.Length > 0 ? " · " + warmStatus : pending ? " · 切换中" : ""));
-                AutomationProperties.SetName(tab.Item, description + (pending ? "，切换中" : ""));
+                ToolTipService.SetToolTip(tab.Item, description + (warmStatus.Length > 0 ? " · " + warmStatus : pending ? L.Text(" · 切换中", " · Switching") : ""));
+                AutomationProperties.SetName(tab.Item, description + (pending ? L.Text("，切换中", ", switching") : ""));
                 int desired = position - 1;
                 int old = displayTabs.TabItems.IndexOf(tab.Item);
                 if (old != desired) { if (old >= 0) displayTabs.TabItems.RemoveAt(old); displayTabs.TabItems.Insert(desired, tab.Item); }
@@ -280,7 +280,7 @@ internal sealed partial class VideoWindow
             displayTabs.IsEnabled = SessionId != 0;
             displayTabs.Visibility = displays.Displays.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             AutomationProperties.SetHelpText(displayTabs, displays.Displays.Length > 1
-                ? caption + "。使用左右方向键移动焦点，Enter 或空格选择。屏幕较多时使用原生滚动箭头。"
+                ? caption + L.Text("。使用左右方向键移动焦点，Enter 或空格选择。屏幕较多时使用原生滚动箭头。", ". Use the left and right arrow keys to move focus and Enter or Space to select. Use the scroll buttons to see more screens.")
                 : caption);
         }
         finally { updatingDisplayTabs = false; }
@@ -362,7 +362,7 @@ internal sealed partial class VideoWindow
                 if (closed || version != displayRequestVersion) return;
                 AbortSurfaceCandidate(); statsTimer.Interval = TimeSpan.FromMilliseconds(250); displays.Cancel(); displayFrameFence = true;
                 SyncCorePresenters();
-                FailDisplaySwitch(index, "切换请求失败");
+                FailDisplaySwitch(index, () => L.Text("切换请求失败", "Switch request failed"));
             }
             finally { if (ReferenceEquals(displayPreparationCancel, preparation)) displayPreparationCancel = null; preparation.Dispose(); }
         }
@@ -378,7 +378,7 @@ internal sealed partial class VideoWindow
                 bool awaitingConfirmation = displays.Pending.HasValue;
                 measurement.End(awaitingConfirmation ? "confirmation-timeout" : "first-frame-timeout");
                 AbortSurfaceCandidate();
-                FailDisplaySwitch(index, awaitingConfirmation ? "未收到远端确认" : "未收到可呈现的新画面");
+                FailDisplaySwitch(index, () => awaitingConfirmation ? L.Text("未收到远端确认", "No confirmation from remote device") : L.Text("未收到可呈现的新画面", "No new frame ready to display"));
             }
             catch (OperationCanceledException) { }
         }
@@ -399,7 +399,7 @@ internal sealed partial class VideoWindow
         {
             ++displayRequestVersion; displayPreparationCancel?.Cancel(); displayCommands.Reset(); AbortSurfaceCandidate();
             Volatile.Read(ref displaySwitchMeasurement)?.End("display-removed");
-            FailDisplaySwitch(missing, "目标显示器已移除"); return;
+            FailDisplaySwitch(missing, () => L.Text("目标显示器已移除", "Target display was removed")); return;
         }
         // An older command may confirm the newly selected target while its
         // container is still being created. Keep the old picture frozen; the
@@ -421,7 +421,7 @@ internal sealed partial class VideoWindow
                 if (Volatile.Read(ref displaySwitchMeasurement) is { } activeSwitch) ActivatePreparedDisplay(activeSwitch);
                 else { BeginStream((ulong)Interlocked.Read(ref inputRoute)); RemoteAction?.Invoke("keyframe"); }
             }
-            catch (Exception error) { Volatile.Read(ref displaySwitchMeasurement)?.End("stream-reset-failed", error.HResult); displayFrameFence = true; SyncCorePresenters(); SetSessionStatus("显示器画面恢复失败：" + error.Message); return; }
+            catch (Exception error) { Volatile.Read(ref displaySwitchMeasurement)?.End("stream-reset-failed", error.HResult); displayFrameFence = true; SyncCorePresenters(); SetSessionStatus(() => L.Text("显示器画面恢复失败：", "Could not restore the display: ") + error.Message); return; }
         }
         displayFrameFence = displays.Pending.HasValue; SyncCorePresenters(); allowInput = captureInput && SessionId != 0 && displays.Current.HasValue && !displayFrameFence;
         UpdateCursorVisual();

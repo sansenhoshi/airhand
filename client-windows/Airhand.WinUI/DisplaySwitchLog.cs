@@ -35,10 +35,15 @@ internal sealed class DisplaySwitchLog : IAsyncDisposable
     { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
     private readonly Task writer;
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private const int SegmentBytes = 8 * 1024 * 1024;
+    private const int FooterBytes = 512;
+    private readonly long segmentByteLimit;
+    private readonly string firstPath;
+    private string filePath;
     private int droppedRecords, enabled = 1;
     private string? failure;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-    internal string FilePath { get; }
+    internal string FilePath => Volatile.Read(ref filePath);
     internal Task Ready => ready.Task;
     internal string? Failure => Volatile.Read(ref failure);
     internal int DroppedRecords => Volatile.Read(ref droppedRecords);
@@ -47,9 +52,12 @@ internal sealed class DisplaySwitchLog : IAsyncDisposable
     internal static object Status => new { enabled = Current?.Enabled ?? false, ready = Current is { } log && log.Ready.IsCompletedSuccessfully && log.Failure is null,
         path = Current?.FilePath, error = Current?.Failure, droppedRecords = Current?.DroppedRecords ?? 0 };
 
-    internal DisplaySwitchLog(string directory)
+    internal DisplaySwitchLog(string directory, long segmentByteLimit = SegmentBytes)
     {
-        FilePath = Path.Combine(directory, $"display-switch-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-p{Environment.ProcessId}-{Guid.NewGuid():N}.jsonl");
+        ArgumentOutOfRangeException.ThrowIfLessThan(segmentByteLimit, 2048);
+        this.segmentByteLimit = segmentByteLimit;
+        firstPath = Path.Combine(directory, $"display-switch-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-p{Environment.ProcessId}-{Guid.NewGuid():N}.jsonl");
+        filePath = firstPath;
         writer = Task.Run(WriteAsync);
     }
     internal void Record(DisplaySwitchSample sample) => Enqueue(sample);
@@ -72,29 +80,65 @@ internal sealed class DisplaySwitchLog : IAsyncDisposable
     {
         if (Enabled && !queue.Writer.TryWrite(sample)) Interlocked.Increment(ref droppedRecords);
     }
+    private string SegmentPath(int segment) => segment == 0 ? firstPath :
+        Path.ChangeExtension(firstPath, FormattableString.Invariant($".part{segment}.jsonl"));
+
     private async Task WriteAsync()
     {
+        StreamWriter? output = null;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            await using var file = new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete,
-                16384, FileOptions.Asynchronous);
-            await using var output = new StreamWriter(file, new UTF8Encoding(false)) { AutoFlush = true };
-            await output.WriteLineAsync(JsonSerializer.Serialize(new { schema = 1, timestampUtc = DateTimeOffset.UtcNow,
-                processId = Environment.ProcessId, phase = "logging-started", assemblyVersion = typeof(DisplaySwitchLog).Assembly.GetName().Version?.ToString(),
-                buildId = typeof(DisplaySwitchLog).Module.ModuleVersionId, osVersion = Environment.OSVersion.Version.ToString(),
-                runtimeVersion = Environment.Version.ToString() }, JsonOptions));
-            ready.TrySetResult();
+            Directory.CreateDirectory(Path.GetDirectoryName(firstPath)!);
+            int segment = 0;
             long bytes = 0;
+            int headerBytes = 0;
+            async Task OpenSegmentAsync()
+            {
+                string path = SegmentPath(segment);
+                var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete,
+                    16384, FileOptions.Asynchronous);
+                output = new StreamWriter(file, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+                string header = JsonSerializer.Serialize(new { schema = 1, timestampUtc = DateTimeOffset.UtcNow,
+                    processId = Environment.ProcessId, phase = "logging-started", segment,
+                    assemblyVersion = typeof(DisplaySwitchLog).Assembly.GetName().Version?.ToString(),
+                    buildId = typeof(DisplaySwitchLog).Module.ModuleVersionId, osVersion = Environment.OSVersion.Version.ToString(),
+                    runtimeVersion = Environment.Version.ToString() }, JsonOptions);
+                await output.WriteLineAsync(header);
+                headerBytes = Encoding.UTF8.GetByteCount(header) + 1;
+                bytes = headerBytes;
+                Volatile.Write(ref filePath, path);
+            }
+            await OpenSegmentAsync();
+            ready.TrySetResult();
             await foreach (var sample in queue.Reader.ReadAllAsync())
             {
                 string json = JsonSerializer.Serialize(sample, sample.GetType(), JsonOptions);
-                bytes += Encoding.UTF8.GetByteCount(json) + 1;
-                if (bytes > 16 * 1024 * 1024) { Volatile.Write(ref failure, "size-limit"); break; }
-                await output.WriteLineAsync(json);
+                int lineBytes = Encoding.UTF8.GetByteCount(json) + 1;
+                if (headerBytes + lineBytes + FooterBytes > segmentByteLimit)
+                {
+                    Interlocked.Increment(ref droppedRecords);
+                    continue;
+                }
+                if (bytes + lineBytes + FooterBytes > segmentByteLimit)
+                {
+                    await output!.DisposeAsync();
+                    output = null;
+                    segment++;
+                    if (segment >= 2) File.Delete(SegmentPath(segment - 2));
+                    await OpenSegmentAsync();
+                    if (bytes + lineBytes + FooterBytes > segmentByteLimit)
+                    {
+                        Interlocked.Increment(ref droppedRecords);
+                        continue;
+                    }
+                }
+                await output!.WriteLineAsync(json);
+                bytes += lineBytes;
             }
-            await output.WriteLineAsync(JsonSerializer.Serialize(new { schema = 1, timestampUtc = DateTimeOffset.UtcNow,
+            await output!.WriteLineAsync(JsonSerializer.Serialize(new { schema = 1, timestampUtc = DateTimeOffset.UtcNow,
                 processId = Environment.ProcessId, phase = "logging-stopped", error = Failure, droppedRecords = DroppedRecords }, JsonOptions));
+            await output.DisposeAsync();
+            output = null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException)
         {
@@ -103,7 +147,16 @@ internal sealed class DisplaySwitchLog : IAsyncDisposable
             Volatile.Write(ref enabled, 0);
             ready.TrySetResult();
         }
-        finally { Volatile.Write(ref enabled, 0); queue.Writer.TryComplete(); }
+        finally
+        {
+            Volatile.Write(ref enabled, 0);
+            queue.Writer.TryComplete();
+            if (output is not null)
+            {
+                try { await output.DisposeAsync(); }
+                catch (IOException) { }
+            }
+        }
     }
     internal void Complete() => queue.Writer.TryComplete();
     public async ValueTask DisposeAsync() { Complete(); await writer.ConfigureAwait(false); }

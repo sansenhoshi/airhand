@@ -12,7 +12,18 @@ internal static class Ui
 {
     private static readonly List<WeakReference<FrameworkElement>> roots = [];
     internal static ElementTheme Theme { get; private set; } = ElementTheme.Default;
-    internal static void Register(FrameworkElement root) { roots.Add(new(root)); root.RequestedTheme = Theme; }
+    static Ui() => L.Changed += ApplyLanguage;
+    internal static void Register(FrameworkElement root)
+    {
+        roots.Add(new(root));
+        root.RequestedTheme = Theme;
+        root.Language = L.LanguageTag;
+    }
+    private static void ApplyLanguage()
+    {
+        roots.RemoveAll(reference => !reference.TryGetTarget(out _));
+        foreach (var reference in roots) if (reference.TryGetTarget(out var root)) root.Language = L.LanguageTag;
+    }
     internal static void SetTheme(ElementTheme theme)
     {
         Theme = theme;

@@ -14,7 +14,7 @@ internal sealed class DevelopmentInstance : IDisposable
     private readonly CancellationTokenSource stop = new();
     private Task? server;
     private DevelopmentInstance(Mutex mutex) { this.mutex = mutex; }
-    internal static string PipeName { get { using var identity = WindowsIdentity.GetCurrent(); return "Airhand.WinUI.Source." + (identity.User?.Value ?? throw new InvalidOperationException("Cannot identify the current account")).Replace('-', '_'); } }
+    internal static string PipeName { get { using var identity = WindowsIdentity.GetCurrent(); return "Airhand.WinUI.Source." + (identity.User?.Value ?? throw new InvalidOperationException(L.Text("无法识别当前用户", "Cannot identify the current account"))).Replace('-', '_'); } }
     internal static async Task<DevelopmentInstance?> CreateAsync(DispatcherQueue ui, Action open)
     {
         var mutex = new Mutex(false, "Local\\" + PipeName, out bool created);

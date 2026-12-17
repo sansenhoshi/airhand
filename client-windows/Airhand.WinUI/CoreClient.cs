@@ -67,7 +67,7 @@ internal sealed class CoreClient : IAsyncDisposable
     }
     internal void SendReleaseAll(ulong window)
     {
-        if (AutomationLease.Active) throw new InvalidOperationException("Remote actions are disabled in automated validation.");
+        if (AutomationLease.Active) throw new InvalidOperationException(L.Text("自动验证期间已禁用远程操作。", "Remote actions are disabled in automated validation."));
         if (stop.IsCancellationRequested || handle.IsClosed || handle.IsInvalid || window == 0) return;
         CoreNative.awc_input(handle, window, 6, 0, 0, 0f, 0f, 0, 0);
     }
@@ -75,7 +75,7 @@ internal sealed class CoreClient : IAsyncDisposable
     {
         var owned = await Task.Run(() =>
         {
-            if (CoreNative.awc_version() != 3) throw new InvalidOperationException("Core ABI version mismatch");
+            if (CoreNative.awc_version() != 3) throw new InvalidOperationException(L.Text("核心组件版本不匹配", "Core ABI version mismatch"));
             if (DisplaySwitchLog.Current is { } log && !CoreNative.StartNetworkLog(Path.GetDirectoryName(log.FilePath)!))
                 log.Record(new(1, DateTimeOffset.UtcNow, Environment.ProcessId, 0, -1, "network-log-unavailable", 0, -1, -1, -1, -1, 0, 0, 0, 0));
             byte[] options = JsonSerializer.SerializeToUtf8Bytes(new { config = Path.GetFullPath(config), isolated, openConsole, development, hostMode });
@@ -88,8 +88,8 @@ internal sealed class CoreClient : IAsyncDisposable
     }
     internal static Task PrepareSourceProfileAsync(string mode) => Task.Run(() =>
     {
-        if (AutomationLease.Active) throw new InvalidOperationException("只读验证不能准备运行配置");
-        if (CoreNative.awc_version() != 3) throw new InvalidOperationException("Core ABI version mismatch");
+        if (AutomationLease.Active) throw new InvalidOperationException(L.Text("只读验证不能准备运行配置", "Read-only validation cannot prepare a runtime configuration."));
+        if (CoreNative.awc_version() != 3) throw new InvalidOperationException(L.Text("核心组件版本不匹配", "Core ABI version mismatch"));
         byte[] options = JsonSerializer.SerializeToUtf8Bytes(new { source = SourceRuntimeChoice.Snapshot, mode }); byte[] error = new byte[8192];
         if (CoreNative.awc_prepare_profile(options, (nuint)options.Length, error, (nuint)error.Length) != 0)
             throw new IOException(Encoding.UTF8.GetString(error.AsSpan(0, Array.IndexOf(error, (byte)0) is int n && n >= 0 ? n : error.Length)));
@@ -114,11 +114,11 @@ internal sealed class CoreClient : IAsyncDisposable
         {
             var request = JsonSerializer.SerializeToElement(payload);
             string op = request.GetProperty("op").GetString() ?? "";
-            if (op is "input" or "mic" or "offerFiles" or "watchDevices" or "devicePreview" or "revokePairing" or "editDevice" or "saveDevices" or "saveQuality" or "remoteTerminal" or "setHostSetting" or "setAutostart" or "setForceRelay" or "setServer" or "hostAction" || (op == "command" && request.GetProperty("command").GetProperty("cmd").GetString() != "keyframe"))
-                throw new InvalidOperationException("Remote actions are disabled in automated validation.");
+            if (op is "input" or "mic" or "offerFiles" or "watchDevices" or "devicePreview" or "revokePairing" or "editDevice" or "saveDevices" or "saveQuality" or "remoteTerminal" or "setHostSetting" or "setDiagnostics" or "setAutostart" or "setForceRelay" or "setServer" or "hostAction" || (op == "command" && request.GetProperty("command").GetProperty("cmd").GetString() != "keyframe"))
+                throw new InvalidOperationException(L.Text("自动验证期间已禁用远程操作。", "Remote actions are disabled in automated validation."));
         }
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(payload);
-        if (CoreNative.awc_submit(handle, json, (nuint)json.Length) != 0) throw new InvalidOperationException("Core command rejected");
+        if (CoreNative.awc_submit(handle, json, (nuint)json.Length) != 0) throw new InvalidOperationException(L.Text("核心组件拒绝了命令", "Core command rejected"));
     }
     private async Task Pump()
     {
@@ -131,10 +131,10 @@ internal sealed class CoreClient : IAsyncDisposable
                 if (result == 0) { CoreNative.awc_wait(handle, 100); continue; }
                 if (result == 2)
                 {
-                    if (size > 64 * 1024 * 1024) throw new InvalidDataException("Core message exceeds limit");
+                    if (size > 64 * 1024 * 1024) throw new InvalidDataException(L.Text("核心组件消息超出大小限制", "Core message exceeds limit"));
                     buffer = new byte[(int)size]; continue;
                 }
-                if (result < 0) throw new InvalidOperationException("Core handle closed");
+                if (result < 0) throw new InvalidOperationException(L.Text("核心组件句柄已关闭", "Core handle closed"));
                 if (kind == 2) { Frame?.Invoke(window, buffer.AsMemory(0, (int)size)); continue; }
                 if (kind == 3) { DirectFrameMeta?.Invoke(window, buffer.AsMemory(0, (int)size)); continue; }
                 using var document = JsonDocument.Parse(buffer.AsMemory(0, (int)size));

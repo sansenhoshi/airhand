@@ -712,6 +712,37 @@ mod tests {
         assert_eq!(&b, b"lane");
     }
 
+    /// A QUIC connection can arrive before the peer's control lane is ready.
+    /// If that connection closes without opening a lane, a later candidate that
+    /// does open one must still be eligible to win this round.
+    #[tokio::test]
+    async fn a_connection_without_a_control_lane_does_not_block_a_later_candidate() {
+        let (_first_peer, first) = quic_pair().await;
+        first.close(0u32.into(), b"candidate has no control lane");
+        let (controller, second) = quic_pair().await;
+        let want = second.stable_id();
+        let (tx, mut arrived) = mpsc::channel(2);
+        tx.send(first).await.unwrap();
+        tx.send(second).await.unwrap();
+
+        let controller_lane = async {
+            let mut lane = controller.open_uni().await.unwrap();
+            lane.write_all(b"control").await.unwrap();
+            lane
+        };
+        let (chosen, _lane) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), chosen(&mut arrived)),
+            controller_lane,
+        );
+        let (conn, mut stream) = chosen
+            .unwrap()
+            .expect("the later usable candidate was ignored");
+        assert_eq!(conn.stable_id(), want);
+        let mut header = [0u8; 7];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header, b"control");
+    }
+
     /// 一条连接也没来、也不会再来了：不等
     #[tokio::test]
     async fn no_connection_no_choice() {

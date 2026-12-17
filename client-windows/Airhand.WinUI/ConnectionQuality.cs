@@ -7,8 +7,7 @@ internal sealed record ConnectionQuality(string Name, int Fps, int BitrateKbps, 
         if (!device.TryGetProperty("quality", out var q) || q.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
         int fps = q.GetProperty("fps").GetInt32(), bitrate = q.GetProperty("bitrateKbps").GetInt32(), maxShort = q.GetProperty("maxShort").GetInt32();
         bool adaptive = q.GetProperty("adaptive").GetBoolean();
-        string description = $"{FormatStreamResolution(maxShort)} · {fps}fps · {FormatBitrate(bitrate)} · {(adaptive ? "自适应" : "固定")}";
-        return new ConnectionQuality("上次连接", fps, bitrate, maxShort, description, adaptive, CodecPolicy.Canonical(q.GetProperty("codec").GetString()));
+        return new ConnectionQuality("上次连接", fps, bitrate, maxShort, "", adaptive, CodecPolicy.Canonical(q.GetProperty("codec").GetString()));
     }
     internal static (ConnectionQuality Quality, bool PreserveCodec) ResolveDraft(
         ConnectionQuality? saved, ConnectionQuality fallback, ConnectionQuality draft, bool edited) =>
@@ -17,7 +16,34 @@ internal sealed record ConnectionQuality(string Name, int Fps, int BitrateKbps, 
     internal object StreamSettings(bool drawCursor) => new { fps = Fps, bitrateKbps = BitrateKbps, maxShort = MaxShort, adaptive = Adaptive, codec = Codec, drawCursor };
     internal static readonly int[] FrameRates = [24, 30, 60, 90, 120];
     internal static readonly int[] Resolutions = [720, 1080, 1440, 2160, 0];
-    internal static readonly string[] DraftResolutionLabels = ["720p", "1080p", "1440p (2K)", "2160p (4K)", "原始分辨率"];
+    internal static string[] DraftResolutionLabels => ["720p", "1080p", "1440p (2K)", "2160p (4K)", L.Text("原始分辨率", "Original resolution")];
+    internal string DisplayName => Name switch
+    {
+        "省流" => L.Text("省流", "Data saver"),
+        "均衡" => L.Text("均衡", "Balanced"),
+        "流畅" => L.Text("流畅", "Smooth"),
+        "高清" => L.Text("高清", "High quality"),
+        "原画" => L.Text("原画", "Original"),
+        "上次连接" => L.Text("上次连接", "Last connection"),
+        _ => L.Text("自定义", "Custom")
+    };
+    internal string DisplayDescription
+    {
+        get
+        {
+            string format = $"{FormatStreamResolution(MaxShort)} · {Fps}fps · {FormatBitrate(BitrateKbps)}";
+            return Name switch
+            {
+                "省流" => L.Format("{0}，适合移动网络", "{0} · Mobile networks", format),
+                "均衡" => L.Format("{0}，办公首选", "{0} · Office work", format),
+                "流畅" => L.Format("{0}，滚动与动画更顺滑", "{0} · Smoother scrolling and animations", format),
+                "高清" => L.Format("{0}，设计/看图", "{0} · Design and image viewing", format),
+                "原画" => L.Format("{0}，局域网", "{0} · Local networks", format),
+                "上次连接" => format + " · " + (Adaptive ? L.Text("自适应", "Adaptive") : L.Text("固定", "Fixed")),
+                _ => format
+            };
+        }
+    }
     internal static (int Width, int Height) TargetStreamSize(int sourceWidth, int sourceHeight, int maxShort)
     {
         if (sourceWidth <= 0 || sourceHeight <= 0) return (0, 0);
@@ -41,7 +67,7 @@ internal sealed record ConnectionQuality(string Name, int Fps, int BitrateKbps, 
     }
     internal static string FormatStreamResolution(int maxShort, int sourceWidth = 0, int sourceHeight = 0)
     {
-        string tier = maxShort == 0 ? "原始分辨率" : maxShort == 2160 ? "4K" : $"{maxShort}p";
+        string tier = maxShort == 0 ? L.Text("原始分辨率", "Original resolution") : maxShort == 2160 ? "4K" : $"{maxShort}p";
         if (sourceWidth <= 0 || sourceHeight <= 0) return maxShort == 2160 ? "4K (2160p)" : tier;
         var (w, h) = TargetStreamSize(sourceWidth, sourceHeight, maxShort);
         return $"{tier} ({w} × {h})";

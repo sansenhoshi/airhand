@@ -60,6 +60,19 @@ term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
 const menu = document.getElementById('context')!;
 const copyButton = document.getElementById('copy') as HTMLButtonElement;
 const pasteButton = document.getElementById('paste') as HTMLButtonElement;
+function applyLanguage(language: unknown) {
+  const chinese = language === 'zh-CN';
+  document.documentElement.lang = chinese ? 'zh-CN' : 'en-US';
+  document.title = chinese ? 'Airhand 终端' : 'Airhand Terminal';
+  menu.setAttribute('aria-label', chinese ? '终端操作' : 'Terminal actions');
+  copyButton.textContent = chinese ? '复制' : 'Copy';
+  pasteButton.textContent = chinese ? '粘贴' : 'Paste';
+  const promptLabel = chinese ? '终端输入' : 'Terminal input';
+  Terminal.strings.promptLabel = promptLabel;
+  Terminal.strings.tooMuchOutput = chinese ? '输出过多，请逐行浏览。' : 'Too much output to announce. Navigate the rows to read it.';
+  term.textarea?.setAttribute('aria-label', promptLabel);
+}
+applyLanguage(new URLSearchParams(location.search).get('language'));
 let menuX = 0, menuY = 0, selectedText = '';
 function closeMenu() { menu.hidden = true; term.focus(); }
 copyButton.onclick = () => { closeMenu(); if (selectedText) post({kind:'copy',text:selectedText}); };
@@ -85,6 +98,7 @@ document.addEventListener('paste', e => {
 new ResizeObserver(() => requestAnimationFrame(() => fit.fit())).observe(document.body);
 bridge.addEventListener('message', ({data}: {data:any}) => {
   switch (data.kind) {
+    case 'language': applyLanguage(data.value); break;
     case 'write': term.write(data.data, () => post({kind:'consumed',ticket:data.ticket})); break;
     case 'enabled': enabled = !!data.value; term.options.disableStdin = !enabled; break;
     case 'showMenu':

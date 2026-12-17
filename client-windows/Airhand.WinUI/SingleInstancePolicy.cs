@@ -5,11 +5,11 @@ namespace Airhand.WinUI;
 
 internal static class SingleInstancePolicy
 {
-    internal const string ElevatedBlockedByRunningTrayMessage =
-        "检测到已有 Airhand 实例正在后台托盘运行，当前管理员启动未能接管。请先在右下角托盘菜单中选择“退出 Airhand”（或在任务管理器结束旧进程），再以管理员身份启动。";
+    internal static string ElevatedBlockedByRunningTrayMessage =>
+        L.Text("检测到已有 Airhand 实例正在后台托盘运行，当前管理员启动未能接管。请先在右下角托盘菜单中选择“退出”（或在任务管理器结束旧进程），再以管理员身份启动。", "Airhand is already running in the system tray. Choose Quit from the tray menu, or end the running process in Task Manager, then start Airhand as administrator.");
 
-    internal const string ElevatedBlockedByNonElevatedSourceMessage =
-        "检测到后台已有非管理员权限的源码测试实例在运行；不会静默复用旧进程。请先在右下角托盘菜单退出当前 Airhand，再以管理员身份启动。";
+    internal static string ElevatedBlockedByNonElevatedSourceMessage =>
+        L.Text("检测到后台已有非管理员权限的源码测试实例在运行；不会静默复用旧进程。请先在右下角托盘菜单退出当前 Airhand，再以管理员身份启动。", "A development instance is already running without administrator rights. Quit Airhand from the tray menu, then start it as administrator.");
 
     internal static bool IsProcessElevated()
     {

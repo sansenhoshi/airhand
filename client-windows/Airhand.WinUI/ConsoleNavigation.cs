@@ -9,14 +9,31 @@ internal sealed partial class ConsoleWindow
 {
     private NavigationView? workspaceNavigation;
     private NavigationViewItem? connectNavigation;
-    private readonly NavigationViewItemHeader devicesNavigationHeader = new() { Content = "我的设备 · 0" };
-    private readonly NavigationViewItem emptyDeviceNavigation = new() { Content = "还没有设备", IsEnabled = false, SelectsOnInvoked = false };
+    private readonly NavigationViewItemHeader devicesNavigationHeader = new() { Content = L.Text("我的设备 · 0", "My devices · 0") };
+    private readonly NavigationViewItem emptyDeviceNavigation = new() { Content = L.Text("还没有设备", "No devices yet"), IsEnabled = false, SelectsOnInvoked = false };
     private readonly Dictionary<string, NavigationViewItem> deviceNavigationItems = [];
     private readonly Dictionary<string, Action> deviceMenuRefreshers = [];
     private Action? detailMenuRefresh;
     private bool updatingNavigation;
     private sealed record DeviceNavigationTarget(string Code);
     private readonly bool offscreenConsolePreview = Environment.GetCommandLineArgs().Contains("--ui-preview") && Environment.GetCommandLineArgs().Contains("--ui-offscreen");
+    private void RefreshNavigationLanguage()
+    {
+        if (workspaceNavigation is not { } navigation || connectNavigation is null) return;
+        AutomationProperties.SetName(navigation, L.Text("设备与设置导航", "Devices and settings navigation"));
+        connectNavigation.Content = L.Text("远程连接", "Remote access");
+        emptyDeviceNavigation.Content = L.Text("还没有设备", "No devices yet");
+        ToolTipService.SetToolTip(emptyDeviceNavigation, L.Text("连接过的设备会显示在这里。", "Devices you connect to appear here."));
+        if (navigation.SettingsItem is NavigationViewItem settings) UpdateSettingsNavigationLabel(settings);
+        RefreshDeviceNavigation();
+    }
+    private static void UpdateSettingsNavigationLabel(NavigationViewItem settings)
+    {
+        string label = L.Text("设置", "Settings");
+        settings.Content = label;
+        AutomationProperties.SetName(settings, label);
+        ToolTipService.SetToolTip(settings, label);
+    }
     private NavigationView BuildConsoleNavigation(UIElement body)
     {
         var navigation = workspaceNavigation = new NavigationView
@@ -26,12 +43,11 @@ internal sealed partial class ConsoleWindow
             IsPaneToggleButtonVisible = false, IsTitleBarAutoPaddingEnabled = false, AlwaysShowHeader = false,
             SelectionFollowsFocus = NavigationViewSelectionFollowsFocus.Disabled, Content = body
         };
-        AutomationProperties.SetName(navigation, "设备与设置导航"); AutomationProperties.SetAutomationId(navigation, "Console.Navigation");
-        connectNavigation = new NavigationViewItem { Content = "远程连接", Icon = Ui.Icon("plug-connection"), Tag = "connect" };
+        AutomationProperties.SetAutomationId(navigation, "Console.Navigation");
+        connectNavigation = new NavigationViewItem { Icon = Ui.Icon("plug-connection"), Tag = "connect" };
         AutomationProperties.SetAutomationId(connectNavigation, "Console.Connect");
         devicesNavigationHeader.Template = (ControlTemplate)Application.Current.Resources["DeviceGroupHeaderTemplate"];
         navigation.MenuItems.Add(connectNavigation); navigation.MenuItems.Add(devicesNavigationHeader);
-        ToolTipService.SetToolTip(emptyDeviceNavigation, "连接过的设备会显示在这里。");
         navigation.SelectionChanged += (_, args) =>
         {
             if (updatingNavigation) return;
@@ -46,12 +62,12 @@ internal sealed partial class ConsoleWindow
         {
             if (navigation.SettingsItem is NavigationViewItem settings)
             {
-                settings.Content = "设置"; settings.Icon = Ui.Icon("gear");
+                UpdateSettingsNavigationLabel(settings); settings.Icon = Ui.Icon("gear");
                 AutomationProperties.SetAutomationId(settings, "Console.Settings");
             }
             SyncConsoleNavigation();
         };
-        RefreshDeviceNavigation();
+        RefreshNavigationLanguage();
         return navigation;
     }
     private void SyncConsoleNavigation()
@@ -80,7 +96,7 @@ internal sealed partial class ConsoleWindow
         {
             foreach (var number in deviceNavigationItems.Keys.Where(number => !list.Any(d => String(d, "code") == number)).ToArray()) { navigation.MenuItems.Remove(deviceNavigationItems[number]); deviceNavigationItems.Remove(number); deviceMenuRefreshers.Remove(number); }
             navigation.MenuItems.Remove(emptyDeviceNavigation);
-            string groupTitle = "我的设备 · " + list.Length;
+            string groupTitle = L.Text("我的设备 · ", "My devices · ") + list.Length;
             devicesNavigationHeader.Content = groupTitle;
             AutomationProperties.SetName(devicesNavigationHeader, groupTitle);
             int position = navigation.MenuItems.IndexOf(devicesNavigationHeader) + 1;

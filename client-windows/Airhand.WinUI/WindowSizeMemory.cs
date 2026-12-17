@@ -41,6 +41,11 @@ internal sealed class WindowSizeMemory
         if (!adjustedBeforeBinding && appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored }) Restore();
         else Capture(); // Respect a resize/fullscreen choice made while connecting.
     }
+    internal void UnbindDevice()
+    {
+        timer.Stop();
+        key = null;
+    }
     internal void RestoreWindowed()
     {
         if (stopped) return;
@@ -114,7 +119,7 @@ internal sealed class WindowSizeMemory
         catch (Exception error)
         {
             System.Diagnostics.Trace.WriteLine("Window-size preference save failed: " + error.Message);
-            dispatcher.TryEnqueue(() => report("窗口大小未保存：" + error.Message));
+            dispatcher.TryEnqueue(() => report(L.Text("窗口大小未保存：", "Could not save the window size: ") + error.Message));
         }
     }
     internal Task FlushAsync()

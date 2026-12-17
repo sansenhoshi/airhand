@@ -78,7 +78,9 @@ pub struct AgentStatus {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ToAgent {
     /// 控制中心的强制中转偏好（安装目录的配置由服务写入）。
-    SetForceRelay { on: bool },
+    SetForceRelay {
+        on: bool,
+    },
     KickAll,
     NewCode,
     SetAutostart {
@@ -110,6 +112,9 @@ pub enum ToAgent {
     },
     /// 托盘菜单里的"允许远程终端"（见 `crate::host::terminal`）：写进 config.toml，马上生效
     SetRemoteTerminal {
+        on: bool,
+    },
+    SetDiagnostics {
         on: bool,
     },
     /// 托盘菜单、控制台里选的更新通道和要不要自动检查更新（见 `crate::update`）：写进 config.toml。
@@ -326,6 +331,12 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
                 tokio::task::spawn_blocking(move || crate::host::terminal::save_allowed(&hub, on))
                     .await;
         }
+        ToAgent::SetDiagnostics { on } => {
+            match apply_diagnostics(hub, on, crate::host::set_diagnostics).await {
+                Ok(()) => info!(on, "host diagnostics setting saved"),
+                Err(error) => warn!(%error, "can't save the host diagnostics setting"),
+            }
+        }
         ToAgent::SetUpdate { channel, check } => {
             let r = tokio::task::spawn_blocking(move || crate::config::save_update(channel, check))
                 .await;
@@ -380,6 +391,16 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
     }
 }
 
+async fn apply_diagnostics(
+    hub: &StatusHub,
+    on: bool,
+    set: impl FnOnce(bool) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || set(on)).await??;
+    hub.send_modify(|status| status.host.diagnostics_enabled = Some(on));
+    Ok(())
+}
+
 // ───────────────────────────── 托盘一侧 ─────────────────────────────
 
 /// 托盘到服务里被控端的连接：断了自动重连，状态写进 [`AppStatus`](crate::status::AppStatus)
@@ -418,10 +439,11 @@ async fn run(
     // 断开期间选的界面语言、更新的设置：连上之后先发，不然就没记进配置文件
     let mut lang = None;
     let mut update = None;
+    let mut diagnostics = None;
     loop {
         match open(&name) {
             Ok(pipe) => {
-                let first = [lang.take(), update.take()];
+                let first = [lang.take(), update.take(), diagnostics.take()];
                 if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, first).await {
                     debug!("lost the connection to the host: {e:#}");
                 }
@@ -443,6 +465,7 @@ async fn run(
             match msg {
                 ToAgent::SetLanguage { .. } => lang = Some(msg),
                 ToAgent::SetUpdate { .. } => update = Some(msg),
+                ToAgent::SetDiagnostics { .. } => diagnostics = Some(msg),
                 _ => {}
             }
         }
@@ -530,7 +553,7 @@ async fn talk(
     hub: &StatusHub,
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
     seen_running: &mut bool,
-    first: [Option<ToAgent>; 2],
+    first: [Option<ToAgent>; 3],
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
@@ -571,6 +594,21 @@ mod tests {
     use crate::status;
 
     #[tokio::test]
+    async fn diagnostics_status_changes_only_after_successful_apply() {
+        let hub = status::new_hub();
+        hub.send_modify(|state| state.host.diagnostics_enabled = Some(false));
+        let failed = apply_diagnostics(&hub, true, |_| {
+            Err(anyhow::anyhow!("simulated marker failure"))
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(hub.borrow().host.diagnostics_enabled, Some(false));
+
+        apply_diagnostics(&hub, true, |_| Ok(())).await.unwrap();
+        assert_eq!(hub.borrow().host.diagnostics_enabled, Some(true));
+    }
+
+    #[tokio::test]
     async fn command_reader_enforces_byte_limit() {
         let input = "a".repeat(MAX_COMMAND_BYTES) + "\n";
         let mut lines = FramedRead::new(
@@ -600,9 +638,20 @@ mod tests {
         let gate = DesktopGate::load(hub.clone());
         use airhand_link::host::Gate;
         use airhand_link::secure::{Identity, hex};
-        let (first_controller, second_controller) = (*Identity::generate().public(), *Identity::generate().public());
-        assert!(gate.begin_pairing().unwrap().complete(first_controller, "PC"));
-        assert!(gate.begin_pairing().unwrap().complete(second_controller, "PC"));
+        let (first_controller, second_controller) = (
+            *Identity::generate().public(),
+            *Identity::generate().public(),
+        );
+        assert!(
+            gate.begin_pairing()
+                .unwrap()
+                .complete(first_controller, "PC")
+        );
+        assert!(
+            gate.begin_pairing()
+                .unwrap()
+                .complete(second_controller, "PC")
+        );
         let agent = Agent {
             cmds: cmd_tx,
             autostart,
@@ -631,10 +680,13 @@ mod tests {
         assert_eq!((first.host.code, first.host.controllers.len()), (None, 0));
         assert!(first.autostart);
         assert_eq!(first.host.paired_controllers.len(), 2);
-        send_line(&mut w, &ToAgent::RevokePairing {
-            key: first_controller,
-            since: first.host.paired_controllers[0].since,
-        })
+        send_line(
+            &mut w,
+            &ToAgent::RevokePairing {
+                key: first_controller,
+                since: first.host.paired_controllers[0].since,
+            },
+        )
         .await
         .unwrap();
         let paired = next().await.host.paired_controllers;

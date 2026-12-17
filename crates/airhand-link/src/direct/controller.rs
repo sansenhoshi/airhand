@@ -24,15 +24,19 @@ use super::tls::{Cert, client_config};
 use super::{Paths, Punch, candidates, usable};
 use crate::lanes::{Feed, accept_direct, open_lane};
 
-/// 最多花这么久连被控端的直连（被控端那边也在等这么久）
+/// 控制端等待直连的上限。被控端提前换轮时，以新一轮的候选地址为准。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// 被控端首发轮（`host_first`）等待 `host_ready` 因果通知的兜底上限
 const HOST_FIRST_RELEASE_TIMEOUT: Duration = Duration::from_millis(800);
 
-async fn next_round_offer(offers: &mut mpsc::Receiver<DirectOffer>) -> Option<DirectOffer> {
+/// 只有更高轮次的候选地址可以替换当前连接。host_ready 只用于放行本轮首发。
+async fn next_round_offer(
+    offers: &mut mpsc::Receiver<DirectOffer>,
+    after: u32,
+) -> Option<DirectOffer> {
     loop {
         match offers.recv().await {
-            Some(o) if o.host_ready => continue,
+            Some(o) if o.host_ready || o.round <= after => continue,
             other => return other,
         }
     }
@@ -103,10 +107,11 @@ pub(crate) async fn run(s: Session) {
                 answer(last.clone());
             }
         }
+        let last_round = last_answer.as_ref().map_or(0, |a| a.round);
         let offer = match next.take() {
-            Some(o) if !o.host_ready => o,
-            _ => tokio::select! {
-                o = next_round_offer(&mut offers) => match o {
+            Some(o) => o,
+            None => tokio::select! {
+                o = next_round_offer(&mut offers, last_round) => match o {
                     Some(o) => o,
                     None => return,
                 },
@@ -249,7 +254,7 @@ pub(crate) async fn run(s: Session) {
                             trace.stage("host-first-released");
                             released = true;
                         }
-                        Some(o) if o.host_ready => {}
+                        Some(o) if o.host_ready || o.round <= offer.round => {}
                         other => {
                             next = other;
                             if next.is_none() { return; }
@@ -296,7 +301,7 @@ pub(crate) async fn run(s: Session) {
                     continue;
                 }
                 // 被控端已经开始下一轮了
-                o = next_round_offer(&mut offers) => {
+                o = next_round_offer(&mut offers, offer.round) => {
                     next = o;
                     if next.is_none() { return; }
                     continue;
@@ -309,12 +314,28 @@ pub(crate) async fn run(s: Session) {
             eph.probe.close_relay();
         }
         trace.stage(if from_host { "reverse-selected" } else { "forward-selected" });
-        if *force_relay.borrow() {
-            conn.close(0u32.into(), b"relay only");
-            continue;
-        }
-        // 被控端用的是这边开了控制通道的那一条：开不了就用不上
-        let send = match open_lane(&conn, session_id, SessionLane::Control).await {
+        // 只在选中的连接上开控制流。换轮或强制中转优先于同时就绪的建流结果。
+        // 写头可能只完成了一部分，取消时先关掉这条直连，再释放建流任务。
+        let opened = {
+            let opening = open_lane(&conn, session_id, SessionLane::Control);
+            tokio::pin!(opening);
+            tokio::select! {
+                biased;
+                forced = force_relay.wait_for(|forced| *forced) => {
+                    conn.close(0u32.into(), b"relay only");
+                    if forced.is_err() { return; }
+                    continue;
+                }
+                newer = next_round_offer(&mut offers, offer.round) => {
+                    conn.close(0u32.into(), b"round ended");
+                    let Some(newer) = newer else { return };
+                    next = Some(newer);
+                    continue;
+                }
+                result = &mut opening => result,
+            }
+        };
+        let send = match opened {
             Ok(s) => s,
             Err(e) => {
                 debug!(session_id, "can't open the direct lanes: {e:#}");
@@ -343,7 +364,7 @@ pub(crate) async fn run(s: Session) {
         tasks.spawn(paths.attach(conn.clone(), send));
         tokio::select! {
             e = conn.closed() => info!(session_id, "direct path closed: {e}"),
-            o = next_round_offer(&mut offers) => next = o,
+            o = next_round_offer(&mut offers, offer.round) => next = o,
             _ = force_relay.changed() => {},
         }
         trace.stage("direct-detached");
@@ -372,3 +393,6 @@ async fn connect(
         Ok(conn)
     }).await
 }
+
+#[cfg(test)]
+mod tests;

@@ -14,6 +14,53 @@ static std::atomic<Input*> activeOwner{nullptr};
 static LRESULT CALLBACK rawProc(HWND,UINT,WPARAM,LPARAM);
 static LRESULT CALLBACK viewportProc(HWND,UINT,WPARAM,LPARAM);
 constexpr UINT VIEWPORT_BOUNDS = WM_APP + 24, VIEWPORT_CURSOR = WM_APP + 25, VIEWPORT_RELEASE = WM_APP + 26;
+constexpr uint32_t POSSIBLE_REMOTE_MENU = 4;
+constexpr uint32_t RELATIVE_CAPTURED = 5, RELATIVE_CAPTURE_RECOVERED = 6;
+
+static RECT relativeAnchor(const RECT& picture) noexcept {
+    LONG width = std::min<LONG>(3, picture.right - picture.left);
+    LONG height = std::min<LONG>(3, picture.bottom - picture.top);
+    LONG left = picture.left + (picture.right - picture.left) / 2 - width / 2;
+    LONG top = picture.top + (picture.bottom - picture.top) / 2 - height / 2;
+    return {left, top, left + width, top + height};
+}
+enum class ClipResult { Unchanged, Applied, Recovered, Failed };
+
+static uint32_t relativeCaptureEvent(bool acquiring, ClipResult result) noexcept {
+    if (acquiring && result == ClipResult::Applied) return RELATIVE_CAPTURED;
+    if (!acquiring && result == ClipResult::Recovered) return RELATIVE_CAPTURE_RECOVERED;
+    return 0;
+}
+
+struct RelativeClip {
+    RECT bounds{};
+    bool owned = false;
+    ULONGLONG verifiedAt = 0;
+
+    ClipResult ensure(const RECT& expected, decltype(&GetClipCursor) read, decltype(&ClipCursor) apply) noexcept {
+        RECT actual{};
+        if (!read(&actual)) return ClipResult::Failed;
+        bool displaced = owned && !EqualRect(&actual, &bounds);
+        if (!displaced && owned && EqualRect(&expected, &bounds)) {
+            verifiedAt = GetTickCount64();
+            return ClipResult::Unchanged;
+        }
+        if (!apply(&expected)) return ClipResult::Failed;
+        bounds = expected;
+        owned = true;
+        if (!read(&actual) || !EqualRect(&actual, &expected)) return ClipResult::Failed;
+        verifiedAt = GetTickCount64();
+        return displaced ? ClipResult::Recovered : ClipResult::Applied;
+    }
+
+    void release(decltype(&GetClipCursor) read, decltype(&ClipCursor) apply) noexcept {
+        if (!owned) return;
+        owned = false;
+        verifiedAt = 0;
+        RECT actual{};
+        if (read(&actual) && EqualRect(&actual, &bounds)) apply(nullptr);
+    }
+};
 static bool pointerOverRoot(HWND root) noexcept {
     if(!root||!IsWindowVisible(root)||IsIconic(root))return false;
     POINT pt{};if(!GetCursorPos(&pt))return false;
@@ -42,6 +89,7 @@ struct Input {
     bool viewportVisible=false, viewportTracking=false, viewportCaptured=false;
     bool relativeRequested=false;
     RECT relativeBounds{};
+    RelativeClip relativeClip;
     UINT_PTR captureTimer=0;
     std::atomic<bool> fastActive{false}, fastEscaped{false}, fastHoverMode{false}, fastRelative{false};
     std::atomic<bool> cachedForeground{false}, cachedPointerOver{false}, hasWindowState{false};
@@ -52,6 +100,7 @@ struct Input {
     AwiLocalFn localFn=nullptr;
     void* localCtx=nullptr;
     void syncRelative();
+    void releaseRelativeCaptureLocked() noexcept;
     void raw(LPARAM);
     void syncAtomicsLocked() noexcept {
         fastActive.store(active,std::memory_order_release);
@@ -73,13 +122,14 @@ struct Input {
         return cachedPointerOver.load(std::memory_order_acquire)&&
             (fg||cachedCurrentFg.load(std::memory_order_acquire)==cachedHoverFg.load(std::memory_order_acquire));
     }
-    bool emitRemote(uint8_t kind,int32_t a,int32_t b,float fx,float fy,const char* code,size_t codeLen) noexcept {
+    bool emitRemote(uint8_t kind,int32_t a,int32_t b,float fx,float fy,const char* code,size_t codeLen,bool possibleMenu=false) noexcept {
         auto fn=coreInputFn.load(std::memory_order_acquire);
         if(!fn)return false;
         uint64_t id=coreId.load(std::memory_order_acquire);
         uint64_t win=coreWindow.load(std::memory_order_acquire);
         if(!id||!win)return true;
-        fn(id,win,kind,a,b,fx,fy,reinterpret_cast<const uint8_t*>(code),codeLen);
+        int result=fn(id,win,kind,a,b,fx,fy,reinterpret_cast<const uint8_t*>(code),codeLen);
+        if(possibleMenu&&result==0)notifyLocalLocked(POSSIBLE_REMOTE_MENU,nullptr);
         return true;
     }
     void notifyLocalLocked(uint32_t eventCode,const char* fallbackJson) {
@@ -104,12 +154,15 @@ struct Input {
                 enqueue("{\"type\":\"mouseDelta\",\"dx\":"+std::to_string(dx)+",\"dy\":"+std::to_string(dy)+"}");
         }
     }
-    void unsupportedRelative(bool foreground) {
-        std::lock_guard lock(mutex);
-        if(relativeRequested&&canOwnLocked(foreground,true,root)){
-            relativeRequested=false;syncAtomicsLocked();
-            notifyLocalLocked(2,"{\"type\":\"localRelativeError\"}");
-        }
+    void rawMouse(const RAWMOUSE& mouse, bool foreground) {
+        // Absolute HID samples (e.g. a tablet alongside a mouse) are not
+        // deltas and tell us nothing about the relative device's availability.
+        if(mouse.usFlags & MOUSE_MOVE_ABSOLUTE)return;
+        delta(mouse.lLastX,mouse.lLastY,foreground);
+    }
+    void relativeFailedLocked() {
+        relativeRequested=false;syncAtomicsLocked();
+        notifyLocalLocked(2,"{\"type\":\"localRelativeError\"}");
     }
     explicit Input(HWND owner):root(owner){}
     void viewportEvent(unsigned code, int x=0, int y=0, int buttons=0, int data=0) noexcept {
@@ -156,12 +209,23 @@ struct Input {
             notifyLocalLocked(1,"{\"type\":\"localRelease\"}");return true;
         }
         if(up&&!held[key.vkCode])return false;
+        bool possibleMenu = relativeRequested && down && !held[key.vkCode] &&
+            (key.vkCode == VK_ESCAPE || key.vkCode == VK_LWIN || key.vkCode == VK_RWIN);
         held[key.vkCode]=down;
-        if(!emitRemote(5,0,down?1:0,0.f,0.f,physical.data(),physical.size()))
+        if(!emitRemote(5,0,down?1:0,0.f,0.f,physical.data(),physical.size(),possibleMenu))
             enqueue("{\"type\":\"key\",\"code\":\""+physical+"\",\"down\":"+(down?"true":"false")+"}");
         return true;
     }
 };
+void Input::releaseRelativeCaptureLocked() noexcept {
+    if (captureOwner != this) return;
+    RAWINPUTDEVICE device{1, 2, RIDEV_REMOVE, nullptr};
+    RegisterRawInputDevices(&device, 1, sizeof(device));
+    relativeClip.release(GetClipCursor, ClipCursor);
+    captureOwner = nullptr;
+    atomicCaptureOwner.store(nullptr, std::memory_order_release);
+}
+
 void Input::syncRelative() {
     std::lock_guard lock(mutex);
     std::lock_guard capture(captureMutex);
@@ -177,19 +241,35 @@ void Input::syncRelative() {
         if(localFn)localFn(localCtx,3);
     }
     bool wanted=relativeRequested&&active&&!escaped&&foreground&&!IsIconic(root)&&IsWindowVisible(root)&&relativeBounds.right>relativeBounds.left&&relativeBounds.bottom>relativeBounds.top;
-    if(wanted){
-        if(captureOwner!=this){
-            RAWINPUTDEVICE device{1,2,RIDEV_INPUTSINK,rawWindow};
-            if(!RegisterRawInputDevices(&device,1,sizeof(device))){relativeRequested=false;syncAtomicsLocked();notifyLocalLocked(2,"{\"type\":\"localRelativeError\"}");return;}
-            captureOwner=this;atomicCaptureOwner.store(this,std::memory_order_release);
+    if (wanted) {
+        const bool acquiring = captureOwner != this;
+        if (acquiring) {
+            if (captureOwner) captureOwner->releaseRelativeCaptureLocked();
+            RAWINPUTDEVICE device{1, 2, RIDEV_INPUTSINK, rawWindow};
+            if (RegisterRawInputDevices(&device, 1, sizeof(device))) captureOwner = this;
         }
-        if(!ClipCursor(&relativeBounds)){
-            relativeRequested=false;syncAtomicsLocked();notifyLocalLocked(2,"{\"type\":\"localRelativeError\"}");
-            RAWINPUTDEVICE device{1,2,RIDEV_REMOVE,nullptr};RegisterRawInputDevices(&device,1,sizeof(device));ClipCursor(nullptr);captureOwner=nullptr;atomicCaptureOwner.store(nullptr,std::memory_order_release);
+        if (captureOwner == this) {
+            RECT expected = relativeAnchor(relativeBounds);
+            ULONGLONG now = GetTickCount64();
+            const bool boundsChanged = !relativeClip.owned || !EqualRect(&relativeClip.bounds, &expected);
+            const bool verifyDue = now - relativeClip.verifiedAt >= 50;
+            ClipResult result = boundsChanged || verifyDue
+                ? relativeClip.ensure(expected, GetClipCursor, ClipCursor)
+                : ClipResult::Unchanged;
+            if (result == ClipResult::Failed) {
+                releaseRelativeCaptureLocked();
+                relativeFailedLocked();
+            } else if (GetForegroundWindow() != root) {
+                releaseRelativeCaptureLocked();
+            } else {
+                atomicCaptureOwner.store(this, std::memory_order_release);
+                if (uint32_t event = relativeCaptureEvent(acquiring, result)) notifyLocalLocked(event, nullptr);
+            }
+        } else {
+            relativeFailedLocked();
         }
-    }else if(captureOwner==this){
-        RAWINPUTDEVICE device{1,2,RIDEV_REMOVE,nullptr};RegisterRawInputDevices(&device,1,sizeof(device));
-        ClipCursor(nullptr);captureOwner=nullptr;atomicCaptureOwner.store(nullptr,std::memory_order_release);
+    } else {
+        releaseRelativeCaptureLocked();
     }
     syncAtomicsLocked();
     bool needGuard=(wanted&&relativeRequested)||(active&&hoverMode);
@@ -197,22 +277,12 @@ void Input::syncRelative() {
     else if(!needGuard&&captureTimer){KillTimer(nullptr,captureTimer);captureTimer=0;}
 }
 void Input::raw(LPARAM packet) {
-    if(GetForegroundWindow()!=root){
-        if(atomicCaptureOwner.load(std::memory_order_acquire)==this){
-            std::lock_guard capture(captureMutex);
-            if(captureOwner==this){
-                RAWINPUTDEVICE device{1,2,RIDEV_REMOVE,nullptr};RegisterRawInputDevices(&device,1,sizeof(device));
-                ClipCursor(nullptr);captureOwner=nullptr;atomicCaptureOwner.store(nullptr,std::memory_order_release);
-            }
-        }
-        return;
-    }
+    syncRelative();
+    if (atomicCaptureOwner.load(std::memory_order_acquire) != this || GetForegroundWindow() != root) return;
     UINT size=0;if(GetRawInputData(reinterpret_cast<HRAWINPUT>(packet),RID_INPUT,nullptr,&size,sizeof(RAWINPUTHEADER))!=0||size<sizeof(RAWINPUTHEADER)||size>65536)return;
     std::vector<BYTE> data(size);if(GetRawInputData(reinterpret_cast<HRAWINPUT>(packet),RID_INPUT,data.data(),&size,sizeof(RAWINPUTHEADER))!=size)return;
     auto* input=reinterpret_cast<const RAWINPUT*>(data.data());if(input->header.dwType!=RIM_TYPEMOUSE||size<sizeof(RAWINPUT))return;
-    if(input->data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE){unsupportedRelative(GetForegroundWindow()==root);return;}
-    auto& mouse=input->data.mouse;
-    delta(mouse.lLastX,mouse.lLastY,GetForegroundWindow()==root);
+    rawMouse(input->data.mouse,GetForegroundWindow()==root);
 }
 static LRESULT CALLBACK rawProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     auto* input=reinterpret_cast<Input*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
@@ -336,13 +406,6 @@ static LRESULT CALLBACK hook(int code,WPARAM wp,LPARAM lp){
     bool foreground=fg==p->root;
     p->cachedCurrentFg.store(reinterpret_cast<uintptr_t>(fg),std::memory_order_release);
     p->cachedForeground.store(foreground,std::memory_order_release);
-    if(!foreground&&atomicCaptureOwner.load(std::memory_order_acquire)==p){
-        std::lock_guard capture(captureMutex);
-        if(captureOwner==p){
-            RAWINPUTDEVICE device{1,2,RIDEV_REMOVE,nullptr};RegisterRawInputDevices(&device,1,sizeof(device));
-            ClipCursor(nullptr);captureOwner=nullptr;atomicCaptureOwner.store(nullptr,std::memory_order_release);
-        }
-    }
     bool over=true;
     if(p->fastHoverMode.load(std::memory_order_acquire)){
         over=p->hasWindowState.load(std::memory_order_acquire)
@@ -350,6 +413,11 @@ static LRESULT CALLBACK hook(int code,WPARAM wp,LPARAM lp){
             :pointerOverRoot(p->root);
     }
     bool handled=p->key(k,wp==WM_KEYDOWN||wp==WM_SYSKEYDOWN,wp==WM_KEYUP||wp==WM_SYSKEYUP,foreground,over,fg);
+    if ((!foreground || !p->fastActive.load(std::memory_order_acquire)) &&
+        atomicCaptureOwner.load(std::memory_order_acquire) == p) {
+        std::lock_guard capture(captureMutex);
+        p->releaseRelativeCaptureLocked();
+    }
     return handled?1:CallNextHookEx(nullptr,code,wp,lp);
 }
 }
@@ -381,7 +449,7 @@ void* awi_create(HWND owner) noexcept {
             }
             while(GetMessageW(&msg,nullptr,0,0)>0){
                 TranslateMessage(&msg);DispatchMessageW(&msg);
-                input->syncRelative();
+                if (msg.message != WM_INPUT || msg.hwnd != input->rawWindow) input->syncRelative();
             }
             {std::lock_guard lock(input->mutex);input->active=false;input->hoverMode=false;input->relativeRequested=false;input->syncAtomicsLocked();}
             input->syncRelative();
@@ -509,6 +577,7 @@ bool awi_input(void* handle,uint8_t kind,int32_t a,int32_t b,float fx,float fy,c
     auto p=static_cast<winui_input::Input*>(handle);if(!p)return false;
     // kind == 107 is forced Touch cancel during ReleaseInput teardown before ownership drops.
     if(kind==107)return p->emitRemote(7,a,b,fx,fy,nullptr,0);
+    if(kind==1&&p->fastRelative.load(std::memory_order_acquire))return false;
     bool active=(p->root&&p->hasWindowState.load(std::memory_order_acquire))?p->canOwnFast():awi_active(handle);
     if(!active)return false;
     return p->emitRemote(kind,a,b,fx,fy,code,codeLen);

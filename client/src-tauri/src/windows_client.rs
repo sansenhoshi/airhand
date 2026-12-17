@@ -2,8 +2,8 @@
 //! pointers or C ABI here. The independent client-windows/core crate owns ABI v1.
 //! This reuses configuration/DPAPI, services, clipboard and encrypted sessions.
 use std::{collections::{HashMap, HashSet, VecDeque}, path::Path, sync::{Arc, Condvar, Mutex, Weak, atomic::{AtomicBool, AtomicU32, Ordering}}, time::{Duration, Instant}};
-use airhand_link::{controller::{Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed}, secure::Identity};
-use airhand_proto::media;
+use airhand_link::{controller::{Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionInfo, SessionUi, UiClosed}, secure::Identity};
+use airhand_proto::{media, session::QualitySettings};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -60,6 +60,8 @@ pub type AvwPushFn = unsafe extern "C" fn(
     epoch: u64,
 ) -> bool;
 
+const DIRECT_FRAME_META_LEN: usize = 52;
+
 struct DirectPresenter {
     presenter: usize,
     push_fn: Option<AvwPushFn>,
@@ -68,10 +70,14 @@ struct DirectPresenter {
     last_width: u16,
     last_height: u16,
     last_meta_at: Instant,
+    last_meta_accepted: Option<bool>,
     last_keyframe_req: Option<Instant>,
     batch_bytes: u64,
     batch_packets: u32,
     batch_keys: u32,
+    batch_accepted: u32,
+    batch_accepted_keys: u32,
+    last_accepted_seq: u32,
 }
 
 impl Default for DirectPresenter {
@@ -84,11 +90,24 @@ impl Default for DirectPresenter {
             last_width: 0,
             last_height: 0,
             last_meta_at: Instant::now(),
+            last_meta_accepted: None,
             last_keyframe_req: None,
             batch_bytes: 0,
             batch_packets: 0,
             batch_keys: 0,
+            batch_accepted: 0,
+            batch_accepted_keys: 0,
+            last_accepted_seq: 0,
         }
+    }
+}
+
+fn finish_direct_frame(request_keyframe: bool, ack: impl FnOnce(), request: impl FnOnce()) {
+    // An ACK frees transport credit even if the presenter discarded this frame.
+    // A rejected frame can fill the window the recovery keyframe needs.
+    ack();
+    if request_keyframe {
+        request();
     }
 }
 
@@ -131,25 +150,28 @@ impl Mailbox {
         let q = self.queue.lock().unwrap();
         q.frames.iter().any(|m| m.window == window && m.kind == 2 && m.stream == stream)
     }
-    fn frame_meta(&self, window: u64, stream: u8, meta: [u8; 40]) {
+    fn frame_meta(&self, window: u64, stream: u8, meta: [u8; DIRECT_FRAME_META_LEN]) {
         let mut q = self.queue.lock().unwrap();
         let is_key = (meta[10] & 1) != 0;
         let epoch = u64::from_le_bytes(meta[16..24].try_into().unwrap());
         if !is_key {
-            if let Some(existing) = q.frames.iter_mut().rev().find(|m| m.window == window && m.kind == 3 && m.stream == stream && m.data.len() == 40) {
+            if let Some(existing) = q.frames.iter_mut().rev().find(|m| m.window == window && m.kind == 3 && m.stream == stream) {
                 let existing_flags = existing.data[10];
                 let existing_epoch = u64::from_le_bytes(existing.data[16..24].try_into().unwrap());
                 if (existing_flags & 1) == 0 && existing_epoch == epoch && (existing_flags & 2) == (meta[10] & 2) {
                     let prev_bytes = u64::from_le_bytes(existing.data[24..32].try_into().unwrap());
-                    let prev_packets = u32::from_le_bytes(existing.data[32..36].try_into().unwrap());
-                    let prev_keys = u32::from_le_bytes(existing.data[36..40].try_into().unwrap());
                     let add_bytes = u64::from_le_bytes(meta[24..32].try_into().unwrap());
-                    let add_packets = u32::from_le_bytes(meta[32..36].try_into().unwrap());
-                    let add_keys = u32::from_le_bytes(meta[36..40].try_into().unwrap());
                     existing.data[..24].copy_from_slice(&meta[..24]);
                     existing.data[24..32].copy_from_slice(&prev_bytes.saturating_add(add_bytes).to_le_bytes());
-                    existing.data[32..36].copy_from_slice(&prev_packets.saturating_add(add_packets).to_le_bytes());
-                    existing.data[36..40].copy_from_slice(&prev_keys.saturating_add(add_keys).to_le_bytes());
+                    for start in [32, 36, 40, 44] {
+                        let end = start + 4;
+                        let previous = u32::from_le_bytes(existing.data[start..end].try_into().unwrap());
+                        let added = u32::from_le_bytes(meta[start..end].try_into().unwrap());
+                        existing.data[start..end].copy_from_slice(&previous.saturating_add(added).to_le_bytes());
+                    }
+                    if meta[40..44] != [0; 4] {
+                        existing.data[48..52].copy_from_slice(&meta[48..52]);
+                    }
                     self.wake.notify_one();
                     return;
                 }
@@ -211,6 +233,7 @@ struct Binding { live: Arc<AtomicBool>, sid: Arc<AtomicU32>, code: String, termi
 struct Ui {
     window: u64,
     code: String,
+    temporary: bool,
     client: Weak<WindowsClient>,
     mailbox: Arc<Mailbox>,
     live: Arc<AtomicBool>,
@@ -262,9 +285,14 @@ impl SessionUi for Ui {
                                 slot.batch_bytes=slot.batch_bytes.saturating_add(data.len() as u64);
                                 slot.batch_packets=slot.batch_packets.saturating_add(1);
                                 if key { slot.batch_keys=slot.batch_keys.saturating_add(1); }
+                                if accepted {
+                                    slot.batch_accepted = slot.batch_accepted.saturating_add(1);
+                                    slot.batch_accepted_keys = slot.batch_accepted_keys.saturating_add(u32::from(key));
+                                    slot.last_accepted_seq = seq;
+                                }
                                 let now=Instant::now();
                                 let geom_changed=accepted&&(!slot.first_reported||slot.last_width!=header.width||slot.last_height!=header.height);
-                                let should_emit=geom_changed||key||!accepted||now.duration_since(slot.last_meta_at)>=Duration::from_millis(100);
+                                let should_emit=geom_changed||key||slot.last_meta_accepted!=Some(accepted)||now.duration_since(slot.last_meta_at)>=Duration::from_millis(100);
                                 let mut meta_to_send=None;
                                 if should_emit {
                                     if accepted {
@@ -273,7 +301,8 @@ impl SessionUi for Ui {
                                         slot.last_height=header.height;
                                     }
                                     slot.last_meta_at=now;
-                                    let mut meta=[0u8;40];
+                                    slot.last_meta_accepted=Some(accepted);
+                                    let mut meta=[0u8;DIRECT_FRAME_META_LEN];
                                     meta[0..4].copy_from_slice(&seq.to_le_bytes());
                                     meta[4..6].copy_from_slice(&header.width.to_le_bytes());
                                     meta[6..8].copy_from_slice(&header.height.to_le_bytes());
@@ -285,9 +314,14 @@ impl SessionUi for Ui {
                                     meta[24..32].copy_from_slice(&slot.batch_bytes.to_le_bytes());
                                     meta[32..36].copy_from_slice(&slot.batch_packets.to_le_bytes());
                                     meta[36..40].copy_from_slice(&slot.batch_keys.to_le_bytes());
+                                    meta[40..44].copy_from_slice(&slot.batch_accepted.to_le_bytes());
+                                    meta[44..48].copy_from_slice(&slot.batch_accepted_keys.to_le_bytes());
+                                    meta[48..52].copy_from_slice(&slot.last_accepted_seq.to_le_bytes());
                                     slot.batch_bytes=0;
                                     slot.batch_packets=0;
                                     slot.batch_keys=0;
+                                    slot.batch_accepted=0;
+                                    slot.batch_accepted_keys=0;
                                     meta_to_send=Some(meta);
                                 }
                                 let request_kf=!accepted&&slot.last_keyframe_req.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(150));
@@ -296,10 +330,11 @@ impl SessionUi for Ui {
                                 if let Some(s)=self.service.upgrade() {
                                     let sid=self.sid.load(Ordering::Acquire);
                                     if sid!=0 {
-                                        if accepted {
-                                            let _=s.ack(sid,stream,seq);
-                                        }
-                                        if request_kf { let _=s.command(Command::Keyframe { sid,stream }); }
+                                        finish_direct_frame(
+                                            request_kf,
+                                            || { let _=s.ack(sid,stream,seq); },
+                                            || { let _=s.command(Command::Keyframe { sid,stream }); },
+                                        );
                                     }
                                 }
                                 if let Some(meta)=meta_to_send {
@@ -329,7 +364,7 @@ impl SessionUi for Ui {
             self.live.store(false,Ordering::Release);
             if let Some(player)=&self.audio{player.stop();}
             if let Some(mic)=&self.mic{mic.stop();}
-            if matches!(reason, airhand_link::Problem::Kicked | airhand_link::Problem::CodeChanged) {
+            if !self.temporary && matches!(reason, airhand_link::Problem::Kicked | airhand_link::Problem::CodeChanged) {
                 if let Some(c) = self.client.upgrade() {
                     let code = self.code.clone();
                     let rt = c.rt.clone();
@@ -409,7 +444,9 @@ impl WindowsClient {
         let autostart=if self.service_mode{s.service.and_then(|v|v.connected.then_some(v.autostart))}else if !development_mode()&&!self.isolated&&host_present{Some(config::settings().autostart)}else{None};
         self.mailbox.event(0,json!({"type":"host","code":s.host.code,"server":s.host.server,
             "pairing":if reveal {s.host.pairing.as_deref()} else {None},"controllers":s.host.controllers.len(),"desktopControllers":desktop_controllers,
-            "service":s.service.map(|v|json!({"connected":v.connected,"running":v.running,"elsewhere":v.elsewhere,"autostart":v.autostart})),"autostart":autostart,"lockOnEnd":if reachable{s.host.lock_on_end}else{None},"pairingLocked":s.host.pairing_locked,"remoteTerminal":if reachable{s.host.remote_terminal}else{None},"pairingsAvailable":reachable&&host_present,"pairedControllers":if reachable{s.host.paired_controllers.as_slice()}else{&[]}}));
+            "service":s.service.map(|v|json!({"connected":v.connected,"running":v.running,"elsewhere":v.elsewhere,"autostart":v.autostart})),"autostart":autostart,"lockOnEnd":if reachable{s.host.lock_on_end}else{None},"pairingLocked":s.host.pairing_locked,"remoteTerminal":if reachable{s.host.remote_terminal}else{None},
+            "diagnosticsEnabled":if reachable&&host_present{s.host.diagnostics_enabled}else{None},
+            "pairingsAvailable":reachable&&host_present,"pairedControllers":if reachable{s.host.paired_controllers.as_slice()}else{&[]}}));
     }
     pub fn open_console(&self) -> Result<()> {
         let mut controller=self.controller.lock().unwrap(); if controller.is_some() { return Ok(()); }
@@ -469,6 +506,10 @@ impl WindowsClient {
             slot.batch_bytes = 0;
             slot.batch_packets = 0;
             slot.batch_keys = 0;
+            slot.batch_accepted = 0;
+            slot.batch_accepted_keys = 0;
+            slot.last_accepted_seq = 0;
+            slot.last_meta_accepted = None;
             slot.last_keyframe_req = None;
             slot.last_meta_at = Instant::now();
         }
@@ -610,7 +651,8 @@ impl WindowsClient {
                     let s=c.hub.borrow();let reachable=host_present&&!s.service.is_some_and(|v|!v.connected);
                     let autostart=if c.service_mode{s.service.and_then(|v|v.connected.then_some(v.autostart))}else if !development_mode()&&!c.isolated&&host_present{Some(config::settings().autostart)}else{None};
                     Ok(json!({"version":config::VERSION,"updateRepo":crate::update::REPO,"hostName":std::env::var("COMPUTERNAME").unwrap_or_default(),"forceRelay":config::force_relay(),"server":config::server_config(),
-                        "autostart":autostart,"lockOnEnd":if reachable{s.host.lock_on_end}else{None},"remoteTerminal":if reachable{s.host.remote_terminal}else{None}}))
+                        "autostart":autostart,"lockOnEnd":if reachable{s.host.lock_on_end}else{None},"remoteTerminal":if reachable{s.host.remote_terminal}else{None},
+                        "diagnosticsEnabled":if reachable{s.host.diagnostics_enabled}else{None}}))
                 }).await?
             }
             "setAutostart"=>{
@@ -646,6 +688,32 @@ impl WindowsClient {
                     let until=Instant::now()+Duration::from_secs(5);
                     while c.hub.borrow().host.lock_on_end!=Some(on){ensure!(Instant::now()<until,"lock preference was not acknowledged");std::thread::sleep(Duration::from_millis(25));}
                     Ok(json!(on))
+                }).await?
+            }
+            "setDiagnostics"=>{
+                let on=r["on"].as_bool().ok_or_else(||anyhow::anyhow!("missing diagnostics value"))?;let c=self.clone();
+                tokio::task::spawn_blocking(move||->Result<Value>{
+                    let _save=c.saves.lock().unwrap();
+                    {
+                        let host=c.host.lock().unwrap();
+                        match host.as_ref(){
+                            Some(Host::Local(_))=>{
+                                crate::host::set_diagnostics(on)?;
+                                c.hub.send_modify(|s|s.host.diagnostics_enabled=Some(on));
+                            }
+                            Some(Host::Service(link))=>{
+                                ensure!(c.hub.borrow().service.is_some_and(|s|s.connected),"host service is unavailable");
+                                link.send(winsvc::ipc::ToAgent::SetDiagnostics{on});
+                            }
+                            None=>return Ok(json!({"enabled":on,"hostConfigured":false})),
+                        }
+                    }
+                    let until=Instant::now()+Duration::from_secs(5);
+                    while c.hub.borrow().host.diagnostics_enabled!=Some(on){
+                        ensure!(Instant::now()<until,"host diagnostics setting was not acknowledged");
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Ok(json!({"enabled":on,"hostConfigured":true}))
                 }).await?
             }
             "setForceRelay"=>{
@@ -686,7 +754,7 @@ impl WindowsClient {
                 tokio::time::timeout(Duration::from_secs(15),applied).await??;self.publish_host(false);Ok(Value::Null)
             }
             "capabilities"=>{
-                let decoders=tokio::task::spawn_blocking(crate::native::native_decoders).await?;Ok(json!({"decoders":decoders,"development":development_mode()}))
+                let decoders=tokio::task::spawn_blocking(crate::native::native_decoders).await?;Ok(json!({"decoders":decoders,"development":development_mode(),"supportsTemporaryControl":true}))
             }
             "devices"=>Ok(serde_json::to_value(tokio::task::spawn_blocking(devices::try_load).await??)?),
             "watchDevices"=>{
@@ -796,14 +864,26 @@ impl WindowsClient {
         device.resume = None;
         let _ = self.save_devices(list);
     }
-    fn save_devices(&self, list:Vec<devices::Device>)->Result<()> {
-        let expected=devices::normalize(list);let stored=devices::for_file(expected.clone())?;
+    fn save_devices(&self, list: Vec<devices::Device>) -> Result<()> {
+        let mut expected = devices::normalize(list);
+        let stored = devices::for_file(expected.clone())?;
         if self.service_mode {
-            ensure!(self.hub.borrow().service.is_some_and(|s|s.connected),"service is not reachable for saving devices");
-            if let Some(Host::Service(link))=self.host.lock().unwrap().as_ref(){link.send(winsvc::ipc::ToAgent::SaveDevices { devices:stored });}
-            let until=Instant::now()+Duration::from_secs(6);
-            while devices::load()!=expected {ensure!(Instant::now()<until,"device save was not acknowledged");std::thread::sleep(Duration::from_millis(25));}
-        } else {config::save_devices(&stored)?;}
+            ensure!(
+                self.hub.borrow().service.is_some_and(|s| s.connected),
+                "service is not reachable for saving devices"
+            );
+            normalize_device_save_readback(&mut expected);
+            if let Some(Host::Service(link)) = self.host.lock().unwrap().as_ref() {
+                link.send(winsvc::ipc::ToAgent::SaveDevices { devices: stored });
+            }
+            let until = Instant::now() + Duration::from_secs(6);
+            while !devices::try_load().is_ok_and(|saved| saved == expected) {
+                ensure!(Instant::now() < until, "device save was not acknowledged");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        } else {
+            config::save_devices(&stored)?;
+        }
         Ok(())
     }
     fn check_outgoing_allowed(&self, target_code: &str) -> Result<()> {
@@ -813,20 +893,19 @@ impl WindowsClient {
     async fn connect(self:&Arc<Self>, r:&Value) -> Result<Value> {
         let window=r["window"].as_u64().ok_or_else(||anyhow::anyhow!("missing window id"))?;
         let code=r["code"].as_str().unwrap_or("").to_string(); ensure!(devices::valid_code(&code),"invalid control code");
+        let temporary=temporary_control(r)?;
         self.check_outgoing_allowed(&code)?;
         let service=self.service()?; let mut options:ConnectOptions=serde_json::from_value(r["options"].clone())?;
         options.force_relay=tokio::task::spawn_blocking(config::force_relay).await?;
         let saved=tokio::task::spawn_blocking(devices::load).await?;
         let auto_retry = r["autoRetry"].as_bool().unwrap_or(false);
         let fresh = r["fresh"].as_bool() == Some(true);
-        let mut used_resume = false;
-        if let Some(device)=saved.iter().find(|d|d.code==code) {
-            if options.host_key.is_none(){options.host_key=device.host_key.clone();}
-            if options.pairing.is_none()&&!fresh&&device.resume.is_some(){
-                options.resume=device.resume;
-                used_resume=true;
-            }
-        }
+        let used_resume=restore_connection_credentials(
+            &mut options,
+            saved.iter().find(|d|d.code==code),
+            fresh,
+            temporary,
+        );
         let quality=options.settings;
         let player=if self.isolated||options.terminal{None}else{let mailbox=self.mailbox.clone();Some(audio::AudioPlayer::new(options.audio,Arc::new(move|state|mailbox.event(window,state)))?)};
         let live=Arc::new(AtomicBool::new(true)); let sid=Arc::new(AtomicU32::new(0)); let cancel=Arc::new(tokio::sync::Notify::new());
@@ -842,6 +921,7 @@ impl WindowsClient {
         let ui = Arc::new(Ui {
             window,
             code: code.clone(),
+            temporary,
             client: Arc::downgrade(self),
             mailbox: self.mailbox.clone(),
             live: live.clone(),
@@ -858,8 +938,10 @@ impl WindowsClient {
             _=cancel.notified()=>{bail!("connection cancelled by window close");} };
         let result=match result {
             Err(e) if used_resume && matches!(e, airhand_link::Problem::Kicked | airhand_link::Problem::CodeChanged) => {
-                let c=self.clone(); let device_code=code.clone();
-                let _=tokio::task::spawn_blocking(move||c.clear_device_resume(&device_code)).await;
+                if !temporary {
+                    let c=self.clone(); let device_code=code.clone();
+                    let _=tokio::task::spawn_blocking(move||c.clear_device_resume(&device_code)).await;
+                }
                 if !auto_retry && matches!(e, airhand_link::Problem::Kicked) && live.load(Ordering::Acquire) {
                     let mut fallback=retry_options;
                     fallback.resume=None;
@@ -877,16 +959,18 @@ impl WindowsClient {
             Ok(info)=>{
                 if !live.load(Ordering::Acquire) { service.disconnect(info.sid);self.close_window(window);bail!("{}",cancel_reason()); }
                 if let Err(err)=self.check_outgoing_allowed(&code) { service.disconnect(info.sid);self.close_window(window);return Err(err); }
-                let c=self.clone();let device_info=info.clone();let device_code=code.clone();
-                let save=tokio::task::spawn_blocking(move||->Result<()> {
-                    let _save=c.saves.lock().unwrap();let mut list=devices::load();
-                    // SessionInfo.code is display-formatted ("123 456"). Persist
-                    // the validated six-digit request key, as the legacy UI does.
-                    let mut device=list.iter().find(|d|d.code==device_code).cloned().unwrap_or(devices::Device {code:device_code.clone(),alias:None,name:String::new(),os:String::new(),resume:None,host_key:None,last_used:0,quality:None,mouse:None,swap_ctrl_command:false});
-                    list.retain(|d|d.code!=device_code);device.name=device_info.host_name;device.os=device_info.host_os;device.resume=Some(device_info.resume);device.host_key=Some(device_info.host_key);if !terminal{device.quality=Some(quality);}
-                    device.last_used=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()*1000) as i64;list.push(device);c.save_devices(list)
-                }).await?;
-                if let Err(error)=save {self.mailbox.event(window,json!({"type":"saveError","error":format!("{error:#}")}));}
+                if let Some(update) = connected_device_update(temporary, &code, &info, (!terminal).then_some(quality)) {
+                    let client = self.clone();
+                    let save = tokio::task::spawn_blocking(move || -> Result<()> {
+                        let _save = client.saves.lock().unwrap();
+                        let mut list = devices::load();
+                        let last_used = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
+                        update(&mut list, last_used);
+                        client.save_devices(list)
+                    }).await?;
+                    if let Err(error)=save {self.mailbox.event(window,json!({"type":"saveError","error":format!("{error:#}")}));}
+                }
                 if !live.load(Ordering::Acquire) {service.disconnect(info.sid);self.close_window(window);bail!("{}",cancel_reason());}
                 let value=serde_json::to_value(&info)?; self.mailbox.event(window,json!({"type":"connected","info":value})); Ok(value)
             }
@@ -895,6 +979,92 @@ impl WindowsClient {
     }
 }
 impl Drop for WindowsClient { fn drop(&mut self) { self.close_console(); self.host.lock().unwrap().take(); } }
+
+fn normalize_device_save_readback(expected: &mut [devices::Device]) {
+    // Preserve the ordering sent to the service even when two timestamps
+    // round down to the same second. The file also omits live cursor rendering.
+    for device in expected {
+        device.last_used = devices::from_millis(device.last_used)
+            .as_ref()
+            .and_then(devices::to_millis)
+            .unwrap_or_default();
+        if let Some(quality) = &mut device.quality {
+            quality.draw_cursor = false;
+            quality.codec = quality.codec.or_h264();
+        }
+    }
+}
+
+fn temporary_control(request: &Value) -> Result<bool> {
+    match request.get("temporary") {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| anyhow::anyhow!("temporary must be a boolean")),
+    }
+}
+
+fn connected_device_update(
+    temporary: bool, code: &str, info: &SessionInfo, quality: Option<QualitySettings>,
+) -> Option<impl FnOnce(&mut Vec<devices::Device>, i64) + use<>> {
+    if temporary {
+        return None;
+    }
+    // SessionInfo.code is formatted for display. Keep the validated request key.
+    let code = code.to_owned();
+    let (name, os, resume, host_key) =
+        (info.host_name.clone(), info.host_os.clone(), info.resume, info.host_key.clone());
+    Some(move |list: &mut Vec<devices::Device>, last_used| {
+        let mut device = if let Some(index) = list.iter().position(|d| d.code == code) {
+            let device = list.remove(index);
+            list.retain(|d| d.code != code);
+            device
+        } else {
+            devices::Device {
+                code, alias: None, name: String::new(), os: String::new(), resume: None,
+                host_key: None, last_used: 0, quality: None, mouse: None, swap_ctrl_command: false,
+            }
+        };
+        device.name = name;
+        device.os = os;
+        device.resume = Some(resume);
+        device.host_key = Some(host_key);
+        device.last_used = last_used;
+        if let Some(quality) = quality {
+            device.quality = Some(quality);
+        }
+        list.push(device);
+    })
+}
+
+fn restore_connection_credentials(
+    options: &mut ConnectOptions, saved: Option<&devices::Device>, fresh: bool, temporary: bool,
+) -> bool {
+    // The temporary session may present its own in-memory token and host key.
+    // A fresh request or an explicit pairing code takes precedence.
+    if temporary {
+        if let Some(saved_key) = saved.and_then(|d| d.host_key.as_ref())
+            && options.host_key.as_ref() != Some(saved_key)
+        {
+            options.host_key = Some(saved_key.clone());
+            options.resume = None;
+        }
+        if fresh || options.pairing.is_some() || options.host_key.is_none() {
+            options.resume = None;
+        }
+        if options.resume.is_some() {
+            return true;
+        }
+    }
+    if let Some(device) = saved {
+        if options.host_key.is_none() {
+            options.host_key = device.host_key.clone();
+        }
+        if options.pairing.is_none() && !fresh && device.resume.is_some() {
+            options.resume = device.resume;
+            return true;
+        }
+    }
+    false
+}
 
 fn outgoing_connect_guard(isolated: bool, s: &status::AppStatus, target_code: &str) -> Result<()> {
     if isolated {
@@ -917,10 +1087,154 @@ fn outgoing_connect_guard(isolated: bool, s: &status::AppStatus, target_code: &s
 
 #[cfg(test)]
 mod tests {
-    use super::{Mailbox, outgoing_connect_guard};
+    use super::{
+        ConnectOptions, DIRECT_FRAME_META_LEN, Mailbox, QualitySettings, SessionInfo,
+        connected_device_update, finish_direct_frame, normalize_device_save_readback,
+        outgoing_connect_guard, restore_connection_credentials, temporary_control,
+    };
     use crate::status::{AppStatus, Controller, ServiceStatus};
     use airhand_proto::signal::Peer;
+    use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn temporary_control_is_explicit_and_defaults_to_regular_connection() {
+        assert!(!temporary_control(&json!({"op":"connect"})).unwrap());
+        assert!(!temporary_control(&json!({"temporary":false})).unwrap());
+        assert!(temporary_control(&json!({"temporary":true})).unwrap());
+        assert!(temporary_control(&json!({"temporary":"true"})).is_err());
+        assert!(temporary_control(&json!({"temporary":null})).is_err());
+    }
+
+    #[test]
+    fn temporary_connection_uses_session_resume_without_discarding_saved_trust() {
+        let fingerprint = "a".repeat(64);
+        let stored_resume = [1u8; 16];
+        let saved = serde_json::from_value(json!({
+            "code":"123456", "hostKey":fingerprint, "resume":stored_resume,
+        })).unwrap();
+        for terminal in [false, true] {
+            let options = ConnectOptions { terminal, ..Default::default() };
+            let mut first = options.clone();
+            assert!(restore_connection_credentials(&mut first, Some(&saved), false, true));
+            assert_eq!(first.host_key.as_deref(), Some(fingerprint.as_str()));
+            assert_eq!(first.resume, Some(stored_resume));
+
+            let session = ConnectOptions {
+                host_key: Some(fingerprint.clone()), resume: Some([2; 16]), ..options.clone()
+            };
+            let mut resumed = session.clone();
+            assert!(restore_connection_credentials(&mut resumed, Some(&saved), false, true));
+            assert_eq!(resumed, session);
+            assert!(restore_connection_credentials(&mut resumed, None, false, true));
+            assert_eq!(resumed, session);
+
+            let mut mismatched = ConnectOptions {
+                host_key: Some("b".repeat(64)), ..session.clone()
+            };
+            assert!(restore_connection_credentials(&mut mismatched, Some(&saved), false, true));
+            assert_eq!(mismatched.host_key, session.host_key);
+            assert_eq!(mismatched.resume, Some(stored_resume));
+
+            let mut fresh = session.clone();
+            assert!(!restore_connection_credentials(&mut fresh, Some(&saved), true, true));
+            assert_eq!(fresh.resume, None);
+            assert_eq!(fresh.host_key, session.host_key);
+
+            let mut pairing = ConnectOptions { pairing: Some("012345".into()), ..session.clone() };
+            assert!(!restore_connection_credentials(&mut pairing, Some(&saved), false, true));
+            assert_eq!(pairing.resume, None);
+
+            let mut unpinned = ConnectOptions { resume: session.resume, ..options };
+            assert!(!restore_connection_credentials(&mut unpinned, None, false, true));
+            assert_eq!(unpinned.resume, None);
+        }
+    }
+
+    #[test]
+    fn temporary_desktop_and_terminal_connections_leave_device_records_untouched() {
+        let info = SessionInfo {
+            sid: 1, native_window: false, code: "123 456".into(), host_name: "Connected".into(),
+            host_os: "Windows".into(), resume: [2; 16], host_key: "a".repeat(64), safety: "1234".into(),
+        };
+        let saved: crate::devices::Device = serde_json::from_value(json!({
+            "code": "123456", "alias": "Saved alias", "name": "Original name", "lastUsed": 17,
+        })).unwrap();
+        for quality in [Some(QualitySettings::default()), None] {
+            for existing in [Vec::new(), vec![saved.clone()]] {
+                let mut list = existing.clone();
+                if let Some(update) = connected_device_update(true, "123456", &info, quality) {
+                    update(&mut list, 42);
+                }
+                assert_eq!(list, existing);
+
+                connected_device_update(false, "123456", &info, quality).unwrap()(&mut list, 42);
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].code, "123456");
+                assert_eq!(list[0].alias, existing.first().and_then(|d| d.alias.clone()));
+                assert_eq!(list[0].name, info.host_name);
+                assert_eq!(list[0].resume, Some(info.resume));
+                assert_eq!(list[0].host_key.as_deref(), Some(info.host_key.as_str()));
+                assert_eq!(list[0].last_used, 42);
+                assert_eq!(list[0].quality, quality);
+            }
+        }
+    }
+
+    #[test]
+    fn device_save_confirmation_matches_toml_and_checks_bitrate_and_identity() {
+        use crate::devices;
+        use airhand_proto::session::Codec;
+        use toml_edit::{ArrayOfTables, DocumentMut, Item};
+
+        fn read_back(list: &[devices::Device]) -> Vec<devices::Device> {
+            let mut entries = ArrayOfTables::new();
+            for device in list {
+                entries.push(devices::to_table(device).unwrap());
+            }
+            let mut document = DocumentMut::new();
+            document["device"] = Item::ArrayOfTables(entries);
+            let saved = document.to_string().parse().unwrap();
+            devices::normalize(devices::entries(&saved))
+        }
+
+        let info = SessionInfo {
+            sid: 1,
+            native_window: false,
+            code: "123 456".into(),
+            host_name: "Remote".into(),
+            host_os: "Windows".into(),
+            resume: [2; 16],
+            host_key: "a".repeat(64),
+            safety: "1234".into(),
+        };
+        let original_quality = QualitySettings {
+            draw_cursor: true,
+            codec: Codec::Unknown(255),
+            ..QualitySettings::default()
+        };
+        let mut devices = Vec::new();
+        connected_device_update(false, "123456", &info, Some(original_quality)).unwrap()(
+            &mut devices,
+            1_762_597_230_123,
+        );
+        let read_on_connect = read_back(&devices);
+        normalize_device_save_readback(&mut devices);
+        assert_eq!(read_on_connect, devices);
+        assert_eq!(devices[0].last_used, 1_762_597_230_000);
+        assert_eq!(devices[0].quality, Some(QualitySettings::default()));
+
+        devices[0].quality.as_mut().unwrap().bitrate_kbps = 12_000;
+        let read_after_bitrate_change = read_back(&devices);
+        normalize_device_save_readback(&mut devices);
+        assert_eq!(read_after_bitrate_change, devices);
+        assert_ne!(read_on_connect, devices);
+
+        devices[0].host_key = Some("b".repeat(64));
+        assert_ne!(read_after_bitrate_change, devices);
+    }
 
     #[test]
     fn outgoing_guard_blocks_reverse_control_during_incoming_desktop_and_self_code() {
@@ -967,35 +1281,69 @@ mod tests {
     }
 
     #[test]
+    fn rejected_direct_frame_returns_credit_for_recovery_keyframe() {
+        let flow = airhand_link::flow::Flow::default();
+        let stop = AtomicBool::new(false);
+        // A first keyframe can exceed the normal window while nothing is pending.
+        let bytes = airhand_link::flow::MAX_INFLIGHT_BYTES;
+        assert!(flow.wait_room(bytes, &stop, Duration::ZERO));
+        let refused = flow.sent(bytes);
+        assert!(!flow.wait_room(bytes, &stop, Duration::ZERO));
+        let mut requested = false;
+        finish_direct_frame(true, || flow.ack(refused, None), || {
+            assert!(flow.wait_room(bytes, &stop, Duration::ZERO));
+            requested = true;
+        });
+        assert!(requested);
+    }
+
+    #[test]
     fn frame_meta_coalesces_steady_state_deltas_and_preserves_keyframes() {
         let mailbox = Mailbox::default();
-        let make_meta = |seq: u32, key: bool, bytes: u64, packets: u32| {
-            let mut m = [0u8; 40];
+        let make_meta = |seq: u32, key: bool, bytes: u64, packets: u32, last_accepted: Option<u32>| {
+            let mut m = [0u8; DIRECT_FRAME_META_LEN];
             m[0..4].copy_from_slice(&seq.to_le_bytes());
             m[4..6].copy_from_slice(&1920u16.to_le_bytes());
             m[6..8].copy_from_slice(&1080u16.to_le_bytes());
-            m[10] = u8::from(key) | 2;
+            m[10] = u8::from(key) | (u8::from(last_accepted == Some(seq)) << 1);
             m[16..24].copy_from_slice(&7u64.to_le_bytes());
             m[24..32].copy_from_slice(&bytes.to_le_bytes());
             m[32..36].copy_from_slice(&packets.to_le_bytes());
             m[36..40].copy_from_slice(&u32::from(key).to_le_bytes());
+            let accepted = last_accepted.map_or(0, |last| packets - u32::from(last != seq));
+            m[40..44].copy_from_slice(&accepted.to_le_bytes());
+            m[44..48].copy_from_slice(&u32::from(key && accepted != 0).to_le_bytes());
+            m[48..52].copy_from_slice(&last_accepted.unwrap_or_default().to_le_bytes());
             m
         };
-        mailbox.frame_meta(1, 0, make_meta(10, false, 1000, 2));
-        mailbox.frame_meta(1, 0, make_meta(12, false, 1500, 3));
+        mailbox.frame_meta(1, 0, make_meta(10, false, 1000, 2, Some(10)));
+        mailbox.frame_meta(1, 0, make_meta(12, false, 1500, 3, Some(12)));
         let mut out = [0u8; 64];
-        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, DIRECT_FRAME_META_LEN, true)));
         assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 12);
         assert_eq!(u64::from_le_bytes(out[24..32].try_into().unwrap()), 2500);
         assert_eq!(u32::from_le_bytes(out[32..36].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(out[48..52].try_into().unwrap()), 12);
         assert!(mailbox.read(&mut out).is_none());
 
+        // There were two accepted deltas before the rejected tail. Coalescing
+        // additional rejections must preserve both their count and sequence.
+        mailbox.frame_meta(1, 0, make_meta(15, false, 900, 3, Some(14)));
+        mailbox.frame_meta(1, 0, make_meta(17, false, 600, 2, None));
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, DIRECT_FRAME_META_LEN, true)));
+        assert_eq!(out[10] & 2, 0);
+        assert_eq!(u32::from_le_bytes(out[32..36].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(out[48..52].try_into().unwrap()), 14);
+
         // Keyframe meta is never overwritten by subsequent delta rollup:
-        mailbox.frame_meta(1, 0, make_meta(20, true, 50_000, 1));
-        mailbox.frame_meta(1, 0, make_meta(21, false, 2_000, 1));
-        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        mailbox.frame_meta(1, 0, make_meta(20, true, 50_000, 1, Some(20)));
+        mailbox.frame_meta(1, 0, make_meta(21, false, 2_000, 1, Some(21)));
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, DIRECT_FRAME_META_LEN, true)));
         assert_eq!(out[10] & 1, 1);
-        assert_eq!(mailbox.read(&mut out), Some((1, 3, 40, true)));
+        assert_eq!(u32::from_le_bytes(out[44..48].try_into().unwrap()), 1);
+        assert_eq!(mailbox.read(&mut out), Some((1, 3, DIRECT_FRAME_META_LEN, true)));
         assert_eq!(out[10] & 1, 0);
     }
 }

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
 using Microsoft.UI.Xaml;
 
@@ -37,13 +38,43 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var arguments = Environment.GetCommandLineArgs();
+        if (arguments is [var executable, "--airhand-restart-wait", var processId, .. var launchArguments])
+        {
+            _ = ResumeAfterRestartAsync(processId, [executable, .. launchArguments]);
+            return;
+        }
+        ContinueLaunch(arguments);
+    }
+    private async Task ResumeAfterRestartAsync(string parentProcessId, string[] arguments)
+    {
+        try
+        {
+            if (!int.TryParse(parentProcessId, out int processId) || processId <= 0)
+                throw new ArgumentException("The restart process identifier is invalid.");
+            try
+            {
+                using var previous = Process.GetProcessById(processId);
+                await previous.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            catch (ArgumentException) { }
+            ContinueLaunch(arguments);
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.WriteLine(error.GetType().Name);
+            Environment.ExitCode = 2;
+            Exit();
+        }
+    }
+    private void ContinueLaunch(string[] arguments)
+    {
         if (arguments is [_, "--verify-console-startup"])
         {
             try
             {
                 var client = new ClientShell(this, Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
                 var window = new ConsoleWindow(client, startupProbe: true);
-                window.ShowSettings();
+                window.VerifyConsoleLanguages();
                 window.Close();
             }
             catch (Exception error)
@@ -64,12 +95,49 @@ public partial class App : Application
             try { automation = AutomationLease.Start(arguments, Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread(), reason => { Environment.ExitCode = 3; if (shell is not null) _ = shell.ExitAsync(false); else Exit(); }); }
             catch (Exception error) { System.Diagnostics.Trace.WriteLine(error.Message); Environment.ExitCode = 3; Exit(); return; }
         }
+        // Existing visual fixtures assert Chinese labels independently of the test machine's language.
+        L.Apply(arguments.Contains("--ui-preview") ? L.Chinese : UserPreferences.Current.Language);
         if (arguments.Contains("--development")) { _ = StartDevelopmentAsync(arguments); return; }
-        if (!AutomationLease.Active && (arguments.Contains("--diagnostics") ||
+        if (!AutomationLease.Active && (UserPreferences.Current.DebugModeEnabled || arguments.Contains("--diagnostics") ||
             File.Exists(Path.Combine(AppContext.BaseDirectory, "airhand-test-build.txt"))))
             DisplaySwitchLog.Start(DisplaySwitchLog.TestRoot);
         if (!AutomationLease.Active) ApplySavedTheme();
         LaunchClient(arguments);
+    }
+    internal async Task RestartClientAsync()
+    {
+        if (shell is null) throw new InvalidOperationException(L.Text("应用尚未完成启动", "The application has not finished starting."));
+        Process? replacement = null;
+        try
+        {
+            string executable = Environment.ProcessPath ?? throw new InvalidOperationException(L.Text("找不到应用程序路径", "The application path is unavailable."));
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+            start.ArgumentList.Add("--airhand-restart-wait");
+            start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (shell.Development) start.ArgumentList.Add("--development");
+            else
+            {
+                if (!string.IsNullOrEmpty(shell.ConfigPath))
+                {
+                    start.ArgumentList.Add("--config");
+                    start.ArgumentList.Add(shell.ConfigPath);
+                }
+                start.ArgumentList.Add("--console");
+            }
+            replacement = Process.Start(start) ?? throw new IOException(L.Text("无法启动新的应用进程", "Could not start the replacement application process."));
+            await shell.ExitAsync(false);
+            if (!shell.ShutdownCompleted)
+                throw new IOException(L.Text("应用未能完成关闭，因此没有重启", "The application could not shut down, so it was not restarted."));
+        }
+        catch
+        {
+            try { if (replacement is { HasExited: false }) replacement.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            replacement?.Dispose();
+            throw;
+        }
+        replacement?.Dispose();
     }
     // Exercise the shipped executable and real log writer without opening a
     // window, reading user configuration, or attaching to a host service.

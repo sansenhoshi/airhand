@@ -58,6 +58,21 @@ pub struct HostStatus {
     /// 被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub remote_terminal: Option<bool>,
+    #[serde(default)]
+    pub diagnostics_enabled: Option<bool>,
+}
+
+#[cfg(test)]
+mod host_status_tests {
+    use super::HostStatus;
+
+    #[test]
+    fn old_host_status_payload_defaults_diagnostics_to_unknown() {
+        let mut value = serde_json::to_value(HostStatus::default()).unwrap();
+        value.as_object_mut().unwrap().remove("diagnostics_enabled");
+        let decoded: HostStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.diagnostics_enabled, None);
+    }
 }
 
 impl Default for HostStatus {
@@ -72,6 +87,7 @@ impl Default for HostStatus {
             lock_on_end: None,
             prevent_sleep: None,
             remote_terminal: None,
+            diagnostics_enabled: None,
         }
     }
 }

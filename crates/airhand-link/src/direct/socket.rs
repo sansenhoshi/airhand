@@ -23,7 +23,9 @@ use super::diagnostics::{Event, PunchSource, Trace};
 /// 对方的 quinn 收到了直接丢掉，也不会回一个无状态重置
 const PUNCH: [u8; 4] = [0, b'a', b'h', b'p'];
 const TAGGED_LEN: usize = PUNCH.len() + 16;
-const MAX_SOURCES: usize = airhand_proto::session::MAX_DIRECT_ADDRS;
+// Preserve enough distinct punch sources for every advertised candidate plus
+// the full bounded set of remapped ports learned by `dial::race`.
+const MAX_SOURCES: usize = airhand_proto::session::MAX_DIRECT_ADDRS * 2;
 
 fn tagged_packet(cookie: [u8; 16]) -> [u8; TAGGED_LEN] {
     let mut bytes = [0; TAGGED_LEN];
@@ -587,6 +589,31 @@ mod marker_tests {
         let table = observers.table.lock().unwrap();
         assert_eq!(table[&other].sources.len(), MAX_SOURCES);
         assert_eq!(table[&other].total as usize, MAX_SOURCES + 5);
+    }
+
+    #[test]
+    fn source_quota_keeps_room_for_remapped_ports_after_advertised_sources() {
+        let observers = Observers::default();
+        let (cookie, mut sources) = observers.register();
+        let marker = tagged_packet(cookie);
+        let ip = Ipv4Addr::LOCALHOST;
+
+        // The peer may first appear at every advertised port, followed by a
+        // source port remapped by its NAT. Do not let the advertised set consume
+        // the entire observation budget before the remapped source arrives.
+        for port in 10_000..10_000 + airhand_proto::session::MAX_DIRECT_ADDRS as u16 {
+            observers.received(&marker, SocketAddr::from((ip, port)));
+        }
+        let remapped = SocketAddr::from((ip, 20_000));
+        observers.received(&marker, remapped);
+
+        let mut observed: Vec<_> = std::iter::from_fn(|| sources.try_recv().ok()).collect();
+        assert_eq!(observed.len(), airhand_proto::session::MAX_DIRECT_ADDRS + 1);
+        assert_eq!(observed.pop(), Some(remapped));
+        assert_eq!(
+            observers.table.lock().unwrap()[&cookie].sources.len(),
+            airhand_proto::session::MAX_DIRECT_ADDRS + 1,
+        );
     }
 
     #[tokio::test]

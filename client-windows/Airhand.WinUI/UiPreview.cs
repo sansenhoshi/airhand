@@ -6,6 +6,55 @@ namespace Airhand.WinUI;
 internal sealed partial class ConsoleWindow
 {
     private readonly bool uiPreview = Environment.GetCommandLineArgs().Contains("--ui-preview");
+    internal void VerifyConsoleLanguages()
+    {
+        if (temporaryControl.IsOn || temporaryHint.Visibility != Visibility.Collapsed)
+            throw new InvalidOperationException("Temporary control must default to off.");
+        temporaryControl.IsOn = true;
+        TryFillInvitation("airhand://connect?code=123456&pairing=654321");
+        var expectedQuality = lastCustom with { Fps = 90 };
+        draftQuality = lastCustom = expectedQuality;
+        customSelected = draftQualityEdited = syncingQuality = true;
+        try { LoadCustomQuality(expectedQuality); }
+        finally { syncingQuality = false; }
+        RenderQuality();
+        foreach (string tag in new[] { L.Chinese, L.English, L.Chinese })
+        {
+            ShowSettings();
+            L.Apply(tag);
+            string header = tag == L.Chinese ? "界面语言" : "Display language";
+            string navigation = tag == L.Chinese ? "远程连接" : "Remote access";
+            if (root.Language != tag || selectedPage != "settings" || !Equals(settingsLanguageChoice?.Header, header) ||
+                !Equals(connectNavigation?.Content, navigation) || code.Text != "123456" || pairing.Text != "654321")
+                throw new InvalidOperationException("Switching the console language did not update settings and navigation or preserve the invitation draft: " + tag);
+            selectedPage = "connect";
+            RenderPage();
+            if (!temporaryControl.IsOn || temporaryHint.Visibility != Visibility.Visible ||
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(temporaryControl) != (tag == L.Chinese ? "临时控制" : "Temporary control") ||
+                !temporaryHint.Text.Contains(tag == L.Chinese ? "我的设备" : "My devices"))
+                throw new InvalidOperationException("The temporary switch and hint must follow the language and preserve the draft: " + tag);
+            var card = (Microsoft.UI.Xaml.Controls.StackPanel)connectCard!.Child;
+            var options = card.Children.OfType<Microsoft.UI.Xaml.Controls.Grid>().Single(g => g.Children.Contains(temporaryHint));
+            const int rowWidth = 656;
+            options.Measure(new Windows.Foundation.Size(rowWidth, double.PositiveInfinity));
+            options.Arrange(new Windows.Foundation.Rect(0, 0, rowWidth, options.DesiredSize.Height));
+            var position = temporaryControl.TransformToVisual(options).TransformPoint(new Windows.Foundation.Point());
+            if (temporaryControl.ActualWidth != 40 || Math.Abs(position.X + temporaryControl.ActualWidth - rowWidth) > 1 ||
+                temporaryHint.ActualWidth < 100 || options.ActualHeight > 36)
+                throw new InvalidOperationException($"Unexpected temporary switch layout ({tag}): row={options.ActualHeight}, hint={temporaryHint.ActualWidth}, x={position.X}, switch={temporaryControl.ActualWidth}.");
+            string qualityHeader = tag == L.Chinese ? "画质预设" : "Quality presets";
+            string resolutionHeader = tag == L.Chinese ? "传输分辨率上限" : "Maximum resolution";
+            if (!Equals(qualityChoices.Header, qualityHeader) || !Equals(customResolution?.Header, resolutionHeader) ||
+                pairingArea.Visibility != Visibility.Visible || !customSelected || draftQuality != expectedQuality || customFps?.Value != 90)
+                throw new InvalidOperationException("The connection page lost localized labels or its custom quality draft after returning from settings: " + tag);
+        }
+        var pending = pendingTemporary = new TemporaryControl(code.Text);
+        TemporaryConnectionStarted(new TemporaryControl(code.Text));
+        if (!temporaryControl.IsOn) throw new InvalidOperationException("Another session cleared this draft.");
+        TemporaryConnectionStarted(pending);
+        if (temporaryControl.IsOn || pendingTemporary is not null || temporaryHint.Visibility != Visibility.Collapsed)
+            throw new InvalidOperationException("A successful temporary connection must reset only its own switch.");
+    }
     // Visual fixtures never start the core, load identities, or send commands.
     internal async Task PreparePreviewAsync(string scenario, string theme, int width, int height, string evidence)
     {
@@ -27,7 +76,7 @@ internal sealed partial class ConsoleWindow
             const string invalidInvite = "airhand://connect?code=111111&server=evil";
             TryFillInvitation(invalidInvite);
             Check(code.Text == "123456" &&
-                importFeedback.Visibility == Visibility.Visible && importFeedback.Text.Contains("参数"), "invalid invitation shows inline rejection without overwriting draft");
+                importFeedback.Visibility == Visibility.Visible && importFeedback.Text.Contains(L.Text("参数", "parameter")), "invalid invitation shows inline rejection without overwriting draft");
             code.Text = "012345"; UpdateState(); Check(!connect.IsEnabled, "leading zero cannot connect");
             code.Text = ""; pairing.Text = ""; pairingArea.Visibility = importFeedback.Visibility = Visibility.Collapsed;
             selectedPage = scenario == "settings" ? "settings" : scenario == "local" ? "local" : "connect";
@@ -35,7 +84,7 @@ internal sealed partial class ConsoleWindow
             if (scenario is "device" or "devices" or "confirm")
             {
                 deviceList = JsonSerializer.SerializeToElement(new[] { new { code = "123456", alias = "设计工作站", name = "DESIGN-PC", os = "Windows 11", lastUsed = 1 }, new { code = "234567", alias = "用于检查长设备名称是否截断的工作电脑 — Windows", name = "LONG-NAME-PC", os = "Windows 11", lastUsed = 0 } });
-                RenderDevices(); Check(deviceNavigationItems.Count == 2 && Equals(devicesNavigationHeader.Content, "我的设备 · 2"), "saved devices are native navigation items with their count");
+                RenderDevices(); Check(deviceNavigationItems.Count == 2 && Equals(devicesNavigationHeader.Content, L.Text("我的设备 · 2", "My devices · 2")), "saved devices are native navigation items with their count");
                 if (scenario is "device" or "confirm") { selectedDevice = "123456"; selectedPage = "device"; }
             }
             RenderPage(); RenderDevices(); if (selectedPage == "connect" && !offscreenConsolePreview) code.Focus(FocusState.Programmatic); await Task.Delay(400);

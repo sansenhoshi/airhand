@@ -170,7 +170,7 @@ internal sealed partial class ClientShell
                     return;
                 }
                 catch (OperationCanceledException) { return; }
-                catch (Exception error) { if (attempt == 2 && revision == watchRevision) { watchPending = false; watchSignature = ""; DeviceMetadata.ResetPreviewRequests(); DeviceMetadataChanged?.Invoke(); Error?.Invoke("设备状态订阅失败：" + error.Message); } }
+                catch (Exception error) { if (attempt == 2 && revision == watchRevision) { watchPending = false; watchSignature = ""; DeviceMetadata.ResetPreviewRequests(); DeviceMetadataChanged?.Invoke(); Error?.Invoke(L.Format("设备状态订阅失败：{0}", "Could not subscribe to device status: {0}", error.Message)); } }
             }
         }
     }
@@ -199,7 +199,7 @@ internal sealed partial class ClientShell
         {
             if (previewRequests.Count >= 4) break;
             string code = session.Code;
-            if (!session.NeedsSnapshot || session.Closed || session.HostKey is not { Length: > 0 } identity ||
+            if (session.Temporary is not null || !session.NeedsSnapshot || session.Closed || session.HostKey is not { Length: > 0 } identity ||
                 DeviceMetadata.SnapshotIdentity(code) != identity || DeviceMetadata.Status(code) is not { State: "online", Preview: true } ||
                 previewRequests.ContainsKey(code)) continue;
             DeviceMetadata.RetryPreview(code);
@@ -244,7 +244,7 @@ internal sealed partial class ClientShell
     }
     internal Task RevokePairingAsync(PairedController pairing)
     {
-        if (!pairing.IsCurrent(HostSnapshot)) throw new InvalidOperationException("所选配对已变化，请重新选择。");
-        return core?.RequestAsync(new { op = "revokePairing", key = pairing.Key, since = pairing.Since }) ?? throw new InvalidOperationException("本机被控端不可用。");
+        if (!pairing.IsCurrent(HostSnapshot)) throw new InvalidOperationException(L.Text("所选配对已变化，请重新选择。", "The selected pairing has changed. Select it again."));
+        return core?.RequestAsync(new { op = "revokePairing", key = pairing.Key, since = pairing.Since }) ?? throw new InvalidOperationException(L.Text("本机被控端不可用。", "The local remote access service is unavailable."));
     }
 }

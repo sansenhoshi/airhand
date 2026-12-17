@@ -2,6 +2,79 @@
 #define AVW_BUILD
 #include "../native/input.cpp"
 #include <cassert>
+static RECT clipModelState{};
+static RECT clipModelDesktop{0, 0, 1920, 1080};
+static unsigned clipModelCalls = 0;
+static bool clipModelReadFails = false;
+static bool clipModelApplyFails = false;
+
+static BOOL WINAPI readClipModel(RECT* bounds) {
+    if (clipModelReadFails) return FALSE;
+    *bounds = clipModelState;
+    return TRUE;
+}
+
+static BOOL WINAPI applyClipModel(const RECT* bounds) {
+    ++clipModelCalls;
+    if (clipModelApplyFails) return FALSE;
+    clipModelState = bounds ? *bounds : clipModelDesktop;
+    return TRUE;
+}
+
+static void relativeClipModelTests() {
+    using namespace winui_input;
+    RECT picture{100, 200, 500, 600};
+    RECT expected = relativeAnchor(picture);
+    assert(expected.left == 299 && expected.top == 399 && expected.right == 302 && expected.bottom == 402);
+    RECT smallPicture{10, 20, 12, 22};
+    RECT smallAnchor = relativeAnchor(smallPicture);
+    assert(EqualRect(&smallAnchor, &smallPicture));
+    RECT monitorLeft{-1920, -480, 0, 600};
+    RECT moved = relativeAnchor(monitorLeft);
+    assert(moved.left == -961 && moved.top == 59 && moved.right == -958 && moved.bottom == 62);
+
+    RelativeClip clip;
+    clipModelState = clipModelDesktop;
+    clipModelCalls = 0;
+    clipModelReadFails = clipModelApplyFails = false;
+    assert(clip.ensure(expected, readClipModel, applyClipModel) == ClipResult::Applied);
+    assert(clip.owned && EqualRect(&clip.bounds, &expected) && clipModelCalls == 1);
+    clip.verifiedAt = 0;
+    assert(clip.ensure(expected, readClipModel, applyClipModel) == ClipResult::Unchanged && clipModelCalls == 1);
+    assert(clip.verifiedAt != 0);
+
+    RECT displaced{700, 300, 701, 301};
+    clipModelState = displaced;
+    assert(clip.ensure(expected, readClipModel, applyClipModel) == ClipResult::Recovered);
+    assert(EqualRect(&clipModelState, &expected) && clipModelCalls == 2);
+
+    clipModelState = displaced;
+    clip.release(readClipModel, applyClipModel);
+    assert(EqualRect(&clipModelState, &displaced) && clipModelCalls == 2);
+    clipModelState = expected;
+    clip.owned = true;
+    clip.bounds = expected;
+    clip.release(readClipModel, applyClipModel);
+    assert(EqualRect(&clipModelState, &clipModelDesktop) && clipModelCalls == 3);
+
+    clipModelApplyFails = true;
+    assert(clip.ensure(expected, readClipModel, applyClipModel) == ClipResult::Failed);
+    assert(clipModelCalls == 4);
+    clipModelApplyFails = false;
+    clipModelReadFails = true;
+    assert(clip.ensure(expected, readClipModel, applyClipModel) == ClipResult::Failed);
+    clipModelState = displaced;
+    unsigned callsBeforeUncertainRelease = clipModelCalls;
+    clip.owned = true;
+    clip.bounds = expected;
+    clip.release(readClipModel, applyClipModel);
+    assert(clipModelCalls == callsBeforeUncertainRelease && EqualRect(&clipModelState, &displaced));
+    clipModelReadFails = false;
+    assert(relativeCaptureEvent(true, ClipResult::Failed) == 0);
+    assert(relativeCaptureEvent(true, ClipResult::Applied) == RELATIVE_CAPTURED);
+    assert(relativeCaptureEvent(false, ClipResult::Recovered) == RELATIVE_CAPTURE_RECOVERED);
+    assert(relativeCaptureEvent(false, ClipResult::Unchanged) == 0);
+}
 // Render actual HCURSORs on a memory DC; never move, replace, or inject the user's pointer.
 static void cursorRasterTest() {
     BYTE none[4]{};
@@ -42,6 +115,7 @@ static void cursorRasterTest() {
 }
 int main(){
     assert(awi_version() == 5);
+    relativeClipModelTests();
     cursorRasterTest();
     winui_input::Input p(nullptr);p.active=true;
     KBDLLHOOKSTRUCT key{};key.vkCode=VK_LCONTROL;key.scanCode=0x1d;
@@ -73,8 +147,15 @@ int main(){
     p.active=false;p.delta(99,99,true);assert(p.events.size()==1);
     p.active=true;p.escaped=true;p.delta(99,99,true);assert(p.events.size()==1);
     p.escaped=false;p.relativeRequested=false;p.delta(99,99,true);assert(p.events.size()==1);
-    p.events.clear();p.relativeRequested=true;p.unsupportedRelative(false);assert(p.events.empty()&&p.relativeRequested);
-    p.unsupportedRelative(true);assert(!p.relativeRequested&&p.events.back()=="{\"type\":\"localRelativeError\"}");
+    p.events.clear();p.relativeRequested=true;
+    RAWMOUSE absolute{};absolute.usFlags=MOUSE_MOVE_ABSOLUTE|MOUSE_VIRTUAL_DESKTOP;
+    absolute.lLastX=63199;absolute.lLastY=33001;
+    RAWMOUSE relative{};relative.lLastX=-4;relative.lLastY=8;
+    p.rawMouse(absolute,true);p.rawMouse(relative,false);
+    assert(p.events.empty()&&p.relativeRequested);
+    p.rawMouse(relative,true);p.rawMouse(absolute,true);
+    assert(p.relativeRequested&&p.events.size()==1&&p.events.front()=="{\"type\":\"mouseDelta\",\"dx\":-4,\"dy\":8}");
+    p.relativeFailedLocked();assert(!p.relativeRequested&&p.events.back()=="{\"type\":\"localRelativeError\"}");
 
     // Hover-grab without stealing Win32 foreground: operates remote while pointer is over root,
     // releases immediately when pointer leaves or another local foreground window pops up.
@@ -143,13 +224,17 @@ int main(){
 
     // Direct binary input C ABI sink & lock-free atomic window state (#004):
     struct RecordedBinary { uint8_t kind; int32_t a, b; float fx, fy; std::string code; };
-    struct SinkState { std::vector<RecordedBinary> inputs; std::vector<uint32_t> locals; } sink;
+    struct SinkState {
+        std::vector<RecordedBinary> inputs;
+        std::vector<uint32_t> locals;
+        int submitResult=0;
+    } sink;
     static SinkState* activeSink = nullptr;
     activeSink = &sink;
     auto binCb = [](uint64_t id, uint64_t win, uint8_t kind, int32_t a, int32_t b, float fx, float fy, const uint8_t* code, size_t len) -> int {
         assert(id == 77 && win == 99);
         activeSink->inputs.push_back(RecordedBinary{kind, a, b, fx, fy, code && len ? std::string(reinterpret_cast<const char*>(code), len) : std::string{}});
-        return 0;
+        return activeSink->submitResult;
     };
     auto locCb = [](void* ctx, uint32_t eventCode) {
         static_cast<SinkState*>(ctx)->locals.push_back(eventCode);
@@ -164,7 +249,10 @@ int main(){
     assert(p.key(aKey, true, false, true) && p.key(aKey, false, true, true));
     p.relativeRequested = true; p.syncAtomicsLocked();
     p.delta(15, -9, true);
-    p.unsupportedRelative(true);
+    p.rawMouse(absolute, true);
+    assert(!awi_input(&p, 1, 0, 0, 0.75f, 0.25f, nullptr, 0));
+    assert(p.relativeRequested && sink.locals.empty());
+    p.relativeFailedLocked();
     assert(p.events.empty()); // Zero JSON fallback allocations when direct binary sink is bound!
     assert(sink.inputs.size() == 5);
     assert(sink.inputs[0].kind == 1 && sink.inputs[0].fx == 0.25f && sink.inputs[0].fy == 0.75f);
@@ -173,6 +261,36 @@ int main(){
     assert(sink.inputs[3].kind == 5 && sink.inputs[3].code == "KeyA" && sink.inputs[3].b == 0);
     assert(sink.inputs[4].kind == 2 && sink.inputs[4].a == 15 && sink.inputs[4].b == -9);
     assert(sink.locals.size() == 1 && sink.locals[0] == 2);
+    // Both edges of each shot must pass through while aiming with the right button.
+    sink.inputs.clear();
+    awi_relative(&p, true, 0, 0, 640, 480);
+    int previous = 0;
+    for (WPARAM keys : {MK_RBUTTON, MK_RBUTTON | MK_LBUTTON, MK_RBUTTON, MK_RBUTTON | MK_LBUTTON, MK_RBUTTON, 0}) {
+        int buttons = winui_input::viewportButtons(keys);
+        for (int i=0; i<5; ++i)
+            if ((buttons ^ previous) & (1<<i))
+                assert(awi_input(&p, 3, i, (buttons>>i)&1, 0, 0, nullptr, 0));
+        previous = buttons;
+    }
+    assert(sink.inputs.size()==6);
+    for (size_t i=0; i<sink.inputs.size(); ++i) {
+        const auto& edge=sink.inputs[i];
+        assert(edge.kind==3 && edge.a==(i==0 || i==5) && edge.b==(i==0 || i==1 || i==3));
+    }
+    // Only the first accepted press in relative mode hints at a possible menu.
+    sink.locals.clear();
+    for (DWORD vk : {VK_ESCAPE, VK_LWIN, VK_RWIN}) {
+        size_t before = sink.locals.size();
+        assert(press(vk,true) && sink.locals.size()==before+1 &&
+            sink.locals.back()==winui_input::POSSIBLE_REMOTE_MENU && sink.inputs.back().b==1);
+        assert(press(vk,true) && press(vk,false) && sink.locals.size()==before+1);
+    }
+    sink.submitResult = -1;
+    assert(press(VK_ESCAPE,true) && press(VK_ESCAPE,false) && sink.locals.size()==3);
+    sink.submitResult = 0;
+    awi_relative(&p, false, 0, 0, 0, 0);
+    assert(press(VK_LWIN,true) && press(VK_LWIN,false) && sink.locals.size()==3);
+    awi_relative(&p, true, 0, 0, 640, 480);
     // Escape chord emits binary ReleaseAll (kind=6) + local callback (1):
     assert(p.key(ctrlKey, true, false, true) && p.key(altKey, true, false, true) && p.key(homeKey, true, false, true));
     assert(sink.inputs.back().kind == 6 && sink.locals.back() == 1);
