@@ -20,6 +20,7 @@
  <ItemGroup><Compile Include="../../Airhand.WinUI/DeviceMetadata.cs" Link="DeviceMetadata.cs"/><Compile Include="../../Airhand.WinUI/DeviceControlPolicy.cs" Link="DeviceControlPolicy.cs"/><Compile Include="../../Airhand.WinUI/SingleInstancePolicy.cs" Link="SingleInstancePolicy.cs"/><Compile Include="../../Airhand.WinUI/RemotePointerState.cs" Link="RemotePointerState.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/CodecPolicy.cs" Link="CodecPolicy.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/CaptionRegionLayout.cs" Link="CaptionRegionLayout.cs"/></ItemGroup>
+ <ItemGroup><Compile Include="../../Airhand.WinUI/FloatingControlLayout.cs" Link="FloatingControlLayout.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/SessionDisplayState.cs" Link="SessionDisplayState.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/SessionInputGeneration.cs" Link="SessionInputGeneration.cs"/><Compile Include="../../Airhand.WinUI/SessionInputPolicy.cs" Link="SessionInputPolicy.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../Airhand.WinUI/DiagnosticArchive.cs" Link="DiagnosticArchive.cs"/></ItemGroup>

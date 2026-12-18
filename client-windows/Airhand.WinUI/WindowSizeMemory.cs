@@ -20,6 +20,7 @@ internal sealed class WindowSizeMemory
     private string? key;
     private WindowSizeSnapshot? last;
     private bool ready, stopped, adjustedBeforeBinding;
+    private bool fullscreenTransition;
     private int restoreRevision;
     private Task pending = Task.CompletedTask;
 
@@ -56,7 +57,24 @@ internal sealed class WindowSizeMemory
         if (appWindow.Presenter is OverlappedPresenter presenter) presenter.Restore(false);
         Restore(normalSize);
     }
-    private void Restore(WindowSizeSnapshot? current = null)
+    internal void BeginTemporaryFullscreen()
+    {
+        if (stopped || fullscreenTransition) return;
+        last ??= ReadSize(null);
+        fullscreenTransition = true;
+        ready = false;
+        timer.Stop();
+        QueueSave();
+    }
+    internal void EndTemporaryFullscreen()
+    {
+        if (stopped || !fullscreenTransition) return;
+        var normalSize = last;
+        if (appWindow.Presenter is not OverlappedPresenter) appWindow.SetPresenter(AppWindowPresenterKind.Default);
+        if (appWindow.Presenter is OverlappedPresenter presenter && presenter.State != OverlappedPresenterState.Restored) presenter.Restore(false);
+        Restore(normalSize, endFullscreenTransition: true);
+    }
+    private void Restore(WindowSizeSnapshot? current = null, bool endFullscreenTransition = false)
     {
         ready = false; timer.Stop(); int revision = ++restoreRevision;
         var saved = current ?? (key is null ? null : UserPreferences.Current.WindowSizes.Get(key));
@@ -80,6 +98,7 @@ internal sealed class WindowSizeMemory
         {
             if (stopped || revision != restoreRevision) return;
             last = ReadSize(last); ready = true;
+            if (endFullscreenTransition) fullscreenTransition = false;
         });
     }
     private WindowSizeSnapshot? ReadSize(WindowSizeSnapshot? previous)
@@ -92,7 +111,7 @@ internal sealed class WindowSizeMemory
     }
     private void Capture()
     {
-        if (!ready || stopped) return;
+        if (!ready || stopped || fullscreenTransition) return;
         var next = ReadSize(last);
         if (next == last) return;
         last = next;
@@ -101,6 +120,7 @@ internal sealed class WindowSizeMemory
     }
     private void Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
+        if (fullscreenTransition) return;
         if (args.DidSizeChange || args.DidPresenterChange || args.DidPositionChange) Capture();
     }
     private void Closing(AppWindow sender, AppWindowClosingEventArgs args) => Capture();

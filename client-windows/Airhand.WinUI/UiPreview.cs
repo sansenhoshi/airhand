@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace Airhand.WinUI;
 
@@ -8,6 +9,11 @@ internal sealed partial class ConsoleWindow
     private readonly bool uiPreview = Environment.GetCommandLineArgs().Contains("--ui-preview");
     internal void VerifyConsoleLanguages()
     {
+        var captionButtons = workspaceTitlebar!.Children.OfType<Panel>().SelectMany(panel => panel.Children.OfType<Button>()).ToArray();
+        if (captionButtons.Length != 2 || captionButtons.Any(button =>
+            button.Width != 46 || button.Height != ConsoleTitleHeight || button.Content is not Microsoft.UI.Xaml.Controls.FontIcon { FontSize: 12, IsTextScaleFactorEnabled: false }))
+            throw new InvalidOperationException("The console caption glyphs must keep 12 DIP text and the full 46 by 40 DIP hit targets.");
+
         if (temporaryControl.IsOn || temporaryHint.Visibility != Visibility.Collapsed)
             throw new InvalidOperationException("Temporary control must default to off.");
         temporaryControl.IsOn = true;

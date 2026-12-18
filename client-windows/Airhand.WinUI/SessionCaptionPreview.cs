@@ -123,26 +123,94 @@ internal sealed partial class VideoWindow
             foreach (var button in windowButtons)
             {
                 string name = Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button);
-                Rect bounds = Bounds(button), icon = Bounds((BitmapIcon)button.Content);
+                Rect bounds = Bounds(button);
+                var icon = (FontIcon)button.Content;
+                Rect iconBounds = Bounds(icon);
                 double pixel = 1 / scale;
                 Check(Math.Abs(bounds.Left - buttonLeft) <= pixel && Math.Abs(bounds.Top) <= pixel &&
                     Math.Abs(bounds.Width - SessionChromeLayout.CaptionButtonWidth) <= pixel &&
-                    Math.Abs(bounds.Height - SessionChromeLayout.TitleHeight) <= pixel, $"{name} takes a continuous full-height hit area");
-                Check(Math.Abs(icon.Y + icon.Height / 2 - SessionChromeLayout.TitleHeight / 2) <= pixel &&
-                    Math.Abs(icon.Width - 14) <= pixel && Math.Abs(icon.Height - 14) <= pixel,
-                    $"{name} icon is centered and 14 DIP within pixel rounding (center {icon.Y + icon.Height / 2:F2}, size {icon.Width:F2} × {icon.Height:F2})");
+                    Math.Abs(bounds.Height - SessionChromeLayout.TitleHeight) <= pixel,
+                    $"{name} keeps the 46 by 40 DIP titlebar hit area");
+                string expectedGlyph = name switch
+                {
+                    "最小化" or "Minimize" => "\uE921",
+                    "最大化" or "Maximize" => "\uE922",
+                    "关闭" or "Close" => "\uE8BB",
+                    _ => throw new InvalidOperationException($"Unexpected caption action {name}")
+                };
+                Check(icon.Glyph == expectedGlyph && icon.FontFamily.Source.Contains("Segoe Fluent Icons", StringComparison.Ordinal) &&
+                    Math.Abs(icon.FontSize - 12) < .01 && Math.Abs(iconBounds.Y + iconBounds.Height / 2 - SessionChromeLayout.TitleHeight / 2) <= pixel,
+                    $"{name} uses the Windows Fluent caption font centered in the custom-height titlebar");
                 double x = bounds.X + bounds.Width / 2;
                 Query(new Point(x, bounds.Top + 5), 1, $"{name} is clickable near the top");
                 Query(new Point(x, bounds.Bottom - 3), 1, $"{name} is clickable near the bottom");
                 buttonLeft = bounds.Right;
             }
+            var captionGlyphSamples = new List<object>();
+            var originalMaximizeContent = sessionMaximizeButton!.Content;
+            try
+            {
+                foreach (var (state, glyph, icon) in new[]
+                {
+                    ("Maximize", "\uE922", sessionMaximizeIcon!),
+                    ("Restore", "\uE923", sessionRestoreIcon!)
+                })
+                {
+                    sessionMaximizeButton.Content = icon;
+                    root.UpdateLayout();
+                    await Task.Delay(25);
+                    var bitmap = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+                    await bitmap.RenderAsync(sessionCaptionBackground!);
+                    var buffer = await bitmap.GetPixelsAsync();
+                    var pixels = new byte[checked((int)buffer.Length)];
+                    using (var reader = Windows.Storage.Streams.DataReader.FromBuffer(buffer)) reader.ReadBytes(pixels);
+                    var titlebar = sessionCaptionBackground!;
+                    var titlebarColor = ((Microsoft.UI.Xaml.Media.SolidColorBrush)titlebar.Background).Color;
+                    Rect bounds = sessionMaximizeButton.TransformToVisual(titlebar).TransformBounds(
+                        new Rect(0, 0, sessionMaximizeButton.ActualWidth, sessionMaximizeButton.ActualHeight));
+                    double scaleX = bitmap.PixelWidth / titlebar.ActualWidth, scaleY = bitmap.PixelHeight / titlebar.ActualHeight;
+                    int buttonLeftPx = (int)Math.Ceiling(bounds.Left * scaleX) + 1;
+                    int buttonRightPx = (int)Math.Floor(bounds.Right * scaleX) - 1;
+                    int top = (int)Math.Ceiling(bounds.Top * scaleY);
+                    int bottom = (int)Math.Floor(bounds.Bottom * scaleY);
+                    int minX = buttonRightPx, minY = bottom, maxX = -1, maxY = -1, ink = 0;
+                    for (int y = top; y < bottom; y++)
+                        for (int x = buttonLeftPx; x < buttonRightPx; x++)
+                        {
+                            int offset = (y * bitmap.PixelWidth + x) * 4;
+                            int difference = Math.Abs(pixels[offset] - (int)titlebarColor.B) +
+                                Math.Abs(pixels[offset + 1] - (int)titlebarColor.G) +
+                                Math.Abs(pixels[offset + 2] - (int)titlebarColor.R);
+                            if (pixels[offset + 3] > 32 && difference > 72)
+                            {
+                                minX = Math.Min(minX, x); minY = Math.Min(minY, y);
+                                maxX = Math.Max(maxX, x); maxY = Math.Max(maxY, y); ink++;
+                            }
+                        }
+                    Check(icon.Glyph == glyph && ink > 5 &&
+                        minX > buttonLeftPx && minY > top && maxX < buttonRightPx - 1 && maxY < bottom - 1 &&
+                        Math.Abs((minX + maxX + 1) / 2d - (buttonLeftPx + buttonRightPx) / 2d) <= 4 &&
+                        Math.Abs((minY + maxY + 1) / 2d - (top + bottom) / 2d) <= 2,
+                        $"the Windows {state.ToLowerInvariant()} glyph is centered in the caption button (ink {minX},{minY} to {maxX},{maxY})");
+                    await CaptureTreeAsync(titlebar, Path.ChangeExtension(evidence, $".caption-{state}.png"));
+                    captionGlyphSamples.Add(new { state, glyph, rasterizationScale = scale, bitmap.PixelWidth, bitmap.PixelHeight,
+                        ink, inkBounds = new { minX, minY, maxX, maxY } });
+                }
+            }
+            finally
+            {
+                sessionMaximizeButton.Content = originalMaximizeContent;
+                root.UpdateLayout();
+            }
+            await File.WriteAllTextAsync(Path.ChangeExtension(evidence, ".native-caption-glyphs.json"), JsonSerializer.Serialize(captionGlyphSamples));
             Check(Math.Abs(buttonLeft - root.ActualWidth) <= 1 / scale, "the close button reaches the window edge");
             var close = windowButtons[2];
             var closeSurface = (ContentPresenter)FindHeaderElement(close, "ContentPresenter")!;
             Check(VisualStateManager.GoToState(close, "PointerOver", false) &&
                 closeSurface.Background is Microsoft.UI.Xaml.Media.SolidColorBrush { Color: { R: 196, G: 43, B: 28 } } &&
-                ((BitmapIcon)close.Content).Foreground is Microsoft.UI.Xaml.Media.SolidColorBrush { Color: { R: 255, G: 255, B: 255 } },
-                "hovering Close applies the red fill and white symbol");
+                ((FontIcon)close.Content).Foreground is Microsoft.UI.Xaml.Media.SolidColorBrush { Color: { R: 255, G: 255, B: 255 } } &&
+                ((FontIcon)close.Content).Glyph == "\uE8BB",
+                "hovering Close applies the red fill and white Windows caption symbol");
             await CaptureTreeAsync(sessionCaptionBackground!, Path.ChangeExtension(evidence, ".close-hover.png"));
             Check(VisualStateManager.GoToState(close, "Pressed", false) &&
                 closeSurface.Background is Microsoft.UI.Xaml.Media.SolidColorBrush { Color: { R: 164, G: 38, B: 26 } },

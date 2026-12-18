@@ -31,7 +31,9 @@ SetCompressor /SOLID lzma
 !define MANUFACTURER "Airhand"
 !define BUNDLEID "app.airhand.client"
 !define MAINBINARY "Airhand.WinUI.exe"
+!define LAUNCHERBINARY "AirhandLauncher.exe"
 !define LEGACYBINARY "airhand.exe"
+!define APPDIR "$INSTDIR\app"
 !define WEBVIEW2APPGUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Airhand"
 !define MANUKEY "Software\airhand"
@@ -42,6 +44,7 @@ SetCompressor /SOLID lzma
 !define AIRHAND_VDDKEY "Software\Airhand\VirtualDisplay"
 !define AIRHAND_PROTOCOLKEY "Software\Classes\airhand"
 !define AIRHAND_USBIP_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1"
+!define FIXED_INSTALL_DIR "C:\Program Files\${PRODUCTNAME}"
 
 !ifdef ADDITIONALPLUGINSPATH
   !addplugindir "${ADDITIONALPLUGINSPATH}"
@@ -64,7 +67,7 @@ SetCompressor /SOLID lzma
 
 Name "${PRODUCTNAME} ${VERSION}"
 OutFile "${OUTFILE}"
-InstallDir "$PROGRAMFILES64\${PRODUCTNAME}"
+InstallDir "${FIXED_INSTALL_DIR}"
 
 VIProductVersion "${VERSIONWITHBUILD}"
 VIAddVersionKey "ProductName" "${PRODUCTNAME}"
@@ -74,8 +77,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT License"
 
-!define MUI_ICON "${PAYLOAD_DIR}\Airhand.ico"
-!define MUI_UNICON "${PAYLOAD_DIR}\Airhand.ico"
+!define MUI_ICON "${PAYLOAD_DIR}\app\Airhand.ico"
+!define MUI_UNICON "${PAYLOAD_DIR}\app\Airhand.ico"
 !define MUI_ABORTWARNING
 
 Var PassiveMode
@@ -88,17 +91,14 @@ Var AirhandVddCheckbox
 Var DeleteUserPrefsCheckbox
 Var DeleteUserPrefsState
 Var ConfigUpgradeBackup
-
-!define MUI_DIRECTORYPAGE_TEXT_TOP "$(DirPageTop)"
+Var ConfigUpgradeSource
+Var PreviousInstallDir
 
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_WELCOME
 
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_LICENSE "${PAYLOAD_DIR}\LICENSE.txt"
-
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_LICENSE "${PAYLOAD_DIR}\docs\LICENSE.txt"
 
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -131,11 +131,8 @@ LangString MustBeAdminUninstall ${LANG_ENGLISH} "Administrator privileges are re
 LangString MustBeWin10X64 ${LANG_SIMPCHINESE} "${PRODUCTNAME} 仅支持 64 位 Windows 10（1809 及以上）或 Windows 11 系统。"
 LangString MustBeWin10X64 ${LANG_ENGLISH} "${PRODUCTNAME} requires 64-bit Windows 10 (1809 or later) or Windows 11."
 
-LangString DirPageTop ${LANG_SIMPCHINESE} "${PRODUCTNAME} 将注册为 Windows 系统服务（以支持锁屏、登录界面与 UAC 窗口远程控制），为了系统安全，安装目录必须位于 Program Files 下。"
-LangString DirPageTop ${LANG_ENGLISH} "${PRODUCTNAME} registers a Windows System Service (enabling lock-screen, sign-in and UAC remote control). For system security, the installation folder must be inside Program Files."
-
-LangString InvalidDirMsg ${LANG_SIMPCHINESE} "为了系统服务安全，安装路径必须位于 Program Files 目录下（例如 C:\Program Files\Airhand）。"
-LangString InvalidDirMsg ${LANG_ENGLISH} "For system service security, the installation path must be under Program Files (e.g. C:\Program Files\Airhand)."
+LangString FixedInstallDirConfirm ${LANG_SIMPCHINESE} "${PRODUCTNAME} 需要安装到系统盘的 Program Files 目录：$\r$\nC:\Program Files\Airhand$\r$\n$\r$\n是否同意并继续安装？选择“否”将取消安装。"
+LangString FixedInstallDirConfirm ${LANG_ENGLISH} "${PRODUCTNAME} must be installed in the system drive's Program Files folder:$\r$\nC:\Program Files\Airhand$\r$\n$\r$\nDo you agree and want to continue? Choosing No will cancel setup."
 
 LangString CreateDesktopText ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString CreateDesktopText ${LANG_ENGLISH} "Create desktop shortcut"
@@ -155,8 +152,8 @@ LangString StillRunningAbort ${LANG_ENGLISH} "Airhand files are still in use and
 LangString AskVdd ${LANG_SIMPCHINESE} "是否同时安装虚拟显示器驱动（推荐）？$\r$\n$\r$\n安装后支持：$\r$\n• 显示器关闭电源或无物理显示器（无头主机）时远程控制；$\r$\n• 远程防窥模式（本机物理屏幕黑屏、键鼠锁定，仅控制端可见可操作）。$\r$\n$\r$\n驱动平时处于停用状态，不占用显示桌面。若弹出设备软件确认，请选择“安装”。"
 LangString AskVdd ${LANG_ENGLISH} "Install the Virtual Display Driver (recommended)?$\r$\n$\r$\nEnables:$\r$\n• Remote control when monitors are powered off or headless;$\r$\n• Privacy mode (blanks local screens and blocks local input while controlled).$\r$\n$\r$\nThe driver stays disabled when not in use. If Windows prompts to trust the driver software, choose Install."
 
-LangString VddFailed ${LANG_SIMPCHINESE} "未能安装虚拟显示器驱动：无显示器远控和防窥模式暂不可用。稍后可以管理员身份运行 Airhand.WinUI.exe --install-vdd 重试。"
-LangString VddFailed ${LANG_ENGLISH} "Could not install the Virtual Display Driver. You can retry later as administrator via: Airhand.WinUI.exe --install-vdd"
+LangString VddFailed ${LANG_SIMPCHINESE} "未能安装虚拟显示器驱动：无显示器远控和防窥模式暂不可用。稍后可以管理员身份运行 app\Airhand.WinUI.exe --install-vdd 重试。"
+LangString VddFailed ${LANG_ENGLISH} "Could not install the Virtual Display Driver. You can retry later as administrator via: app\Airhand.WinUI.exe --install-vdd"
 
 LangString VddForeign ${LANG_SIMPCHINESE} "检测到系统中已有其他程序（如 Sunshine）安装的 Virtual Display Driver，Airhand 未改动现有驱动。"
 LangString VddForeign ${LANG_ENGLISH} "Another Virtual Display Driver (e.g. Sunshine) is already installed; Airhand left it untouched."
@@ -180,8 +177,8 @@ LangString UninstConfirmTitle ${LANG_SIMPCHINESE} "卸载 ${PRODUCTNAME}"
 LangString UninstConfirmTitle ${LANG_ENGLISH} "Uninstall ${PRODUCTNAME}"
 LangString UninstConfirmSub ${LANG_SIMPCHINESE} "从电脑中移除 ${PRODUCTNAME} 及其系统服务"
 LangString UninstConfirmSub ${LANG_ENGLISH} "Remove ${PRODUCTNAME} and its Windows service from this computer"
-LangString UninstConfirmBody ${LANG_SIMPCHINESE} "即将停止并注销 Airhand 系统服务、移除防火墙与协议注册，并删除安装目录：$\r$\n$INSTDIR"
-LangString UninstConfirmBody ${LANG_ENGLISH} "Setup will stop and remove the Airhand system service, clean up firewall and protocol registrations, and remove:$\r$\n$INSTDIR"
+LangString UninstConfirmBody ${LANG_SIMPCHINESE} "即将停止并注销 Airhand 系统服务、移除防火墙与协议注册，并删除程序文件。安装目录中的说明文档会保留：$\r$\n$INSTDIR"
+LangString UninstConfirmBody ${LANG_ENGLISH} "Setup will stop and remove the Airhand system service and its program files. Documentation in the installation folder will be kept:$\r$\n$INSTDIR"
 LangString UninstDeletePrefs ${LANG_SIMPCHINESE} "同时删除本机界面偏好与诊断缓存（%LOCALAPPDATA%\Airhand）"
 LangString UninstDeletePrefs ${LANG_ENGLISH} "Also delete local UI preferences and diagnostic logs (%LOCALAPPDATA%\Airhand)"
 
@@ -203,37 +200,6 @@ LangString UninstDeletePrefs ${LANG_ENGLISH} "Also delete local UI preferences a
   ${EndIf}
 !macroend
 
-!macro CHECK_UNDER_DIR RESULT BASEDIR
-  Push $R0
-  Push $R1
-  StrLen $R0 "${BASEDIR}\"
-  StrCpy $R1 $INSTDIR $R0
-  StrCpy ${RESULT} 0
-  ${IfThen} $R1 == "${BASEDIR}\" ${|} StrCpy ${RESULT} 1 ${|}
-  Pop $R1
-  Pop $R0
-!macroend
-
-Function ValidateProgramFilesDir
-  Push $1
-  StrCpy $0 0
-  !insertmacro CHECK_UNDER_DIR $1 $PROGRAMFILES64
-  ${IfThen} $1 == 1 ${|} StrCpy $0 1 ${|}
-  !insertmacro CHECK_UNDER_DIR $1 $PROGRAMFILES32
-  ${IfThen} $1 == 1 ${|} StrCpy $0 1 ${|}
-  Pop $1
-FunctionEnd
-
-Function .onVerifyInstDir
-  Push $0
-  Call ValidateProgramFilesDir
-  ${If} $0 != 1
-    Pop $0
-    Abort
-  ${EndIf}
-  Pop $0
-FunctionEnd
-
 Function SkipIfPassive
   ${IfThen} $PassiveMode == 1 ${|} Abort ${|}
 FunctionEnd
@@ -251,26 +217,76 @@ FunctionEnd
 
 Function CreateDesktopShortcut
   SetShellVarContext all
-  CreateShortCut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARY}" "--console" "$INSTDIR\Airhand.ico" 0
+  CreateShortCut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${LAUNCHERBINARY}" "--console" "${APPDIR}\Airhand.ico" 0
 FunctionEnd
 
 Function LaunchConsoleAsUser
   IfFileExists "$PLUGINSDIR\nsis_tauri_utils.dll" +1 0
   ClearErrors
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARY}" "--console"
+  nsis_tauri_utils::RunAsUser "$INSTDIR\${LAUNCHERBINARY}" "--console"
   ${If} ${Errors}
-    Exec '"$INSTDIR\${MAINBINARY}" --console'
+    Exec '"$INSTDIR\${LAUNCHERBINARY}" --console'
   ${EndIf}
 FunctionEnd
 
 Function RelaunchTrayAsUser
   ClearErrors
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARY}" ""
+  nsis_tauri_utils::RunAsUser "$INSTDIR\${LAUNCHERBINARY}" ""
+FunctionEnd
+
+Function CleanupLegacyRootPayload
+  Push $0
+  Push $1
+  IfFileExists "$INSTDIR\${MAINBINARY}" 0 cleanup_legacy_root_done
+  IfFileExists "${APPDIR}\${MAINBINARY}" 0 cleanup_legacy_root_done
+
+  ; The previous release placed its runtime and resources directly in $INSTDIR.
+  ; Preserve user documentation while removing known application payload files.
+  RMDir /r "$INSTDIR\Assets"
+  RMDir /r "$INSTDIR\terminal"
+  RMDir /r "$INSTDIR\vdd"
+  RMDir /r "$INSTDIR\usbip"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\*.winmd"
+  Delete "$INSTDIR\*.pri"
+  Delete "$INSTDIR\*.xbf"
+  Delete "$INSTDIR\Airhand.WinUI.exe"
+  Delete "$INSTDIR\createdump.exe"
+  Delete "$INSTDIR\RestartAgent.exe"
+  Delete "$INSTDIR\Airhand.ico"
+  Delete "$INSTDIR\Airhand.WinUI.deps.json"
+  Delete "$INSTDIR\Airhand.WinUI.runtimeconfig.json"
+  Delete "$INSTDIR\Airhand.WinUI.pdb"
+  Delete "$INSTDIR\airhand-test-build.txt"
+  Delete "$INSTDIR\Microsoft.UI.Xaml\map.html"
+  Delete "$INSTDIR\Microsoft.UI.Xaml\NoiseAsset_256x256_PNG.png"
+  RMDir "$INSTDIR\Microsoft.UI.Xaml"
+
+  FindFirst $0 $1 "$INSTDIR\*.*"
+cleanup_legacy_culture_loop:
+  StrCmp $1 "" cleanup_legacy_culture_done
+  ${If} ${FileExists} "$INSTDIR\$1\Microsoft.ui.xaml.dll.mui"
+  ${AndIf} ${FileExists} "$INSTDIR\$1\Microsoft.UI.Xaml.Phone.dll.mui"
+    Delete "$INSTDIR\$1\Microsoft.ui.xaml.dll.mui"
+    Delete "$INSTDIR\$1\Microsoft.UI.Xaml.Phone.dll.mui"
+    RMDir "$INSTDIR\$1"
+  ${EndIf}
+  FindNext $0 $1
+  Goto cleanup_legacy_culture_loop
+cleanup_legacy_culture_done:
+  FindClose $0
+
+cleanup_legacy_root_done:
+  Pop $1
+  Pop $0
 FunctionEnd
 
 ; ───────────────────────────── Installer Init ─────────────────────────────
 
 Function .onInit
+  ; Ignore any /D= override so every installation uses the protected C: location.
+  StrCpy $INSTDIR "${FIXED_INSTALL_DIR}"
+
   StrCpy $PassiveMode 0
   StrCpy $UpdateMode 0
   StrCpy $NoShortcutMode 0
@@ -321,36 +337,22 @@ Function .onInit
     Abort
   ${EndIf}
 
-  ; 3. Detect previous installation & preserve existing valid Program Files directory
+  ; Confirm the fixed system-drive location before starting the interactive install.
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    MessageBox MB_YESNO|MB_ICONQUESTION "$(FixedInstallDirConfirm)" IDYES install_path_confirmed
+    Abort
+    install_path_confirmed:
+  ${EndIf}
+
+  ; 3. Detect previous installation
   StrCpy $AirhandExisting ""
+  StrCpy $PreviousInstallDir ""
   ReadRegStr $0 HKLM "${UNINSTKEY}" "UninstallString"
   ${If} $0 != ""
     StrCpy $AirhandExisting "AllUsers"
   ${EndIf}
-  ReadRegStr $1 HKLM "${MANUPRODUCTKEY}" ""
-  ${If} $1 != ""
-    Push $INSTDIR
-    StrCpy $INSTDIR $1
-    Call ValidateProgramFilesDir
-    ${If} $0 == 1
-      Pop $2 ; discard default, keep $1
-    ${Else}
-      Pop $INSTDIR ; fall back to $PROGRAMFILES64\Airhand
-    ${EndIf}
-  ${EndIf}
-
-  ; Validate /D= custom path in silent/passive mode
-  Call ValidateProgramFilesDir
-  ${If} $0 != 1
-    ${If} ${Silent}
-    ${OrIf} $PassiveMode == 1
-      SetErrorLevel 267 ; ERROR_DIRECTORY
-    ${Else}
-      MessageBox MB_ICONSTOP "$(InvalidDirMsg)"
-    ${EndIf}
-    Abort
-  ${EndIf}
-
+  ReadRegStr $PreviousInstallDir HKLM "${MANUPRODUCTKEY}" ""
   Call CheckTrayRunning
 FunctionEnd
 
@@ -403,9 +405,21 @@ Section "Install"
   System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_INSTALLER_VERSION", p 0)'
 
   ; 1. Gracefully stop existing Airhand service & tray before overwriting files
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARY}"
+  ${If} $PreviousInstallDir != ""
+    ${If} ${FileExists} "$PreviousInstallDir\app\${MAINBINARY}"
+      DetailPrint "Stopping Airhand from its previous application directory..."
+      !insertmacro RUN_SETUP_COMMAND "Stop Airhand from previous application directory" '"$PreviousInstallDir\app\${MAINBINARY}" --stop'
+    ${ElseIf} ${FileExists} "$PreviousInstallDir\${MAINBINARY}"
+      DetailPrint "Stopping Airhand from its previous installation directory..."
+      !insertmacro RUN_SETUP_COMMAND "Stop Airhand from previous directory" '"$PreviousInstallDir\${MAINBINARY}" --stop'
+    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "${APPDIR}\${MAINBINARY}"
     DetailPrint "Stopping existing Airhand service and tray..."
-    !insertmacro RUN_SETUP_COMMAND "Stop Airhand service and tray" '"$INSTDIR\${MAINBINARY}" --stop'
+    !insertmacro RUN_SETUP_COMMAND "Stop Airhand service and tray" '"${APPDIR}\${MAINBINARY}" --stop'
+  ${ElseIf} ${FileExists} "$INSTDIR\${MAINBINARY}"
+    DetailPrint "Stopping Airhand from the previous flat installation..."
+    !insertmacro RUN_SETUP_COMMAND "Stop Airhand from previous flat installation" '"$INSTDIR\${MAINBINARY}" --stop'
   ${EndIf}
   ${If} ${FileExists} "$INSTDIR\${LEGACYBINARY}"
     DetailPrint "Stopping legacy Airhand service and tray..."
@@ -423,36 +437,57 @@ Section "Install"
   ; 2. Extract full WinUI 3 Release payload (never overwrites existing config.toml)
   !ifndef AIRHAND_DIAGNOSTICS
     ; A regular installer can be overlaid directly on a diagnostics install.
-    IfFileExists "$INSTDIR\airhand-test-build.txt" 0 diagnostic_marker_removed
-    SetFileAttributes "$INSTDIR\airhand-test-build.txt" NORMAL
-    Delete "$INSTDIR\airhand-test-build.txt"
-    IfFileExists "$INSTDIR\airhand-test-build.txt" 0 diagnostic_marker_removed
-    ${If} ${Silent}
-    ${OrIf} $PassiveMode == 1
-      SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
-    ${Else}
-      MessageBox MB_ICONSTOP "$(StillRunningAbort)"
+    ${If} ${FileExists} "${APPDIR}\airhand-test-build.txt"
+      SetFileAttributes "${APPDIR}\airhand-test-build.txt" NORMAL
+      Delete "${APPDIR}\airhand-test-build.txt"
+      ${If} ${FileExists} "${APPDIR}\airhand-test-build.txt"
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode == 1
+          SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
+        ${Else}
+          MessageBox MB_ICONSTOP "$(StillRunningAbort)"
+        ${EndIf}
+        Abort
+      ${EndIf}
     ${EndIf}
-    Abort
-    diagnostic_marker_removed:
+    ${If} ${FileExists} "$INSTDIR\airhand-test-build.txt"
+      SetFileAttributes "$INSTDIR\airhand-test-build.txt" NORMAL
+      Delete "$INSTDIR\airhand-test-build.txt"
+    ${EndIf}
   !endif
 
   ; Keep an installer-level copy as a second guard. The packaging script excludes
   ; config.toml, but restoring here also protects upgrades if a future payload
   ; accidentally contains one.
   StrCpy $ConfigUpgradeBackup "$TEMP\Airhand-config-upgrade.toml.bak"
+  StrCpy $ConfigUpgradeSource ""
   Delete "$ConfigUpgradeBackup"
-  ${If} ${FileExists} "$INSTDIR\config.toml"
-    CopyFiles /SILENT "$INSTDIR\config.toml" "$ConfigUpgradeBackup"
+  ${If} ${FileExists} "${APPDIR}\config.toml"
+    StrCpy $ConfigUpgradeSource "${APPDIR}\config.toml"
+  ${ElseIf} ${FileExists} "$INSTDIR\config.toml"
+    StrCpy $ConfigUpgradeSource "$INSTDIR\config.toml"
+  ${ElseIf} $PreviousInstallDir != $INSTDIR
+  ${AndIf} ${FileExists} "$PreviousInstallDir\app\config.toml"
+    StrCpy $ConfigUpgradeSource "$PreviousInstallDir\app\config.toml"
+  ${ElseIf} $PreviousInstallDir != $INSTDIR
+  ${AndIf} ${FileExists} "$PreviousInstallDir\config.toml"
+    StrCpy $ConfigUpgradeSource "$PreviousInstallDir\config.toml"
+  ${EndIf}
+  ${If} $ConfigUpgradeSource != ""
+    CopyFiles /SILENT "$ConfigUpgradeSource" "$ConfigUpgradeBackup"
   ${EndIf}
   SetOutPath "$INSTDIR"
   ClearErrors
   File /r "${PAYLOAD_DIR}\*.*"
   ${If} ${Errors}
-    IfFileExists "$ConfigUpgradeBackup" 0 +3
-      Delete "$INSTDIR\config.toml"
-      CopyFiles /SILENT "$ConfigUpgradeBackup" "$INSTDIR\config.toml"
+    IfFileExists "$ConfigUpgradeBackup" 0 config_restore_failed_done
+      ${If} $ConfigUpgradeSource != "${APPDIR}\config.toml"
+        Delete "${APPDIR}\config.toml"
+      ${EndIf}
+      Delete "$ConfigUpgradeSource"
+      CopyFiles /SILENT "$ConfigUpgradeBackup" "$ConfigUpgradeSource"
       Delete "$ConfigUpgradeBackup"
+    config_restore_failed_done:
     ${If} ${Silent}
     ${OrIf} $PassiveMode == 1
       SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
@@ -461,10 +496,14 @@ Section "Install"
     MessageBox MB_ICONSTOP "$(StillRunningAbort)"
     Abort
   ${EndIf}
-  IfFileExists "$ConfigUpgradeBackup" 0 +3
-    Delete "$INSTDIR\config.toml"
-    CopyFiles /SILENT "$ConfigUpgradeBackup" "$INSTDIR\config.toml"
+  IfFileExists "$ConfigUpgradeBackup" 0 config_restore_success_done
+    Delete "${APPDIR}\config.toml"
+    CopyFiles /SILENT "$ConfigUpgradeBackup" "${APPDIR}\config.toml"
+    ${If} $ConfigUpgradeSource == "$INSTDIR\config.toml"
+      Delete "$INSTDIR\config.toml"
+    ${EndIf}
     Delete "$ConfigUpgradeBackup"
+  config_restore_success_done:
 
   ; 3. Generate Uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -474,7 +513,7 @@ Section "Install"
   WriteRegStr HKLM "${UNINSTKEY}" "AllUsers" "1"
   WriteRegStr HKLM "${UNINSTKEY}" "MainBinaryName" "${MAINBINARY}"
   WriteRegStr HKLM "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
-  WriteRegStr HKLM "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\Airhand.ico$\""
+  WriteRegStr HKLM "${UNINSTKEY}" "DisplayIcon" "$\"${APPDIR}\Airhand.ico$\""
   WriteRegStr HKLM "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
   WriteRegStr HKLM "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
@@ -487,20 +526,20 @@ Section "Install"
   ; 5. Register airhand:// Deep-Link URL Protocol (one-click connection invitations)
   WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}" "" "URL:Airhand Remote Desktop Protocol"
   WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}" "URL Protocol" ""
-  WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARY}$\",0"
-  WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARY}$\" --console $\"%1$\""
+  WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}\DefaultIcon" "" "$\"${APPDIR}\Airhand.ico$\",0"
+  WriteRegStr HKLM "${AIRHAND_PROTOCOLKEY}\shell\open\command" "" "$\"$INSTDIR\${LAUNCHERBINARY}$\" --console $\"%1$\""
 
   ; 6. Register Windows Defender Firewall rules for QUIC P2P direct connections
   DetailPrint "Configuring Windows Firewall rules for Airhand..."
   !insertmacro RUN_SETUP_COMMAND "Remove previous UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
   !insertmacro RUN_SETUP_COMMAND "Remove previous TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
   !insertmacro RUN_SETUP_COMMAND "Remove legacy application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${LEGACYBINARY}"'
-  !insertmacro RUN_SETUP_COMMAND "Add inbound UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (UDP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=UDP enable=yes'
-  !insertmacro RUN_SETUP_COMMAND "Add inbound TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (TCP)" dir=in action=allow program="$INSTDIR\${MAINBINARY}" protocol=TCP enable=yes'
+  !insertmacro RUN_SETUP_COMMAND "Add inbound UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (UDP)" dir=in action=allow program="${APPDIR}\${MAINBINARY}" protocol=UDP enable=yes'
+  !insertmacro RUN_SETUP_COMMAND "Add inbound TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand Remote Desktop (TCP)" dir=in action=allow program="${APPDIR}\${MAINBINARY}" protocol=TCP enable=yes'
 
   ; 7. Create Start Menu shortcut (and Desktop shortcut in silent/passive mode)
   ${If} $NoShortcutMode != 1
-    CreateShortCut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARY}" "--console" "$INSTDIR\Airhand.ico" 0
+    CreateShortCut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${LAUNCHERBINARY}" "--console" "${APPDIR}\Airhand.ico" 0
     ${If} $PassiveMode == 1
     ${OrIf} ${Silent}
       Call CreateDesktopShortcut
@@ -516,7 +555,7 @@ Section "Install"
   ReadRegStr $0 HKLM "${AIRHAND_VDDKEY}" "Instance"
   ${If} $0 != ""
     DetailPrint "Updating Virtual Display Driver..."
-    ExecWait '"$INSTDIR\${MAINBINARY}" --install-vdd' $0
+    ExecWait '"${APPDIR}\${MAINBINARY}" --install-vdd' $0
   ${Else}
     ReadRegDWORD $1 HKLM "${AIRHAND_VDDKEY}" "Asked"
     ${If} $1 <> 1
@@ -525,7 +564,7 @@ Section "Install"
       WriteRegDWORD HKLM "${AIRHAND_VDDKEY}" "Asked" 1
       MessageBox MB_YESNO|MB_ICONQUESTION "$(AskVdd)" IDNO vdd_done
       DetailPrint "Installing Virtual Display Driver..."
-      ExecWait '"$INSTDIR\${MAINBINARY}" --install-vdd' $0
+      ExecWait '"${APPDIR}\${MAINBINARY}" --install-vdd' $0
       ${If} $0 == 1
         MessageBox MB_ICONEXCLAMATION "$(VddFailed)" /SD IDOK
       ${ElseIf} $0 == 3
@@ -575,7 +614,7 @@ Section "Install"
 
   ; 11. Register and start the Airhand Windows System Service + HKLM\...\Run autostart
   DetailPrint "Registering and starting the Airhand Windows Service..."
-  !insertmacro RUN_SETUP_COMMAND "Register and start Airhand service" '"$INSTDIR\${MAINBINARY}" --install'
+  !insertmacro RUN_SETUP_COMMAND "Register and start Airhand service" '"${APPDIR}\${MAINBINARY}" --install'
   ${If} $0 != 0
     ${If} ${Silent}
     ${OrIf} $PassiveMode == 1
@@ -584,6 +623,8 @@ Section "Install"
       MessageBox MB_ICONEXCLAMATION "$(ServiceInstallFailed)" /SD IDOK
     ${EndIf}
   ${EndIf}
+
+  Call CleanupLegacyRootPayload
 
   ; 12. Relaunch background tray as logged-in user if it was running before upgrade
   ${If} $AirhandRelaunch == 1
@@ -697,7 +738,9 @@ Section "Uninstall"
 
   ; 1. Stop & delete Airhand Windows Service, recover virtual display, and stop tray
   DetailPrint "Stopping and unregistering Airhand service..."
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARY}"
+  ${If} ${FileExists} "${APPDIR}\${MAINBINARY}"
+    !insertmacro RUN_SETUP_COMMAND "Unregister Airhand service" '"${APPDIR}\${MAINBINARY}" --uninstall'
+  ${ElseIf} ${FileExists} "$INSTDIR\${MAINBINARY}"
     !insertmacro RUN_SETUP_COMMAND "Unregister Airhand service" '"$INSTDIR\${MAINBINARY}" --uninstall'
   ${Else}
     StrCpy $0 1
@@ -711,6 +754,10 @@ Section "Uninstall"
 
   ; 2. Optional Virtual Display Driver removal before deleting binaries
   ${If} $AirhandRemoveVdd == ${BST_CHECKED}
+  ${AndIf} ${FileExists} "${APPDIR}\${MAINBINARY}"
+    DetailPrint "Removing Virtual Display Driver..."
+    !insertmacro RUN_SETUP_COMMAND "Remove Virtual Display Driver" '"${APPDIR}\${MAINBINARY}" --uninstall-vdd'
+  ${ElseIf} $AirhandRemoveVdd == ${BST_CHECKED}
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARY}"
     DetailPrint "Removing Virtual Display Driver..."
     !insertmacro RUN_SETUP_COMMAND "Remove Virtual Display Driver" '"$INSTDIR\${MAINBINARY}" --uninstall-vdd'
@@ -719,7 +766,8 @@ Section "Uninstall"
   ; 3. Remove firewall rules & airhand:// URL protocol
   !insertmacro RUN_SETUP_COMMAND "Remove UDP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (UDP)"'
   !insertmacro RUN_SETUP_COMMAND "Remove TCP firewall rule" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand Remote Desktop (TCP)"'
-  !insertmacro RUN_SETUP_COMMAND "Remove application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARY}"'
+  !insertmacro RUN_SETUP_COMMAND "Remove application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="${APPDIR}\${MAINBINARY}"'
+  !insertmacro RUN_SETUP_COMMAND "Remove previous application firewall rules" '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARY}"'
   DeleteRegKey HKLM "${AIRHAND_PROTOCOLKEY}"
 
   ; 4. Remove shortcuts & Add/Remove Programs entries
@@ -744,28 +792,19 @@ Section "Uninstall"
   ${If} $UpdateMode == 1
   ${OrIf} $0 == "1"
     ; Upgrade: preserve config.toml, rename/copy safety
-    IfFileExists "$INSTDIR\config.toml" 0 +2
-      CopyFiles /SILENT "$INSTDIR\config.toml" "$TEMP\airhand-upgrade-config.toml.bak"
-    RMDir /r "$INSTDIR\Assets"
-    RMDir /r "$INSTDIR\terminal"
-    RMDir /r "$INSTDIR\vdd"
-    RMDir /r "$INSTDIR\usbip"
-    Delete "$INSTDIR\*.dll"
-    Delete "$INSTDIR\*.exe"
-    Delete "$INSTDIR\*.pri"
-    Delete "$INSTDIR\*.xbf"
-    Delete "$INSTDIR\*.json"
-    Delete "$INSTDIR\*.ico"
-    Delete "$INSTDIR\*.cmd"
-    Delete "$INSTDIR\*.ps1"
-    Delete "$INSTDIR\*.txt"
-    Delete "$INSTDIR\*.winmd"
+    IfFileExists "${APPDIR}\config.toml" 0 +2
+      CopyFiles /SILENT "${APPDIR}\config.toml" "$TEMP\airhand-upgrade-config.toml.bak"
+    RMDir /r "${APPDIR}"
     IfFileExists "$TEMP\airhand-upgrade-config.toml.bak" 0 +3
-      CopyFiles /SILENT "$TEMP\airhand-upgrade-config.toml.bak" "$INSTDIR\config.toml"
+      CreateDirectory "${APPDIR}"
+      CopyFiles /SILENT "$TEMP\airhand-upgrade-config.toml.bak" "${APPDIR}\config.toml"
       Delete "$TEMP\airhand-upgrade-config.toml.bak"
   ${Else}
-    ; Genuine uninstall: remove entire installation directory & registry state
-    RMDir /r "$INSTDIR"
+    ; Genuine uninstall removes Airhand files and leaves user documentation in place.
+    RMDir /r "${APPDIR}"
+    Delete "$INSTDIR\${LAUNCHERBINARY}"
+    Delete "$INSTDIR\uninstall.exe"
+    RMDir "$INSTDIR"
     DeleteRegKey HKLM "${MANUPRODUCTKEY}"
     DeleteRegValue HKLM "${AIRHAND_STARTUPKEY}" "Airhand"
     ReadRegStr $2 HKLM "${AIRHAND_VDDKEY}" "Instance"

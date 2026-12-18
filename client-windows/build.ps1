@@ -56,6 +56,7 @@ try {
         if (-not $vs) { throw 'x64 Visual Studio C++ tools are required' }
         & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
     }
+    $optimize = if ($Configuration -eq 'Release') { '/O2' } else { '/Od' }
     if ($ResumeAssets -or $ResumeCore) {
         foreach($pair in @(@{folder='Airhand.WinUI';binary='Airhand.WinUI.dll'},@{folder='native';binary='airhand_winui_presenter.dll'})) {
             $binary=Get-Item -LiteralPath (Join-Path $output $pair.binary) -ErrorAction Stop
@@ -75,7 +76,6 @@ try {
         Invoke-Checked 'build' 'dotnet' @('build', 'Airhand.WinUI/Airhand.WinUI.csproj', '--no-restore', '-c', $Configuration, '-p:Platform=x64', '-o', "$output/")
     }
     $libs = @('d3d11.lib','dxgi.lib','mfplat.lib','mf.lib','mfuuid.lib','ole32.lib','user32.lib','gdi32.lib','comctl32.lib','shell32.lib')
-    $optimize = if ($Configuration -eq 'Release') { '/O2' } else { '/Od' }
     Invoke-Checked 'presenter' 'cl.exe' (@('/nologo','/std:c++17','/EHsc','/utf-8','/DUNICODE','/D_UNICODE','/DAVW_BUILD','/MT',$optimize,'/LD','native/presenter.cpp',
         "/Fo$(Join-Path $run 'presenter.obj')", "/Fe$(Join-Path $output 'airhand_winui_presenter.dll')") + $libs + @('delayimp.lib','/link','/DELAYLOAD:mfplat.dll','/DELAYLOAD:mf.dll','/IGNORE:4199', "/IMPLIB:$(Join-Path $run 'presenter.lib')"))
     if ($InputModelsOnly) {
@@ -100,6 +100,14 @@ try {
         Invoke-Checked 'input-tests' $inputTest @()
     }
     }
+    $launcher = Join-Path $BuildRoot 'AirhandLauncher.exe'
+    $launcherResourceScript = Join-Path $run 'launcher.rc'
+    $launcherResource = Join-Path $run 'launcher.res'
+    $launcherIcon = (Join-Path $output 'Airhand.ico').Replace('\', '\\')
+    "IDI_AIRHAND ICON `"$launcherIcon`"" | Set-Content -LiteralPath $launcherResourceScript -Encoding ascii
+    Invoke-Checked 'launcher-resource' 'rc.exe' @('/fo', $launcherResource, $launcherResourceScript)
+    Invoke-Checked 'launcher' 'cl.exe' @('/nologo','/std:c++17','/EHsc','/utf-8','/DUNICODE','/D_UNICODE','/MT',$optimize,
+        'launcher/AirhandLauncher.cpp', $launcherResource, "/Fo$(Join-Path $run 'launcher.obj')", "/Fe$launcher", '/link','/SUBSYSTEM:WINDOWS','shell32.lib','user32.lib')
     if (-not $ResumeCore) {
         Invoke-Checked 'terminal-assets' $nodeExecutable @('terminal/build.mjs',(Join-Path $output 'terminal'))
     }

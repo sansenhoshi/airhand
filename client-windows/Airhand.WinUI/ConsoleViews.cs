@@ -164,7 +164,7 @@ internal sealed partial class ConsoleWindow
         BuildConnectionCard(); BuildHostCard();
     }
     private static Button ConsoleCaptionButton(string iconName) =>
-        new() { Content = Ui.Icon(iconName, 12), Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+        new() { Content = Ui.CaptionIcon(iconName, 12), Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
             Width = 46, Height = ConsoleTitleHeight, MinWidth = 0, MinHeight = 0, Padding = new Thickness(0), CornerRadius = new CornerRadius(0),
             HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center };
     private static void SetCaptionLabel(Button button, string name)

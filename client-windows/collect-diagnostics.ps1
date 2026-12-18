@@ -15,7 +15,8 @@ function Get-LogDirectory([string]$Base, [string[]]$Segments) {
 }
 
 $controllerRoot = Get-LogDirectory -Base $env:LOCALAPPDATA -Segments @('Airhand', 'WinUI-Test', 'diagnostics')
-$hostRoot = Get-LogDirectory -Base $PSScriptRoot -Segments @('diagnostics')
+$hostRoot = Get-LogDirectory -Base (Join-Path $PSScriptRoot 'app') -Segments @('diagnostics')
+if (-not $hostRoot) { $hostRoot = Get-LogDirectory -Base $PSScriptRoot -Segments @('diagnostics') }
 $sources = @(
     @{ Root = $controllerRoot; Filter = 'display-switch-*.jsonl'; Name = '^display-switch-\d{8}-\d{6}-\d{3}-p\d+-[a-f0-9]{32}(?:\.part\d+)?\.jsonl$'; Count = 5; MaxBytes = 17MB }
     @{ Root = $controllerRoot; Filter = 'network-path-*.jsonl'; Name = '^network-path-\d+-p\d+\.jsonl$'; Count = 5; MaxBytes = 9MB }

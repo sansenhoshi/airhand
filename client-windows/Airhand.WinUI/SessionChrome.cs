@@ -52,6 +52,8 @@ internal sealed partial class VideoWindow
     private readonly HashSet<MenuFlyoutPresenter> preparedMenuPresenters = [];
     private readonly Style controlMenuPresenterStyle = (Style)Application.Current.Resources["SessionControlMenuPresenterStyle"];
     private Button? controlCenterTrigger;
+    private FullscreenControl? fullscreenControl;
+    private Button? ActiveControlCenterButton => isFullScreen ? fullscreenControl : controlCenterTrigger;
     private readonly BitmapIcon controlCenterIcon = Ui.Icon("wrench", 15);
     private readonly TextBlock controlCenterLabel = ChromeText(L.Text("控制中心", "Control Center"));
     private MenuFlyout? controlCenterFlyout;
@@ -100,6 +102,7 @@ internal sealed partial class VideoWindow
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(controlCenterTrigger, controlCenterLabel.Text);
             ToolTipService.SetToolTip(controlCenterTrigger, controlCenterLabel.Text);
         }
+        fullscreenControl?.RefreshLanguage();
         if (sessionIdentity is not null && hasReportedDeviceName)
             ToolTipService.SetToolTip(sessionIdentity, SessionTelemetry.FormatDeviceSummary(remoteName.Text, reportedDeviceName));
         if (metricsToolTip.Content is Grid card)
@@ -167,7 +170,13 @@ internal sealed partial class VideoWindow
         Grid.SetColumn(trigger, 3); chrome.Children.Add(trigger);
         var flyout = controlCenterFlyout = new MenuFlyout { MenuFlyoutPresenterStyle = controlMenuPresenterStyle };
         flyout.Opening += (_, _) => { chromeMenuOpen = true; HideNativeViewport(); ReleaseInput(); BuildControlCenter(flyout); };
-        flyout.Closed += (_, _) => { chromeMenuOpen = false; ReleaseInput(); if (!disconnectPromptPending && !closed && activeWindow) trigger.Focus(FocusState.Programmatic); UpdateNativeViewport(); };
+        flyout.Closed += (_, _) =>
+        {
+            chromeMenuOpen = false;
+            ReleaseInput();
+            if (!disconnectPromptPending && !closed && activeWindow) ActiveControlCenterButton?.Focus(FocusState.Programmatic);
+            UpdateNativeViewport();
+        };
         trigger.Flyout = flyout;
         // Anchor the window buttons directly to the outer edge, independent of the tab and metric columns.
         caption.Children.Add(BuildSessionCaptionButtons());
@@ -198,6 +207,12 @@ internal sealed partial class VideoWindow
             Child = overlay
         });
         sessionToolbar = chrome; return caption;
+    }
+    private void SetFullscreenChrome(bool enabled)
+    {
+        if (enabled) UpdateSessionCaptionRegions();
+        if (sessionCaptionBackground is not null) sessionCaptionBackground.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
+        fullscreenControl?.ShowControl(enabled);
     }
     private void PrepareMenuRow(MenuFlyoutItemBase item)
     {
@@ -236,10 +251,12 @@ internal sealed partial class VideoWindow
         menu.Items.Add(display);
         if (displays.Displays.Length > 1) menu.Items.Add(Action(L.Text("切换下一个屏幕", "Switch to next screen"), "arrow-right", SelectNextDisplay));
         menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(Action(isFullScreen ? L.Text("退出全屏", "Exit full screen") : L.Text("全屏", "Full screen"),
+            isFullScreen ? "chevrons-collapse-from-lines" : "square-dashed", ToggleSessionFullscreen));
+        menu.Items.Add(new MenuFlyoutSeparator());
         var quality = BuildQualityMenu((key, label, iconName, enabled) => Branch(key, label, iconName, enabled));
         var window = Branch("window", L.Text("窗口", "Window"), "layout-header");
         BuildViewportMenu(window);
-        window.Items.Add(Action(isFullScreen ? L.Text("退出全屏", "Exit full screen") : L.Text("全屏", "Full screen"), isFullScreen ? "chevrons-collapse-from-lines" : "square-dashed", ToggleSessionFullscreen));
         var audio = Branch("audio", L.Text("声音", "Audio"), "volume", SessionId != 0);
         var audioOn = new ToggleMenuFlyoutItem { Text = L.Text("播放远端声音", "Play remote audio"), IsChecked = audioEnabled };
         var audioTip = new ToolTip(); audioTip.SetBinding(ContentControl.ContentProperty, new Microsoft.UI.Xaml.Data.Binding { Source = audioStatus, Path = new PropertyPath("Text") }); ToolTipService.SetToolTip(audioOn, audioTip);
@@ -325,7 +342,17 @@ internal sealed partial class VideoWindow
     }
     private void ToggleSessionFullscreen()
     {
-        ReleaseInput(); isFullScreen = !isFullScreen; AppWindow.SetPresenter(isFullScreen ? Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen : Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
+        ReleaseInput();
+        bool enteringFullscreen = !isFullScreen;
+        isFullScreen = enteringFullscreen;
+        if (enteringFullscreen)
+        {
+            windowSizeMemory?.BeginTemporaryFullscreen();
+            AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
+        }
+        else if (windowSizeMemory is not null) windowSizeMemory.EndTemporaryFullscreen();
+        else AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
+        SetFullscreenChrome(isFullScreen);
         LayoutSessionChrome();
         UpdateNativeViewport();
     }

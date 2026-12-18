@@ -43,6 +43,16 @@
    <SolidColorBrush x:Key="ConsoleSectionIconBrush" Color="{ThemeResource SystemColorWindowColor}"/>
   </ResourceDictionary>
  </ResourceDictionary.ThemeDictionaries>
+ <Style x:Key="FloatingControlStyle" TargetType="Button">
+  <Setter Property="Template">
+   <Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <ContentPresenter Content="{TemplateBinding Content}" Background="Transparent"
+                       HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+    </ControlTemplate>
+   </Setter.Value>
+  </Setter>
+ </Style>
  <Style x:Key="SessionCloseButtonStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
   <Setter Property="Template">
    <Setter.Value>

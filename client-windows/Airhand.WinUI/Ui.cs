@@ -101,6 +101,26 @@ internal static class Ui
         VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false
     };
     internal static BitmapIconSource IconSource(string name) => new() { UriSource = IconUri(name), ShowAsMonochrome = true };
+    internal static FontIcon CaptionIcon(string name, double size = 12)
+    {
+        string glyph = name switch
+        {
+            "minus" => "\uE921",
+            "square" => "\uE922",
+            "copy" => "\uE923",
+            "xmark" => "\uE8BB",
+            _ => throw new ArgumentOutOfRangeException(nameof(name), name, "Unsupported window caption symbol.")
+        };
+        return new FontIcon
+        {
+            Glyph = glyph,
+            FontFamily = (FontFamily)Application.Current.Resources["SymbolThemeFontFamily"],
+            FontSize = size,
+            IsTextScaleFactorEnabled = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+    }
     internal static StackPanel Row(params UIElement[] children)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };

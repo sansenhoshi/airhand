@@ -206,7 +206,14 @@ internal sealed partial class VideoWindow : Window
             localNotice.PointerPressed += (_, args) => { args.Handled = true; ReleaseInput(); localNotice.Visibility = Visibility.Collapsed; };
             Grid.SetRow(localNotice, 2); root.Children.Add(localNotice);
         }
-        if (remote) { BuildStreamOverlay(); Grid.SetRow(streamOverlay, 2); root.Children.Add(streamOverlay); Grid.SetRow(sessionOverlay, 2); root.Children.Add(sessionOverlay); }
+        if (remote)
+        {
+            BuildStreamOverlay(); Grid.SetRow(streamOverlay, 2); root.Children.Add(streamOverlay); Grid.SetRow(sessionOverlay, 2); root.Children.Add(sessionOverlay);
+            var overlay = new Canvas { Visibility = Visibility.Collapsed };
+            fullscreenControl = new FullscreenControl(overlay, controlCenterFlyout!, () => ReleaseInput(), () => inputPolicy.TrackingClick || RelativeLocked);
+            Grid.SetRow(overlay, 2);
+            root.Children.Add(overlay);
+        }
         root.Language = L.LanguageTag;
         Ui.Register(root); Content = root;
         bool xamlRootObserved = false;
@@ -457,7 +464,11 @@ internal sealed partial class VideoWindow : Window
     internal void PrepareWindowedConnection()
     {
         if (closed || AutomationLease.Active) return;
-        isFullScreen = false;
+        if (isFullScreen)
+        {
+            ToggleSessionFullscreen();
+            return;
+        }
         if (windowSizeMemory is not null) windowSizeMemory.RestoreWindowed();
         else
         {
@@ -730,7 +741,7 @@ internal sealed partial class VideoWindow : Window
                 bool wasRelative = WantsRelative;
                 inputPolicy.OnLocalEscapeRelease(wasRelative);
                 ReleaseInput(false);
-                if (IsWindowForeground) controlCenterTrigger?.Focus(FocusState.Keyboard);
+                if (IsWindowForeground) ActiveControlCenterButton?.Focus(FocusState.Keyboard);
                 ShowLocalNotice(wasRelative ? L.Text("已释放鼠标，可移出窗口操作主控端；点击画面重新锁定。", "Mouse released. Move outside the window to control this device. Click the video to capture the mouse again.") : L.Text("键鼠已返回本机；移出再滑入画面或点击画面可重新接管。", "Keyboard and mouse returned to this device. Move out of and back into the video, or click it, to resume remote control."));
             });
         }

@@ -22,7 +22,10 @@ internal sealed partial class VideoWindow
     private void UpdateNativeViewport()
     {
         if (!remote || closed || inputHandle is not { IsInvalid: false, IsClosed: false } keys) return;
-        if (!(isFullScreen || mouseMode == "game" || RelativeLocked) || !viewportFit || !IsWindowForeground || HasPenOrTouch.Value ||
+        // A native child HWND covers XAML and consumes the handle's clicks. Keep the
+        // composited surface while the fullscreen pointer is free to use the control.
+        bool useNative = RelativeLocked || (!isFullScreen && mouseMode == "game");
+        if (!useNative || !viewportFit || !IsWindowForeground || HasPenOrTouch.Value ||
             LocalInputBlocked || localNotice?.Visibility == Visibility.Visible || streamOverlay.Visibility == Visibility.Visible ||
             !StreamOperable || Content is not FrameworkElement root ||
             videoSurfaces.Displayed.Presenter is not { IsInvalid: false, IsClosed: false } output)

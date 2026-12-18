@@ -2,6 +2,7 @@ using Airhand.WinUI;
 using System.Text.Json;
 int checks = 0;
 void Check(bool condition, string message) { ++checks; if (!condition) throw new Exception(message); }
+
 {
     var chineseWindows = new System.Globalization.CultureInfo("zh-TW");
     var otherWindows = new System.Globalization.CultureInfo("de-DE");
@@ -197,6 +198,37 @@ media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames 
 Check(media.Direct is null && media.Link == "协商中", "a sample without a route does not retain the last reported transport");
 media.ReadStats(System.Text.Json.JsonSerializer.SerializeToElement(new { frames = 5, fps = 60, kbps = 8000, width = 2560, height = 1440, direct = true, stallPct = 1d }));
 media.Reset(); Check(media.Direct is null && media.Link == "协商中" && media.LossImpactPercent is null && media.LossSummary == "—", "reconnect retained a stale direct/relay or packet-loss state");
+var floatingLayout = new FloatingControlLayout();
+floatingLayout.Resize(844, 544);
+Check(floatingLayout.Position == new BallPosition(784, 24), "floating control starts near the top right");
+floatingLayout.Begin(new(790, 33));
+floatingLayout.Move(new(792, 35));
+Check(!floatingLayout.Dragging && floatingLayout.Position == new BallPosition(784, 24), "small pointer jitter remains a click");
+floatingLayout.Move(new(780, 38));
+Check(floatingLayout.Dragging && floatingLayout.Position == new BallPosition(774, 29), "off-center drag preserves the grab point");
+floatingLayout.Move(new(790, 33));
+Check(floatingLayout.Dragging, "drag returning to its origin must not open the menu");
+foreach (var (edge, destination, hidden, revealed) in new (DockEdge, BallPosition, BallPosition, BallPosition)[] {
+    (DockEdge.Right, new(790, 180), new(822, 180), new(800, 180)),
+    (DockEdge.Top, new(400, 10), new(400, -22), new(400, 0)),
+    (DockEdge.Left, new(14, 155), new(-22, 155), new(0, 155)),
+    (DockEdge.Bottom, new(260, 480), new(260, 522), new(260, 500))
+})
+{
+    floatingLayout.Begin(floatingLayout.Position);
+    floatingLayout.Move(destination);
+    Check(floatingLayout.Position == destination && floatingLayout.Edge == edge, $"drag selects nearest {edge} edge");
+    Check(floatingLayout.AtEdge(true) == hidden, $"visible tab is 22 DIP at {edge}");
+    floatingLayout.Reveal();
+    Check(floatingLayout.Position == revealed, $"revealing keeps {edge} tab under pointer");
+}
+floatingLayout.Begin(floatingLayout.Position);
+floatingLayout.Move(new(-300, 2000));
+Check(floatingLayout.Position == new BallPosition(0, 500), "drag stays within the viewport");
+floatingLayout.Resize(600, 350);
+Check(floatingLayout.Position == new BallPosition(0, 306), "resizing clamps the control to the viewport");
+floatingLayout.Begin(new(6, 320));
+Check(!floatingLayout.Dragging, "the first press after a drag can open the menu");
 Check(SessionChromeLayout.TitleHeight == 40 && SessionChromeLayout.TabViewHeight == 35 &&
     SessionChromeLayout.CaptionButtonWidth == 46, "the 40 DIP session titlebar fits the 35 DIP tab strip and 46 DIP window buttons");
 const double chromePad = 10 + 8 + 138, chromeGap = 6;

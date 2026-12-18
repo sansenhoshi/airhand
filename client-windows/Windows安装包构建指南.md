@@ -37,6 +37,18 @@ $buildRoot = Join-Path (Split-Path (Get-Location).Path -Parent) ".airhand-build/
 
 安装包和同名的 `.sha256` 文件默认写入仓库同级的 `releases` 目录，文件名以 `-windows-x64-setup.exe` 结尾。脚本输出会列出安装包完整路径、版本和 SHA-256。可用 `-OutputRoot` 自定义输出目录。
 
+安装后的目录结构如下。
+
+```text
+C:\Program Files\Airhand\
+├─ AirhandLauncher.exe
+├─ uninstall.exe
+├─ app\       完整的 .NET / WinUI 发布文件及其原有相对目录结构
+└─ docs\      随包说明与诊断工具
+```
+
+启动器是原生轻量程序，服务直接运行 `app\Airhand.WinUI.exe`。用户自行放在安装目录中的说明文件会在升级和卸载时保留。旧版升级时，安装器会将根目录的 `config.toml` 迁入 `app`。
+
 ## 检查产物与排查失败
 
 - 编译失败时，查看 `$buildRoot` 下本次构建时间目录中的日志。 `restore.log` 对应 NuGet，`build.log` 对应 WinUI 发布，`core.log` 对应 Rust 核心。

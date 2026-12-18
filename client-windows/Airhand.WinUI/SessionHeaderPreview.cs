@@ -14,6 +14,7 @@ internal sealed partial class VideoWindow
         RemoteAction += actions.Add;
         try
         {
+            await fullscreenControl!.VerifyForPreviewAsync(evidence, Check, CaptureTreeAsync);
             var quality = BuildQualityMenu((_, label, _, enabled) => new MenuFlyoutSubItem { Text = label, IsEnabled = enabled });
             CheckQualityMenuGroups(quality, Check);
             var displayed = videoSurfaces.Displayed;
